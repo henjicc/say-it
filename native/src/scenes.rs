@@ -204,7 +204,7 @@ impl Editor {
         .h(px(26.))
         .border_1()
         .border_color(rgb(if expanded { t.accent } else { t.edge }))
-        .bg(rgb(if expanded { t.soft } else { t.surface }))
+        .bg(if expanded { rgb(t.soft) } else { t.surface_bg() })
         .hover(move |v| v.border_color(rgb(t.accent)))
         .child(line(label, 12., t.fg).max_w(px(162.)).truncate())
         .child(line(group.name(), 11., t.muted));
@@ -262,7 +262,7 @@ impl Editor {
             .rounded(px(5.))
             .border_1()
             .border_color(rgb(t.line))
-            .bg(rgb(t.surface))
+            .bg(t.surface_bg())
             .tooltip(line(&key, 12., t.fg))
             .transition_colors()
             .duration(duration(140.))
@@ -524,7 +524,7 @@ pub fn dialog(s: Studio) -> View {
                         .border_1()
                         .border_color(rgb(t.edge))
                         .h(px(28.))
-                        .bg(rgb(t.surface))
+                        .bg(t.surface_bg())
                         .child(glyph(FOLDER, t.fg, 14.))
                         .child(line("选择程序", 12., t.fg)),
                 )

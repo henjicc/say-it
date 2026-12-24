@@ -515,12 +515,12 @@ fn dual_column_model_select(
                 .rounded(px(6.))
                 .bg(move || -> AdaptiveColor {
                     if open.get() {
-                        rgb(t.hover).into()
+                        t.hover_bg().into()
                     } else {
                         rgba(0).into()
                     }
                 })
-                .hover(move |v| v.bg(rgb(t.hover)))
+                .hover(move |v| v.bg(t.hover_bg()))
                 .justify_between()
                 .gap(px(6.))
                 .child(
@@ -620,7 +620,7 @@ fn dual_column_model_select(
                 })
                 .child(slide(
                     view()
-                        .role(AccessibilityRole::Listbox)
+                        .role(AccessibilityRole::Dialog)
                         .label(crate::i18n::t(aria_label).into_owned())
                         .w(px(640.))
                         .max_w(relative(0.92))
@@ -677,7 +677,7 @@ fn dual_column_model_select(
                                                 .pl(px(36.))
                                                 .pr(px(8.))
                                                 .rounded(px(6.))
-                                                .bg(rgb(t.surface))
+                                                .bg(t.surface_bg())
                                                 .border_1()
                                                 .border_color(rgb(t.edge))
                                                 .focus(move |v| v.border_color(rgb(t.accent))),
@@ -731,6 +731,27 @@ fn dual_column_model_select(
                                                     .filter(|o| matches_option(o, &q, mf))
                                                     .count()
                                             });
+                                            let all_aria = if crate::i18n::current()
+                                                == crate::i18n::Locale::En
+                                            {
+                                                format!(
+                                                    "{}, {} {}",
+                                                    crate::i18n::t("全部"),
+                                                    total_matches,
+                                                    if total_matches == 1 {
+                                                        "model"
+                                                    } else {
+                                                        "models"
+                                                    }
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{}，{} {}",
+                                                    crate::i18n::t("全部"),
+                                                    total_matches,
+                                                    crate::i18n::t("个模型")
+                                                )
+                                            };
                                             let mut col = view().gap(px(2.)).child(
                                                 action("全部", move || {
                                                     cursor.set(None);
@@ -740,6 +761,7 @@ fn dual_column_model_select(
                                                         false,
                                                     );
                                                 })
+                                                .label(all_aria)
                                                 .accessibility_state(AccessibilityState {
                                                     pressed: Some(if cur_g.is_empty() {
                                                         nsh_core::Checked::True
@@ -754,7 +776,7 @@ fn dual_column_model_select(
                                                 .rounded(px(6.))
                                                 .gap(px(8.))
                                                 .justify_start()
-                                                .when(cur_g.is_empty(), |v| v.bg(rgb(t.hover)))
+                                                .when(cur_g.is_empty(), |v| v.bg(t.hover_bg()))
                                                 .child(glyph(GRID, t.subtle, 14.))
                                                 .child(
                                                     line(
@@ -788,6 +810,23 @@ fn dual_column_model_select(
                                                         })
                                                         .count()
                                                 });
+                                                let g_aria = if crate::i18n::current()
+                                                    == crate::i18n::Locale::En
+                                                {
+                                                    format!(
+                                                        "{}, {} {}",
+                                                        crate::i18n::t(g),
+                                                        g_count,
+                                                        if g_count == 1 { "model" } else { "models" }
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{}，{} {}",
+                                                        crate::i18n::t(g),
+                                                        g_count,
+                                                        crate::i18n::t("个模型")
+                                                    )
+                                                };
                                                 col = col.child(
                                                     action(g, move || {
                                                         cursor.set(None);
@@ -797,6 +836,7 @@ fn dual_column_model_select(
                                                             false,
                                                         );
                                                     })
+                                                    .label(g_aria)
                                                     .accessibility_state(AccessibilityState {
                                                         pressed: Some(if active {
                                                             nsh_core::Checked::True
@@ -816,7 +856,7 @@ fn dual_column_model_select(
                                                     } else {
                                                         1.0_f32
                                                     })
-                                                    .when(active, |v| v.bg(rgb(t.hover)))
+                                                    .when(active, |v| v.bg(t.hover_bg()))
                                                     .child(option_group_icon(
                                                         g,
                                                         brand.as_deref(),
@@ -846,6 +886,8 @@ fn dual_column_model_select(
                                 .child(
                                     scroll()
                                         .element_ref(&right_scroll)
+                                        .role(AccessibilityRole::Listbox)
+                                        .label(crate::i18n::t(aria_label).into_owned())
                                         .flex_1()
                                         .min_w(px(0.))
                                         .p(px(8.))
@@ -962,7 +1004,7 @@ fn dual_column_model_select(
                                                     .gap(px(8.))
                                                     .when(active, |v| v.bg(rgb(accent())))
                                                     .when(!active, |v| {
-                                                        v.hover(move |v| v.bg(rgb(t.hover)))
+                                                        v.hover(move |v| v.bg(t.hover_bg()))
                                                     })
                                                     .child(
                                                         line(
@@ -1253,7 +1295,7 @@ pub(crate) fn popup_select(
                 .on_press_outside(move |_: &Point<Points>| close())
                 .child(slide(
                     view()
-                        .role(AccessibilityRole::Listbox)
+                        .role(AccessibilityRole::Dialog)
                         .label(crate::i18n::t(aria_label).into_owned())
                         .w(px(natural_w))
                         .max_h(px(280.))
@@ -1286,15 +1328,15 @@ pub(crate) fn popup_select(
                                         .justify_between()
                                         .gap(px(6.))
                                         .bg(move || {
-                                            rgb(if active {
-                                                accent()
+                                            if active {
+                                                rgb(accent())
                                             } else if cursor.get() == Some(idx) {
-                                                t.hover
+                                                t.hover_bg()
                                             } else {
-                                                t.overlay
-                                            })
+                                                t.overlay_bg()
+                                            }
                                         })
-                                        .when(!active, |v| v.hover(move |v| v.bg(rgb(t.hover))))
+                                        .when(!active, |v| v.hover(move |v| v.bg(t.hover_bg())))
                                         .child(
                                             line(
                                                 lbl,
@@ -1366,7 +1408,7 @@ fn section_toggle(
                 .px(px(4.))
                 .rounded(px(6.))
                 .justify_between()
-                .hover(move |v| v.bg(rgb(t.hover)))
+                .hover(move |v| v.bg(t.hover_bg()))
                 .child(
                     view()
                         .flex_row()
@@ -1655,7 +1697,7 @@ pub fn panel(s: Studio) -> View {
                             .border_color(rgb(t.edge))
                             .hover(move |v| {
                                 v.border_color(rgb(blend(t.bg, t.accent, 42)))
-                                    .bg(rgb(t.hover))
+                                    .bg(t.hover_bg())
                             })
                             .child(
                                 view()
@@ -1798,7 +1840,7 @@ fn profile_item(
                 .py(px(8.))
                 .gap(px(10.))
                 .rounded(px(6.))
-                .hover(move |v| v.bg(rgb(t.hover)))
+                .hover(move |v| v.bg(t.hover_bg()))
                 .child(checkbox(
                     "启用听写方案",
                     move || read_profile().is_some_and(|p| p.enabled),
@@ -1902,7 +1944,7 @@ fn profile_item(
                                                 .rounded(px(4.))
                                                 .border_1()
                                                 .border_color(rgb(t.line))
-                                                .bg(rgb(t.surface))
+                                                .bg(t.surface_bg())
                                                 .px(px(6.))
                                                 .py(px(1.))
                                                 .child(line(pill, 11., t.muted)),
@@ -2295,7 +2337,7 @@ fn profile_item(
                                                                                 .justify_center()
                                                                                 .bg(move || {
                                                                                     if selected() && !disabled() {
-                                                                                        rgb(t.surface)
+                                                                                        t.surface_bg()
                                                                                     } else {
                                                                                         rgba(0)
                                                                                     }

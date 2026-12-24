@@ -56,29 +56,33 @@ pub fn rename_speaker_dialog(s: Studio) -> View {
         close();
     };
     view()
-        .gap(px(12.))
-        .child(line(
-            "修改后将同步更新本篇转写中该发言人的全部段落，并在导出与生成 AI 纪要时生效。",
-            12.,
-            t.subtle,
-        ))
         .child(
-            editor(
-                "重命名说话人",
-                "输入姓名或角色",
-                32.,
-                move || draft.get(),
-                move |v| draft.set(v.to_owned()),
-            )
-            .element_ref(&input_ref)
-            .on_layout(move |_: &Bounds<Points>| {
-                if pending_focus.replace(false) && s.modal.get_untracked() == Some(RENAME_SPEAKER) {
-                    input_ref.focus();
-                }
-            })
-            .max_length(40u32)
-            .text_size(px(13.))
-            .on_submit(move |_: &str| commit()),
+            view()
+                .p(px(20.))
+                .gap(px(12.))
+                .child(line(
+                    "修改后将同步更新本篇转写中该发言人的全部段落，并在导出与生成 AI 纪要时生效。",
+                    12.,
+                    t.subtle,
+                ))
+                .child(
+                    editor(
+                        "重命名说话人",
+                        "输入姓名或角色",
+                        32.,
+                        move || draft.get(),
+                        move |v| draft.set(v.to_owned()),
+                    )
+                    .element_ref(&input_ref)
+                    .on_layout(move |_: &Bounds<Points>| {
+                        if pending_focus.replace(false) && s.modal.get_untracked() == Some(RENAME_SPEAKER) {
+                            input_ref.focus();
+                        }
+                    })
+                    .max_length(40u32)
+                    .text_size(px(13.))
+                    .on_submit(move |_: &str| commit()),
+                ),
         )
         .child(
             view()
@@ -86,11 +90,12 @@ pub fn rename_speaker_dialog(s: Studio) -> View {
                 .items_center()
                 .justify_end()
                 .gap(px(8.))
-                .pt(px(12.))
+                .px(px(20.))
+                .py(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .child(secondary("取消", close))
-                .child(button("确定", true, commit)),
+                .child(secondary("取消", close).h(px(26.)))
+                .child(button("确定", true, commit).h(px(26.))),
         )
 }
 
@@ -990,7 +995,7 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
                             .rounded(px(4.))
                             .border_1()
                             .border_color(rgb(t.line))
-                            .bg(rgb(t.surface))
+                            .bg(t.surface_bg())
                             .child(
                                 view()
                                     .flex_none()
@@ -1095,7 +1100,7 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
                                 rgb(t.bg)
                             }
                         })
-                        .hover(move |v| v.bg(rgb(t.hover)))
+                        .hover(move |v| v.bg(t.hover_bg()))
                         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
                         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                         .child(

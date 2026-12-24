@@ -3269,8 +3269,16 @@ pub fn data_dir_dialog(
                         .h(px(26.))
                     }
                 }))
-                .child(
-                    button("确定使用此目录", true, move || {
+                .child(dynamic(move || {
+                    let cancel_for_run = cancel_for_run.clone();
+                    button(
+                        if busy.get() {
+                            "正在切换目录…"
+                        } else {
+                            "确定使用此目录"
+                        },
+                        true,
+                        move || {
                         if busy.get_untracked() {
                             return;
                         }
@@ -3369,8 +3377,8 @@ pub fn data_dir_dialog(
                             || s.resetting.get()
                             || draft.with(|v| v.trim().is_empty())
                     })
-                    .h(px(26.)),
-                ),
+                    .h(px(26.))
+                })),
         )
 }
 
@@ -3642,7 +3650,7 @@ pub fn data_root_section(s: Studio) -> View {
                                             .flex_1()
                                             .h(px(6.))
                                             .rounded_full()
-                                            .bg(rgb(t.strong))
+                                            .bg(t.strong_bg())
                                             .child(
                                                 view()
                                                     .h_full()
@@ -3994,7 +4002,7 @@ pub fn update_section(s: Studio) -> View {
                                 .rounded(px(4.))
                                 .border_1()
                                 .border_color(rgb(t.line))
-                                .bg(rgb(t.surface))
+                                .bg(t.surface_bg())
                                 .px(px(6.))
                                 .py(px(1.))
                                 .child(line("测试版", 11., t.muted)),
@@ -4049,7 +4057,7 @@ pub fn update_section(s: Studio) -> View {
                             .h(px(4.))
                             .my(px(4.))
                             .rounded_full()
-                            .bg(rgb(t.strong))
+                            .bg(t.strong_bg())
                             .child(
                                 view()
                                     .h_full()
@@ -4323,7 +4331,7 @@ pub fn update_dialog(s: Studio) -> View {
                                             .rounded(px(4.))
                                             .border_1()
                                             .border_color(rgb(t.line))
-                                            .bg(rgb(t.surface))
+                                            .bg(t.surface_bg())
                                             .px(px(6.))
                                             .py(px(1.))
                                             .child(line("测试版", 11., t.muted)),
@@ -4355,7 +4363,7 @@ pub fn update_dialog(s: Studio) -> View {
                                         .rounded(px(4.))
                                         .border_1()
                                         .border_color(rgb(t.line))
-                                        .bg(rgb(t.surface))
+                                        .bg(t.surface_bg())
                                         .px(px(6.))
                                         .py(px(1.))
                                         .child(line("测试版", 11., t.muted)),
@@ -4406,7 +4414,7 @@ pub fn update_dialog(s: Studio) -> View {
                             view()
                                 .h(px(6.))
                                 .rounded_full()
-                                .bg(rgb(t.strong))
+                                .bg(t.strong_bg())
                                 .child(
                                     view()
                                         .h_full()
@@ -5049,7 +5057,7 @@ fn level_bar_row(level: Signal<f32>) -> View {
                     .h(px(8.))
                     .rounded_full()
                     .overflow_hidden()
-                    .bg(rgb(t.strong))
+                    .bg(t.strong_bg())
                     .child(
                         view()
                             .h_full()
@@ -5429,7 +5437,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                     .rounded(px(6.))
                                     .border_1()
                                     .border_color(rgb(t.line))
-                                    .bg(rgb(t.surface))
+                                    .bg(t.surface_bg())
                                     .px(px(10.))
                                     .py(px(6.))
                                     .child(dynamic(move || {

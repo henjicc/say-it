@@ -1255,7 +1255,7 @@ fn hotword_row(s: Studio, index: usize, initial_text: String) -> View {
         .border_color(rgb(t.line))
         .transition_colors()
         .duration(duration(FAST))
-        .hover(move |v| v.bg(rgb(t.hover)))
+        .hover(move |v| v.bg(t.hover_bg()))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .child(
@@ -1501,15 +1501,15 @@ fn provider_dropdown(s: Studio) -> View {
                             .justify_between()
                             .gap(px(8.))
                             .bg(move || {
-                                rgb(if is_active {
-                                    t.soft
+                                if is_active {
+                                    rgb(t.soft)
                                 } else if cursor.get() == Some(idx) {
-                                    t.hover
+                                    t.hover_bg()
                                 } else {
-                                    t.overlay
-                                })
+                                    t.overlay_bg()
+                                }
                             })
-                            .hover(move |v| v.bg(rgb(t.hover)))
+                            .hover(move |v| v.bg(t.hover_bg()))
                             .child(line(
                                 item.display_name,
                                 13.,
@@ -1757,10 +1757,19 @@ pub fn hotwords_tab(s: Studio) -> View {
                         }
                         view().py(px(6.)).gap(px(4.)).children(lines.into_iter().map(
                             |item| {
-                                line(
-                                    format!("{}：{}", item.display_name, item.message),
+                                let sep = if crate::i18n::current() == crate::i18n::Locale::En {
+                                    ": "
+                                } else {
+                                    "："
+                                };
+                                raw_line(
+                                    format!(
+                                        "{}{sep}{}",
+                                        crate::i18n::t(&item.display_name),
+                                        crate::i18n::t(&item.message)
+                                    ),
                                     12.,
-                                    if item.ok { t.subtle } else { RED },
+                                    if item.ok { t.subtle } else { t.err },
                                 )
                             },
                         ))
@@ -2057,7 +2066,7 @@ pub fn compact_view(s: Studio) -> View {
                         .rounded(px(6.))
                         .border_1()
                         .border_color(rgb(t.line))
-                        .bg(rgb(t.surface))
+                        .bg(t.surface_bg())
                         .pl(px(10.))
                         .pr(px(4.))
                         .py(px(4.))

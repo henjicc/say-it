@@ -179,7 +179,7 @@ pub fn form(s: Studio, modal: bool) -> View {
         .h(px(28.))
         .disabled(locked)
         .when(modal, |v| {
-            v.bg(rgb(t.surface)).border_1().border_color(rgb(t.edge))
+            v.bg(t.surface_bg()).border_1().border_color(rgb(t.edge))
         })
         .child(glyph(icon, t.muted, 14.))
         .child(line(label, 12.5, t.fg))
@@ -275,7 +275,7 @@ pub fn form(s: Studio, modal: bool) -> View {
                 },
             )
             .disabled(locked)
-            .bg(rgb(if modal { t.overlay } else { t.bg }))
+            .bg(if modal { t.overlay_bg() } else { t.canvas_bg() })
             .border_color(rgba(0))
             .text_color(rgb(t.muted))
             .px(px(if modal { 20. } else { 0. }))

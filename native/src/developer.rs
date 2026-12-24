@@ -3614,7 +3614,7 @@ fn expandable_block(title: &'static str, content: String) -> View {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(rgb(t.line))
-                    .bg(rgb(t.surface))
+                    .bg(t.surface_bg())
                     .p(px(10.))
                     .child(
                         text(content.clone())
@@ -3657,7 +3657,7 @@ fn detail(run: Run) -> View {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(rgb(t.line))
-                    .bg(rgb(t.surface))
+                    .bg(t.surface_bg())
                     .p(px(10.))
                     .children(run.hints.iter().map(|h| line(format!("· {h}"), 12., t.muted))),
             )
@@ -3681,7 +3681,7 @@ fn detail(run: Run) -> View {
                                 .flex_1()
                                 .h(px(6.))
                                 .rounded_full()
-                                .bg(rgb(t.strong))
+                                .bg(t.strong_bg())
                                 .child(
                                     view()
                                         .rounded_full()

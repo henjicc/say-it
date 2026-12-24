@@ -748,7 +748,7 @@ pub(crate) fn beta_pill() -> View {
         .rounded(px(4.))
         .border_1()
         .border_color(rgb(t.line))
-        .bg(rgb(t.surface))
+        .bg(t.surface_bg())
         .px(px(6.))
         .py(px(1.))
         .child(line("Beta", 10.5, t.muted).font_weight(FontWeight::MEDIUM))
@@ -982,7 +982,7 @@ pub fn panel(s: Studio) -> View {
                                             view()
                                                 .h(px(6.))
                                                 .rounded_full()
-                                                .bg(rgb(t.strong))
+                                                .bg(t.strong_bg())
                                                 .child(
                                                     view()
                                                         .h_full()

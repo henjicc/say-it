@@ -504,7 +504,8 @@ fn apply_screen_notice_choice(
                         && p.selection
                             .routes
                             .get(crate::services::DICTATION_POLISH)
-                            .is_none()
+                            .map(String::as_str)
+                            == Some(crate::services::FOLLOW)
                     {
                         p.clear_context_access();
                     }

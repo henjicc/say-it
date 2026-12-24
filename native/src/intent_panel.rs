@@ -122,7 +122,7 @@ fn ignored(s: Studio) -> View {
                     .px(px(8.))
                     .min_h(px(34.))
                     .rounded(px(6.))
-                    .hover(move |v| v.bg(rgb(t.hover)))
+                    .hover(move |v| v.bg(t.hover_bg()))
                     .child(line(&app, 13., t.fg).flex_1().min_w(px(0.)).truncate())
                     .child(
                         tool(&label, CLOSE, move || {

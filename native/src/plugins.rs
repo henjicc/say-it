@@ -1386,7 +1386,7 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
                                 .px(px(6.))
                                 .py(px(1.))
                                 .rounded(px(4.))
-                                .bg(rgb(t.surface))
+                                .bg(t.surface_bg())
                                 .child(line(capability(c), 11., t.muted))
                         }))
                 }),
@@ -1429,7 +1429,7 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
         .rounded(px(6.))
         .transition_colors()
         .duration(duration(FAST))
-        .hover(move |v| v.bg(rgb(t.hover)))
+        .hover(move |v| v.bg(t.hover_bg()))
         .child(
             view()
                 .flex_row()

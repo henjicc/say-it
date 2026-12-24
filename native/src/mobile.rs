@@ -296,7 +296,7 @@ pub(crate) fn home_with(
                         .px(px(8.))
                         .border_1()
                         .border_color(rgb(t.line))
-                        .bg(rgb(t.surface))
+                        .bg(t.surface_bg())
                         .child(raw_line(locale_short_badge(active_loc), 12., t.muted)),
                     )
                     .child(dynamic(move || {
@@ -634,7 +634,7 @@ fn mobile_snippets_section(
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(t.edge))
-                .bg(rgb(t.surface))
+                .bg(t.surface_bg())
                 .child(
                     line(
                         if edit_target.is_some() {
@@ -782,7 +782,7 @@ fn mobile_snippets_section(
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(t.line))
-                        .bg(rgb(t.surface))
+                        .bg(t.surface_bg())
                         .child(
                             view()
                                 .flex_row()

@@ -162,7 +162,7 @@ impl Item {
             main.child(action("编辑正则规则",expand).flex_1().min_w(px(0.)).justify_start().px(px(0.)).h(px(42.)).gap(px(10.))
                 .child(text(move||self.read(|r|if r.name.is_empty(){crate::i18n::t("（未命名规则）").into_owned()}else{crate::i18n::t(&r.name).into_owned()}))
                     .font_family(FONT).text_size(px(13.)).text_color(move||rgb(if self.read(|r|r.enabled){t.fg}else{t.subtle})).min_w(px(0.)).truncate())
-                .when(builtin,|v|v.child(view().flex_none().rounded(px(5.)).px(px(6.)).py(px(2.)).bg(rgb(t.strong)).child(line("内置",10.,t.subtle))))
+                .when(builtin,|v|v.child(view().flex_none().rounded(px(5.)).px(px(6.)).py(px(2.)).bg(t.strong_bg()).child(line("内置",10.,t.subtle))))
                 .child(when(move||self.read(|r|validate_local_rule(r).is_err()),move||line("正则无效",11.,t.err).flex_none()))
                 .child(view().flex_1())
                 .child(view().transition_transform().duration(duration(180.)).rotate(move||deg(if open(){90.}else{0.})).child(glyph(NEXT,t.faint,11.)))
@@ -222,7 +222,7 @@ impl List{
         });
         let count=computed(move||self.s.prefs.with(|p|self.target.rules(p).iter().filter(|r|r.is_find_mode()).count()));
         let total=computed(move||self.s.prefs.with(|p|self.target.rules(p).len()));
-        let control=move|label:&str,path:&str,f:Box<dyn Fn()>|action(label,f).border_1().border_color(rgb(t.edge)).bg(rgb(t.surface)).shadow_sm()
+        let control=move|label:&str,path:&str,f:Box<dyn Fn()>|action(label,f).border_1().border_color(rgb(t.edge)).bg(t.surface_bg()).shadow_sm()
             .h(px(28.)).child(glyph(path,t.fg,14.)).child(line(label,12.,t.fg));
         let filter_mode=self.target==Target::SubtitleFilter;
         view().gap(px(2.)).child(dynamic(move||{
@@ -301,13 +301,24 @@ impl List{
             close()
         };
         let reset=move||{error.set(String::new())};
-        let phase=animated_value(if self.s.preview{1.}else{0.});
-        let _=phase.timing(1.,duration(180.),Easing::Bezier(0.22,1.,0.36,1.));
+        let prev_focus = capture_focus_origin();
+        let modal_ref = element_ref();
+        restore_focus_on_unmount(modal_ref, prev_focus);
+        let start = if self.s.preview || reduce_motion() { 1. } else { 0. };
+        let scrim = animated_value(start);
+        let phase = animated_value(start);
+        let offset = animated_value((1. - start) * 8.);
+        if start < 1. {
+            let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+            let _ = scrim.timing(1., duration(160.), ease);
+            let _ = phase.timing(1., duration(180.), ease);
+            let _ = offset.timing(0., duration(180.), ease);
+        }
         let title=if allow_bare{"批量文本编辑字幕过滤规则"}else{"批量文本编辑本地规则"};
-        overlay().absolute().inset(px(0.)).items_center().justify_center().p(px(20.)).on_cancel(close)
-        .child(view().absolute().inset(px(0.)).bg(rgba(if dark(){0x000000ad}else{0x0f172a4d})).bind_opacity(&phase).on_press(close))
+        overlay().element_ref(&modal_ref).absolute().inset(px(0.)).items_center().justify_center().p(px(20.)).on_cancel(close)
+        .child(view().absolute().inset(px(0.)).bg(rgba(if dark(){0x000000ad}else{0x0f172a4d})).bind_opacity(&scrim).on_press(close))
         .child(view().role(AccessibilityRole::Dialog).label(crate::i18n::t(title).into_owned()).w_full().max_w(px(672.)).max_h(relative(1.)).bg(t.overlay_bg()).rounded(px(10.)).border_1().border_color(rgb(t.edge)).shadow(menu_shadow())
-            .bind_opacity(&phase).bind_scale(&phase.mul(0.025).add(0.975))
+            .bind_opacity(&phase).bind_scale(&phase.mul(0.025).add(0.975)).bind_translate_y(&offset)
             .child(view().flex_row().items_center().px(px(20.)).h(px(54.)).border_b_1().border_color(rgb(t.line))
                 .child(line(title,15.,t.fg).font_weight(FontWeight::BOLD).flex_1()).child(tool("关闭",CLOSE,close)))
             .child(view().min_h(px(0.)).gap(px(12.)).p(px(20.))
@@ -334,8 +345,8 @@ impl List{
                 .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(t.err)))))
             .child(view().flex_row().items_center().gap(px(8.)).px(px(20.)).h(px(54.)).border_t_1().border_color(rgb(t.line))
                 .child(text(move||crate::i18n::t(&format!("{}：{} 条",if tab.get()==0{"有效词条"}else{"自定义正则"},drafts[tab.get()].with(|v|rules::count_bulk_entries_with(v,tab.get()==0,allow_bare)))).into_owned()).text_size(px(12.)).text_color(rgb(t.subtle)).flex_1())
-                .child(secondary("取消",close))
-                .child(button("应用保存",true,apply).h(px(28.)))))
+                .child(secondary("取消",close).h(px(26.)))
+                .child(button("应用保存",true,apply).h(px(26.)))))
         .into_element()
     }
 }

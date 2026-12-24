@@ -312,7 +312,7 @@ pub fn panel(s: Studio) -> View {
                             .rounded(px(6.))
                             .border_1()
                             .border_color(rgb(t.line))
-                            .bg(rgb(t.surface))
+                            .bg(t.surface_bg())
                             .px(px(10.))
                             .py(px(8.))
                             .gap(px(2.))

@@ -397,7 +397,7 @@ const ITEMS: &[Hit] = &[
         "诊断摘要",
         "诊断日志",
         "诊断摘要",
-        "诊断 摘要 复制 issue 脱敏 diagnostic summary copy",
+        "诊断 摘要 复制 issue 脱敏 正文日志 详细元数据 日志目录 清空 diagnostic summary copy",
     ),
     hit(
         Settings,
@@ -405,7 +405,7 @@ const ITEMS: &[Hit] = &[
         "导出诊断包",
         "诊断日志",
         "导出诊断包",
-        "日志 导出 diagnostic logs export",
+        "日志 导出 正文日志 详细元数据 日志目录 清空 diagnostic logs export",
     ),
     hit(
         Settings,
@@ -631,9 +631,11 @@ pub fn mark(v: View, label: &str) -> View {
     let t = theme();
     v.element_ref(&anchor)
         .focusable(move || active.get())
-        .bg(move || -> AdaptiveColor {
+        .outline(px(2.))
+        .outline_offset(px(1.))
+        .outline_color(move || -> AdaptiveColor {
             if active.get() {
-                rgb(t.soft).into()
+                rgb(t.accent).into()
             } else {
                 rgba(0).into()
             }
@@ -749,11 +751,17 @@ pub fn field(s: Studio, target: Target) -> View {
                 }
             }),
         )
-        .child(view().absolute().left(px(10.)).child(glyph(
-            "M17 17l5 5M18 10a8 8 0 1 0-16 0 8 8 0 1 0 16 0",
-            t.faint,
-            14.,
-        )))
+        .child(
+            view()
+                .absolute()
+                .left(px(10.))
+                .pointer_events(PointerEvents::None)
+                .child(glyph(
+                    "M17 17l5 5M18 10a8 8 0 1 0-16 0 8 8 0 1 0 16 0",
+                    t.faint,
+                    14.,
+                )),
+        )
         .child(when(
             move || !query.with(String::is_empty),
             move || {

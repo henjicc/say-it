@@ -199,7 +199,7 @@ impl Manager {
                     rgba(0).into()
                 }
             })
-            .hover(move |v| v.bg(move || rgb(if selected() { t.accent } else { t.hover })))
+            .hover(move |v| v.bg(move || if selected() { rgb(t.accent) } else { t.hover_bg() }))
             .opacity(move || if moving() { 0.54_f32 } else { 1. })
             .child(
                 view()
@@ -387,7 +387,7 @@ impl Manager {
                         .h(px(28.))
                         .border_1()
                         .border_color(rgb(t.edge))
-                        .bg(rgb(t.surface))
+                        .bg(t.surface_bg())
                         .tooltip(line(
                             if token == ACTIVE_APP_CONTEXT_PLACEHOLDER {
                                 "插入软件上下文。未开启时留空。".into()
@@ -586,7 +586,7 @@ impl Manager {
                                 .rounded(px(6.))
                                 .border_1()
                                 .border_color(rgb(t.line))
-                                .bg(rgb(t.surface))
+                                .bg(t.surface_bg())
                                 .child(
                                     view()
                                         .p(px(12.))
@@ -720,7 +720,7 @@ pub fn dialog(s: Studio) -> View {
                 .h(px(36.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .bg(rgb(t.surface))
+                .bg(t.surface_bg())
                 .child(line(
                     format!("共 {total} / {LIMIT} 个模板 · 回收站 {trash_n} 项"),
                     11.5,

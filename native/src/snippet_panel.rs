@@ -223,7 +223,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                             .px(px(8.))
                             .py(px(10.))
                             .rounded(px(6.))
-                            .hover(move |v| v.bg(rgb(t.hover)))
+                            .hover(move |v| v.bg(t.hover_bg()))
                             .opacity(move || if enabled.get() { 1.0_f32 } else { 0.55_f32 })
                             .child(
                                 switch(
@@ -282,7 +282,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                                         .rounded(px(5.))
                                                         .border_1()
                                                         .border_color(rgb(t.line))
-                                                        .bg(rgb(t.surface))
+                                                        .bg(t.surface_bg())
                                                         .tooltip(line(code_tip, 12., t.fg))
                                                         .child(
                                                             text(item.shortcut_code.clone())
@@ -300,7 +300,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                                         .rounded(px(5.))
                                                         .border_1()
                                                         .border_color(rgb(t.line))
-                                                        .bg(rgb(t.surface))
+                                                        .bg(t.surface_bg())
                                                         .child(raw_line(alias, 11., t.muted))
                                                 },
                                             ))
@@ -422,7 +422,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                     .rounded(px(6.))
                                     .border_1()
                                     .border_color(rgb(t.line))
-                                    .bg(rgb(t.surface))
+                                    .bg(t.surface_bg())
                                     .px(px(12.))
                                     .py(px(8.))
                             };
@@ -630,8 +630,19 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
         open.set(None);
     };
 
-    let phase = animated_value(if s.preview { 1. } else { 0. });
-    let _ = phase.timing(1., duration(180.), Easing::Bezier(0.22, 1., 0.36, 1.));
+    let prev_focus = capture_focus_origin();
+    let modal_ref = element_ref();
+    restore_focus_on_unmount(modal_ref, prev_focus);
+    let start = if s.preview || reduce_motion() { 1. } else { 0. };
+    let scrim = animated_value(start);
+    let phase = animated_value(start);
+    let offset = animated_value((1. - start) * 8.);
+    if start < 1. {
+        let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+        let _ = scrim.timing(1., duration(160.), ease);
+        let _ = phase.timing(1., duration(180.), ease);
+        let _ = offset.timing(0., duration(180.), ease);
+    }
 
     let title = if is_edit {
         "编辑快捷短语"
@@ -685,6 +696,7 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
         );
 
     overlay()
+        .element_ref(&modal_ref)
         .absolute()
         .inset(px(0.))
         .items_center()
@@ -696,12 +708,13 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
                 .absolute()
                 .inset(px(0.))
                 .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
-                .bind_opacity(&phase)
+                .bind_opacity(&scrim)
                 .on_press(close),
         )
         .child(
             view()
                 .role(AccessibilityRole::Dialog)
+                .label(crate::i18n::t(title).into_owned())
                 .w_full()
                 .max_w(px(512.))
                 .max_h(relative(1.))
@@ -712,6 +725,7 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
                 .shadow(menu_shadow())
                 .bind_opacity(&phase)
                 .bind_scale(&phase.mul(0.025).add(0.975))
+                .bind_translate_y(&offset)
                 .child(
                     view()
                         .flex_row()
@@ -822,8 +836,8 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
                         .h(px(52.))
                         .border_t_1()
                         .border_color(rgb(t.line))
-                        .child(secondary("取消", close))
-                        .child(button("保存", true, save).h(px(28.))),
+                        .child(secondary("取消", close).h(px(26.)))
+                        .child(button("保存", true, save).h(px(26.))),
                 ),
         )
         .into_element()

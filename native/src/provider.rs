@@ -430,7 +430,7 @@ fn model_row(
         .mx(px(-8.))
         .px(px(8.))
         .rounded(px(6.))
-        .hover(move |v| v.bg(rgb(t.hover)))
+        .hover(move |v| v.bg(t.hover_bg()))
         .opacity(move || if disabled() { 0.5_f32 } else { 1. })
         .child(
             view()
@@ -835,15 +835,15 @@ pub(crate) fn thinking_picker(
                             .rounded(px(4.))
                             .justify_start()
                             .bg(move || {
-                                rgb(if active {
-                                    t.soft
+                                if active {
+                                    rgb(t.soft)
                                 } else if cursor.get() == Some(idx) {
-                                    t.hover
+                                    t.hover_bg()
                                 } else {
-                                    t.overlay
-                                })
+                                    t.overlay_bg()
+                                }
                             })
-                            .hover(move |v| v.bg(rgb(t.hover)))
+                            .hover(move |v| v.bg(t.hover_bg()))
                             .child(line(lbl, 12., if active { t.accent } else { t.fg }))
                         })),
                 )
@@ -1262,7 +1262,7 @@ fn llm_group(
                     .mx(px(-8.))
                     .px(px(8.))
                     .rounded(px(6.))
-                    .hover(move |v| v.bg(rgb(t.hover)))
+                    .hover(move |v| v.bg(t.hover_bg()))
                     .opacity(move || if disabled() { 0.5_f32 } else { 1. })
                     .child(
                         view()
@@ -1300,7 +1300,7 @@ fn llm_group(
                                 v.child(
                                     view()
                                         .rounded(px(4.))
-                                        .bg(rgb(t.hover))
+                                        .bg(t.hover_bg())
                                         .px(px(5.))
                                         .py(px(1.))
                                         .child(line("未显示", 11., t.subtle)),
@@ -1771,7 +1771,7 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                             .mx(px(-8.))
                                             .px(px(8.))
                                             .rounded(px(6.))
-                                            .hover(move |v| v.bg(rgb(t.hover)))
+                                            .hover(move |v| v.bg(t.hover_bg()))
                                             .opacity(move || if disabled() { 0.5_f32 } else { 1. })
                                             .child(
                                                 line(m.label, 13.5, t.fg)
@@ -1855,7 +1855,7 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                     .mx(px(-8.))
                                     .px(px(8.))
                                     .rounded(px(6.))
-                                    .hover(move |v| v.bg(rgb(t.hover)))
+                                    .hover(move |v| v.bg(t.hover_bg()))
                                     .opacity(move || if disabled() { 0.5_f32 } else { 1. })
                                     .child(line(&label, 13.5, t.fg).truncate().min_w(px(0.)).flex_1())
                                     .child({
@@ -2170,8 +2170,8 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                                     .rounded(px(6.))
                                     .border_1()
                                     .border_color(rgb(t.edge))
-                                    .bg(rgb(t.surface))
-                                    .hover(move |v| v.bg(rgb(t.hover)))
+                                    .bg(t.surface_bg())
+                                    .hover(move |v| v.bg(t.hover_bg()))
                                     .disabled(move || is_probing() || s.mode_locked())
                                     .child(glyph(
                                         "M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6",
@@ -2623,7 +2623,7 @@ pub fn custom_panel(s: Studio, simple: bool) -> View {
                                     .mx(px(-8.))
                                     .px(px(8.))
                                     .rounded(px(6.))
-                                    .hover(move |v| v.bg(rgb(t.hover)))
+                                    .hover(move |v| v.bg(t.hover_bg()))
                                     .opacity(move || if disabled() { 0.5_f32 } else { 1. })
                                     .child(
                                         view()
@@ -2820,7 +2820,7 @@ pub fn llm_picker_dialog(s: Studio) -> View {
                                 .rounded(px(6.))
                                 .border_1()
                                 .border_color(rgb(t.line))
-                                .bg(rgb(t.surface))
+                                .bg(t.surface_bg())
                                 .px(px(12.))
                                 .py(px(8.))
                                 .child(
@@ -2865,7 +2865,7 @@ pub fn llm_picker_dialog(s: Studio) -> View {
                             .gap(px(10.))
                             .px(px(6.))
                             .rounded(px(6.))
-                            .hover(move |v| v.bg(rgb(t.hover)))
+                            .hover(move |v| v.bg(t.hover_bg()))
                             .child(
                                 view()
                                     .min_w(px(0.))

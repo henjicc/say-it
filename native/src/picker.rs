@@ -946,7 +946,11 @@ impl Picker {
                                     .routes
                                     .insert(self.title().to_owned(), svc.id.clone());
                                 let dict_affected = p.polish
-                                    && p.selection.routes.get(services::DICTATION_POLISH).is_none()
+                                    && p.selection
+                                        .routes
+                                        .get(services::DICTATION_POLISH)
+                                        .map(String::as_str)
+                                        == Some(services::FOLLOW)
                                     && candidate.dictation_service() != p.dictation_service();
                                 let needs_ctx = p.context_enabled()
                                     && dict_affected
@@ -1924,7 +1928,6 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         })
         .on_key_down(move |e: &KeyEvent| match e.key.as_ref() {
             "ArrowDown" | "ArrowUp" if !opened.get_untracked() => open(),
-            "Enter" if opened.get_untracked() => submit(),
             _ => {}
         })
         .on_layout(move |_: &Bounds<Points>| {
@@ -1940,7 +1943,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             if opened.get() {
                 rgb(t.well).into()
             } else if standalone {
-                rgb(t.surface).into()
+                t.surface_bg().into()
             } else {
                 rgba(0).into()
             }
@@ -2319,6 +2322,21 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         },
                     );
                 }
+                if !search && !model {
+                    on_key_with(
+                        "enter",
+                        KeyOptions {
+                            when: nsh_core::keymap::When::NotEditing,
+                            for_focus: true,
+                            ..Default::default()
+                        },
+                        move |_| {
+                            if opened.get_untracked() {
+                                submit()
+                            }
+                        },
+                    );
+                }
             }
             let list = view()
                 .flex_col()
@@ -2484,8 +2502,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         } else {
                             (None, false)
                         };
+                        let option_btn = action(title, move || commit(i))
+                            .when(kind == Picker::UiLocale, |v| v.label(title.to_owned()));
                         rows_out.push(
-                            action(title, move || commit(i))
+                            option_btn
                                 .disabled(!selectable(i))
                                 .when(model, |v| v.tooltip(line(title, 12., t.fg)))
                                 .role(AccessibilityRole::Option)
@@ -2510,7 +2530,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                 .when(active, |v| {
                                     v.bg(rgb(accent())).hover(|v| v.bg(rgb(accent())))
                                 })
-                                .when(!active, |v| v.hover(move |v| v.bg(rgb(t.hover))))
+                                .when(!active, |v| v.hover(move |v| v.bg(t.hover_bg())))
                                 .when(screen_text, |v| {
                                     let opt_label = &items[i];
                                     if opt_label == crate::ocr::LABEL {
@@ -2629,7 +2649,11 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             let panel = view()
                 .flex_col()
                 .when(!model && pos.up, |v| v.flex_col_reverse())
-                .role(AccessibilityRole::Listbox)
+                .role(if model {
+                    AccessibilityRole::Dialog
+                } else {
+                    AccessibilityRole::Listbox
+                })
                 .label(crate::i18n::t(name).into_owned())
                 .w_full()
                 .h_full()
@@ -2701,7 +2725,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     .h(px(30.))
                                     .px(px(10.))
                                     .rounded(px(4.))
-                                    .bg(rgb(t.surface))
+                                    .bg(t.surface_bg())
                                     .border_1()
                                     .border_color(rgb(t.edge))
                                     .focus(move |v| v.border_color(rgb(t.accent))),
@@ -2711,6 +2735,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             let list_scroll = element_ref();
             let list = scroll()
                 .element_ref(&list_scroll)
+                .when(model, |v| {
+                    v.role(AccessibilityRole::Listbox)
+                        .label(crate::i18n::t(name).into_owned())
+                })
                 .flex_1()
                 .min_h(px(0.))
                 .child(list);
@@ -2731,12 +2759,28 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             }
                             let active = i == provider.get();
                             let matched_len = count(i).len();
+                            let aria = if crate::i18n::current() == crate::i18n::Locale::En {
+                                format!(
+                                    "{}, {} {}",
+                                    crate::i18n::t(&source.name),
+                                    matched_len,
+                                    if matched_len == 1 { "model" } else { "models" }
+                                )
+                            } else {
+                                format!(
+                                    "{}，{} {}",
+                                    crate::i18n::t(&source.name),
+                                    matched_len,
+                                    crate::i18n::t("个模型")
+                                )
+                            };
                             const SPARKLES_RAIL: &str = "M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0zM20 3v4M22 5h-4M4 17v2M5 18H3";
                             action(&source.name, move || {
                                 pending.set(None);
                                 provider.set(i);
                                 list_scroll.scroll_to(point(px(0.), px(0.)), false);
                             })
+                            .label(aria)
                             .accessibility_state(AccessibilityState {
                                 pressed: Some(if active { Checked::True } else { Checked::False }),
                                 ..Default::default()
@@ -2748,7 +2792,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             } else {
                                 1.0_f32
                             })
-                            .when(active, |v| v.bg(rgb(t.hover)))
+                            .when(active, |v| v.bg(t.hover_bg()))
                             .when(!compact, |v| {
                                 if source.tab == usize::MAX {
                                     return v.child(glyph(SPARKLES_RAIL, t.subtle, 14.));
@@ -2824,7 +2868,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                             .pl(px(36.))
                                             .pr(px(8.))
                                             .rounded(px(6.))
-                                            .bg(rgb(t.surface))
+                                            .bg(t.surface_bg())
                                             .border_1()
                                             .border_color(rgb(t.edge))
                                             .focus(move |v| v.border_color(rgb(t.accent))),

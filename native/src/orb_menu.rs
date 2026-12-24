@@ -335,7 +335,7 @@ pub(super) fn body(
         .rounded(px(12.))
         .border_1()
         .border_color(rgb(t.line))
-        .bg(rgb(t.overlay))
+        .bg(t.overlay_bg())
         .p(px(13.))
         .overflow_hidden()
         .child(

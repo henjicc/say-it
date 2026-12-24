@@ -563,7 +563,7 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                     .px(px(6.))
                     .mr(px(-6.))
                     .gap(px(6.))
-                    .hover(move |v| v.bg(rgb(t.hover)))
+                    .hover(move |v| v.bg(t.hover_bg()))
                     .child(dynamic(move || {
                         line(
                             s.prefs.with(|p| p.assistant.acp_permission_mode.label()),
@@ -684,15 +684,15 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                                 .px(px(8.))
                                 .justify_between()
                                 .bg(move || {
-                                    rgb(if selected {
-                                        t.soft
+                                    if selected {
+                                        rgb(t.soft)
                                     } else if cursor.get() == Some(idx) {
-                                        t.hover
+                                        t.hover_bg()
                                     } else {
-                                        t.overlay
-                                    })
+                                        t.overlay_bg()
+                                    }
                                 })
-                                .hover(move |v| v.bg(rgb(t.hover)))
+                                .hover(move |v| v.bg(t.hover_bg()))
                                 .child(line(
                                     mode.label(),
                                     13.,

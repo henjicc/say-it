@@ -102,7 +102,7 @@ fn capsule(clock: AnimatedValue) -> View {
                 .absolute()
                 .inset(px(0.))
                 .rounded_full()
-                .bg(rgb(t.surface))
+                .bg(t.surface_bg())
                 .border_1()
                 .border_color(rgb(t.edge))
                 .bind_transform(
@@ -398,55 +398,60 @@ pub fn trial_permission_dialog(s: Studio) -> View {
         let mic_denied = crate::onboarding::microphone_permission_denied();
         let ax_missing = !crate::onboarding::mac_perm::accessibility_granted();
         view()
-            .gap(px(14.))
-            .child(
-                line(
-                    "开始试说前，请先授予以下系统权限：",
-                    13.,
-                    t.muted,
-                )
-                .line_height(nsh_core::LineHeight::Multiple(1.5)),
-            )
-            .when(mic_denied, |v| {
-                v.child(crate::onboarding::permission_callout(
-                    true,
-                    "麦克风权限已被拒绝",
-                    "系统已阻止访问麦克风，无法收音试说。请在系统隐私设置中允许说吧!访问麦克风。",
-                    "打开系统设置",
-                    || {
-                        let url = if cfg!(target_os = "macos") {
-                            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-                        } else {
-                            "ms-settings:privacy-microphone"
-                        };
-                        spawn(async move {
-                            let _ = nsh_core::element::open_url(url).await;
-                        });
-                    },
-                ))
-            })
-            .when(ax_missing, |v| {
-                v.child(crate::onboarding::permission_callout(
-                    false,
-                    "缺少「辅助功能」权限",
-                    "用于在试说与日常听写时将识别结果自动输入到当前光标处。",
-                    "授予权限",
-                    || {
-                        spawn(async move {
-                            let _ = crate::onboarding::mac_perm::request_accessibility_async().await;
-                        });
-                    },
-                ))
-            })
             .child(
                 view()
-                    .pt(px(12.))
+                    .p(px(20.))
+                    .gap(px(14.))
+                    .child(
+                        line(
+                            "开始试说前，请先授予以下系统权限：",
+                            13.,
+                            t.muted,
+                        )
+                        .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                    )
+                    .when(mic_denied, |v| {
+                        v.child(crate::onboarding::permission_callout(
+                            true,
+                            "麦克风权限已被拒绝",
+                            "系统已阻止访问麦克风，无法收音试说。请在系统隐私设置中允许说吧!访问麦克风。",
+                            "打开系统设置",
+                            || {
+                                let url = if cfg!(target_os = "macos") {
+                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                                } else {
+                                    "ms-settings:privacy-microphone"
+                                };
+                                spawn(async move {
+                                    let _ = nsh_core::element::open_url(url).await;
+                                });
+                            },
+                        ))
+                    })
+                    .when(ax_missing, |v| {
+                        v.child(crate::onboarding::permission_callout(
+                            false,
+                            "缺少「辅助功能」权限",
+                            "用于在试说与日常听写时将识别结果自动输入到当前光标处。",
+                            "授予权限",
+                            || {
+                                spawn(async move {
+                                    let _ = crate::onboarding::mac_perm::request_accessibility_async().await;
+                                });
+                            },
+                        ))
+                    }),
+            )
+            .child(
+                view()
+                    .px(px(20.))
+                    .py(px(12.))
                     .border_t_1()
                     .border_color(rgb(t.line))
                     .flex_row()
                     .justify_end()
                     .gap(px(8.))
-                    .child(button("关闭", false, move || s.modal.set(None))),
+                    .child(button("关闭", false, move || s.modal.set(None)).h(px(26.))),
             )
     }))
 }
@@ -462,12 +467,12 @@ fn bubble(s: Studio) -> View {
         .rounded_full()
         .border_1()
         .border_color(rgb(t.soft_border))
-        .bg(rgb(t.overlay))
+        .bg(t.overlay_bg())
         .shadow_2xs()
         .hover(move |v| {
             v.border_color(rgb(t.accent))
                 .translate_y(px(-1.))
-                .bg(rgb(t.overlay))
+                .bg(t.overlay_bg())
         })
         .child(line("点这里试说一句", 11.5, t.accent).font_weight(FontWeight::MEDIUM))
         .child(
@@ -481,7 +486,7 @@ fn bubble(s: Studio) -> View {
                 .border_b_1()
                 .border_r_1()
                 .border_color(rgb(t.soft_border))
-                .bg(rgb(t.overlay)),
+                .bg(t.overlay_bg()),
         )
 }
 
@@ -499,7 +504,7 @@ fn demo_field(s: Studio, tab: usize, live: bool) -> View {
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .bg(rgb(t.surface))
+        .bg(t.surface_bg())
         .rounded(px(7.))
         .border_1()
         .border_color(rgb(t.edge))
@@ -601,7 +606,7 @@ fn speech_overlay(clock: AnimatedValue, say: &str) -> View {
                         .h(px(32.))
                         .px(px(12.))
                         .justify_center()
-                        .bg(rgb(t.overlay))
+                        .bg(t.overlay_bg())
                         .rounded(px(6.))
                         .border_1()
                         .border_color(rgb(t.edge))
@@ -762,7 +767,7 @@ pub fn live_capsule(s: Studio) -> View {
         .rounded_full()
         .border_1()
         .border_color(rgb(t.edge))
-        .bg(rgb(t.surface))
+        .bg(t.surface_bg())
         .items_center()
         .justify_center();
     if processing {
@@ -783,7 +788,7 @@ pub fn live_capsule(s: Studio) -> View {
                                 .rounded_full()
                                 .w(px(15.))
                                 .h(px(4.))
-                                .bg(rgb(if i <= step { t.accent } else { t.strong }))
+                                .bg(if i <= step { rgb(t.accent) } else { t.strong_bg() })
                                 .when(i == step, |v| {
                                     v.bind_opacity(
                                         &clock.interpolate(&[0., 50., 100.], &[0.5, 1., 0.5]),
@@ -903,7 +908,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: 
                             .rounded(px(4.))
                             .items_center()
                             .justify_center()
-                            .bg(rgb(if ready { accent() } else { t.strong }))
+                            .bg(if ready { rgb(accent()) } else { t.strong_bg() })
                             .child(glyph(SEND, if ready { on_accent() } else { t.faint }, 15.))
                     }))
                 }),
@@ -933,7 +938,7 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: 
                             .border_1()
                             .border_color(rgb(t.edge))
                             .rounded(px(6.))
-                            .bg(rgb(t.overlay))
+                            .bg(t.overlay_bg())
                             .bind_opacity(&phase)
                             .bind_translate_y(&phase.mul(-4.).add(4.))
                             .child(
@@ -1024,7 +1029,7 @@ pub fn trigger_guide(s: Studio, pending_caps: Signal<bool>) -> View {
                 .rounded(px(7.))
                 .border_1()
                 .border_color(rgb(t.line))
-                .bg(rgb(t.surface))
+                .bg(t.surface_bg())
                 .flex_row()
                 .items_center()
                 .pl(px(14.))
@@ -1143,7 +1148,7 @@ pub fn trigger_guide(s: Studio, pending_caps: Signal<bool>) -> View {
                         .rounded_full()
                         .border_1()
                         .border_color(rgb(t.line))
-                        .bg(rgb(t.surface))
+                        .bg(t.surface_bg())
                         .opacity(move || if lit.get() { 1_f32 } else { 0.24 })
                         .translate_y(move || -> DefiniteLength {
                             px(if lit.get() { 0. } else { 4. }).into()
@@ -2039,7 +2044,7 @@ pub fn subtitles(s: Studio) -> View {
                                 .px(px(12.))
                                 .rounded(px(5.))
                                 .justify_center()
-                                .when(selected, |v| v.bg(rgb(t.surface)))
+                                .when(selected, |v| v.bg(t.surface_bg()))
                                 .when(disabled, |v| v.opacity(0.45))
                                 .child(
                                     text(crate::i18n::t(lbl).into_owned())
@@ -2127,7 +2132,7 @@ fn assistant_scene(s: Studio, id: usize, key: &str, external: bool, automatic: b
                     .p(px(12.))
                     .gap(px(10.))
                     .rounded(px(6.))
-                    .bg(rgb(t.surface))
+                    .bg(t.surface_bg())
                     .border_1()
                     .border_color(rgb(t.line))
                     .children([150., 170., 90.].into_iter().enumerate().map(|(i, w)| {
@@ -2149,7 +2154,7 @@ fn assistant_scene(s: Studio, id: usize, key: &str, external: bool, automatic: b
                     .py(px(8.))
                     .gap(px(2.))
                     .rounded(px(8.))
-                    .bg(rgb(t.overlay))
+                    .bg(t.overlay_bg())
                     .border_1()
                     .border_color(rgb(t.edge))
                     .shadow(menu_shadow())

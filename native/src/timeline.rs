@@ -576,7 +576,7 @@ impl Timeline {
             })
             .border_1()
             .border_color(move || rgb(if selected() { t.accent } else { t.edge }))
-            .bg(move || rgb(if selected() { t.soft } else { t.strong }))
+            .bg(move || if selected() { rgb(t.soft) } else { t.strong_bg() })
             .overflow_hidden()
             .focusable(true)
             .cursor_pointer()
@@ -1887,7 +1887,7 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
             },
         ))
         .when(full, |v| {
-            v.bg(rgb(t.surface))
+            v.bg(t.surface_bg())
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(t.line))

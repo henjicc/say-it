@@ -1598,7 +1598,7 @@ pub fn profile_recorder(
             .rounded(px(6.))
             .border_1()
             .border_color(move || rgb(if active.get() { t.accent } else { t.edge }))
-            .bg(move || rgb(if active.get() { t.soft } else { t.surface }))
+            .bg(move || if active.get() { rgb(t.soft) } else { t.surface_bg() })
             .hover(move |v| v.border_color(rgb(t.accent)))
             .child(dynamic(move || {
                 let raw = current_key();
@@ -2464,13 +2464,13 @@ fn trigger_mode_dropdown(
                             })
                             .when(!active && !disabled, |v| {
                                 v.bg(move || {
-                                    rgb(if cursor.get() == Some(idx) {
-                                        t.hover
+                                    if cursor.get() == Some(idx) {
+                                        t.hover_bg()
                                     } else {
-                                        t.overlay
-                                    })
+                                        t.overlay_bg()
+                                    }
                                 })
-                                .hover(move |v| v.bg(rgb(t.hover)))
+                                .hover(move |v| v.bg(t.hover_bg()))
                             })
                             .child(line(
                                 lbl,
@@ -2604,6 +2604,7 @@ pub fn guide(s: Studio, pending_caps: Signal<bool>) -> View {
                                 }
                             });
                             action(&caption, move || {
+                                s.recording_key.set(None);
                                 if cfg!(target_os = "macos")
                                     && is_caps
                                     && !crate::onboarding::mac_perm::input_monitoring_granted()
@@ -2635,11 +2636,11 @@ pub fn guide(s: Studio, pending_caps: Signal<bool>) -> View {
                                 rgb(if selected.get() { t.control.bg } else { t.edge })
                             })
                             .bg(move || {
-                                rgb(if selected.get() {
-                                    t.control.bg
+                                if selected.get() {
+                                    rgb(t.control.bg)
                                 } else {
-                                    t.surface
-                                })
+                                    t.surface_bg()
+                                }
                             })
                             .hover(move |v| v.border_color(rgb(t.accent)))
                             .child(
@@ -2895,6 +2896,25 @@ fn recorder_inner(
             format_modifier_preview(&parts, host_os())
         });
     };
+    let custom_active = move || -> bool {
+        if let Some(ap) = assistant_presets {
+            let slot = i.saturating_sub(Shortcuts::LIMIT);
+            s.prefs.with(|p| {
+                let k = p.assistant_keys.get(slot).map(String::as_str).unwrap_or("");
+                !k.trim().is_empty() && !ap.iter().any(|pk| k.eq_ignore_ascii_case(pk))
+            })
+        } else if guide {
+            if pending_caps.is_some_and(|pc| pc.get()) {
+                return false;
+            }
+            s.prefs.with(|p| {
+                let key = &p.shortcuts.0[0].key;
+                !key.is_empty() && !presets().iter().any(|k| label(k) == label(key))
+            })
+        } else {
+            false
+        }
+    };
     view()
         .flex_row()
         .items_center()
@@ -2929,37 +2949,29 @@ fn recorder_inner(
             .on_key_up(up)
             .on_blur(cancel)
             .when(guide, |v| {
-                v.h(px(28.))
-                    .rounded(px(5.))
-                    .bg(move || {
-                        if let Some(ap) = assistant_presets {
-                            let slot = i.saturating_sub(Shortcuts::LIMIT);
-                            let custom_active = s.prefs.with(|p| {
-                                let k = p.assistant_keys.get(slot).map(String::as_str).unwrap_or("");
-                                !k.trim().is_empty() && !ap.iter().any(|pk| k.eq_ignore_ascii_case(pk))
-                            });
-                            rgb(if active.get() || custom_active {
-                                t.soft
-                            } else {
-                                t.surface
-                            })
-                        } else {
-                            rgb(t.surface)
-                        }
-                    })
+                v.accessibility_state(move || AccessibilityState {
+                    pressed: Some(if active.get() || custom_active() {
+                        nsh_core::Checked::True
+                    } else {
+                        nsh_core::Checked::False
+                    }),
+                    ..Default::default()
+                })
+                .h(px(28.))
+                .rounded(px(5.))
+                .bg(move || {
+                    if active.get() || custom_active() {
+                        rgb(t.soft)
+                    } else {
+                        t.surface_bg()
+                    }
+                })
             })
             .min_w(px(0.))
             .border_1()
             .border_color(move || -> AdaptiveColor {
-                if active.get() {
+                if active.get() || (guide && custom_active()) {
                     rgb(t.accent).into()
-                } else if let Some(ap) = assistant_presets {
-                    let slot = i.saturating_sub(Shortcuts::LIMIT);
-                    let custom_active = s.prefs.with(|p| {
-                        let k = p.assistant_keys.get(slot).map(String::as_str).unwrap_or("");
-                        !k.trim().is_empty() && !ap.iter().any(|pk| k.eq_ignore_ascii_case(pk))
-                    });
-                    rgb(if custom_active { t.accent } else { t.edge }).into()
                 } else if guide {
                     rgb(t.edge).into()
                 } else {
@@ -2988,19 +3000,23 @@ fn recorder_inner(
                             }
                         })
                     } else if guide {
-                        s.prefs.with(|p| {
-                            let key = &p.shortcuts.0[0].key;
-                            if key.is_empty() || presets().iter().any(|k| label(k) == label(key)) {
-                                crate::i18n::t("自定义录制").into_owned()
-                            } else {
-                                let re = crate::i18n::t("重录");
-                                if crate::i18n::current() == crate::i18n::Locale::En {
-                                    format!("{} ({re})", label(key))
+                        if pending_caps.is_some_and(|pc| pc.get()) {
+                            crate::i18n::t("自定义录制").into_owned()
+                        } else {
+                            s.prefs.with(|p| {
+                                let key = &p.shortcuts.0[0].key;
+                                if key.is_empty() || presets().iter().any(|k| label(k) == label(key)) {
+                                    crate::i18n::t("自定义录制").into_owned()
                                 } else {
-                                    format!("{}（{re}）", label(key))
+                                    let re = crate::i18n::t("重录");
+                                    if crate::i18n::current() == crate::i18n::Locale::En {
+                                        format!("{} ({re})", label(key))
+                                    } else {
+                                        format!("{}（{re}）", label(key))
+                                    }
                                 }
-                            }
-                        })
+                            })
+                        }
                     } else if i == CAPTION_KEY {
                         s.prefs.with(|p| {
                             if p.caption_key.trim().is_empty() {
@@ -3027,15 +3043,10 @@ fn recorder_inner(
                 .min_w(px(0.))
                 .truncate()
                 .text_color(move || -> AdaptiveColor {
-                    if active.get() {
+                    if active.get() || (guide && custom_active()) {
                         rgb(t.accent).into()
-                    } else if let Some(ap) = assistant_presets {
-                        let slot = i.saturating_sub(Shortcuts::LIMIT);
-                        let custom_active = s.prefs.with(|p| {
-                            let k = p.assistant_keys.get(slot).map(String::as_str).unwrap_or("");
-                            !k.trim().is_empty() && !ap.iter().any(|pk| k.eq_ignore_ascii_case(pk))
-                        });
-                        rgb(if custom_active { t.accent } else { t.muted }).into()
+                    } else if assistant_presets.is_some() {
+                        rgb(t.muted).into()
                     } else {
                         rgb(t.fg).into()
                     }
@@ -3097,6 +3108,8 @@ fn mode_with_pending(
                 }))
     });
     view()
+        .role(AccessibilityRole::Radiogroup)
+        .label(crate::i18n::t("触发方式").into_owned())
         .flex_row()
         .h(px(30.))
         .p(px(2.))
@@ -3104,41 +3117,61 @@ fn mode_with_pending(
         .bg(rgb(t.well))
         .w(px(if guide { 146. } else { 130. }))
         .children(labels.into_iter().enumerate().map(move |(idx, lbl)| {
-            let selected = move || active_idx.get() == idx;
-            let disabled = move || idx == 1 && mac_caps.get();
-            action(lbl, move || {
-                if disabled() {
-                    return;
-                }
-                set_binding(s, i, |b| b.hold = idx == 1);
-            })
-            .disabled(disabled)
-            .flex_1()
-            .h_full()
-            .rounded(px(5.))
-            .justify_center()
-            .bg(move || {
-                if selected() && !disabled() {
-                    rgb(t.surface)
-                } else {
-                    rgba(0)
-                }
-            })
-            .opacity(move || if disabled() { 0.45_f32 } else { 1.0_f32 })
-            .child(
-                text(crate::i18n::t(lbl).into_owned())
-                    .font_family(FONT)
-                    .text_size(px(12.5))
-                    .text_color(move || {
-                        rgb(if disabled() {
-                            t.muted
-                        } else if selected() {
-                            t.fg
-                        } else {
-                            t.subtle
-                        })
+            dynamic(move || {
+                let is_mac_caps = idx == 1 && mac_caps.get();
+                let selected = move || active_idx.get() == idx;
+                let disabled = move || idx == 1 && mac_caps.get();
+                action(lbl, move || {
+                    if disabled() {
+                        return;
+                    }
+                    set_binding(s, i, |b| b.hold = idx == 1);
+                })
+                .role(AccessibilityRole::Radio)
+                .accessibility_state(move || AccessibilityState {
+                    checked: Some(if selected() && !disabled() {
+                        nsh_core::Checked::True
+                    } else {
+                        nsh_core::Checked::False
                     }),
-            )
+                    disabled: disabled(),
+                    ..Default::default()
+                })
+                .disabled(disabled)
+                .when(is_mac_caps, |v| {
+                    v.tooltip(line(
+                        "macOS 上 CapsLock 仅支持按一下开关模式",
+                        12.,
+                        t.fg,
+                    ))
+                })
+                .flex_1()
+                .h_full()
+                .rounded(px(5.))
+                .justify_center()
+                .bg(move || {
+                    if selected() && !disabled() {
+                        t.surface_bg()
+                    } else {
+                        rgba(0)
+                    }
+                })
+                .opacity(move || if disabled() { 0.45_f32 } else { 1.0_f32 })
+                .child(
+                    text(crate::i18n::t(lbl).into_owned())
+                        .font_family(FONT)
+                        .text_size(px(12.5))
+                        .text_color(move || {
+                            rgb(if disabled() {
+                                t.muted
+                            } else if selected() {
+                                t.fg
+                            } else {
+                                t.subtle
+                            })
+                        }),
+                )
+            })
         }))
 }
 

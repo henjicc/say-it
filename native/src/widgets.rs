@@ -1311,7 +1311,7 @@ pub fn number_input(
                         .px(px(0.))
                         .rounded(px(3.))
                         .focusable(false)
-                        .hover(move |v| v.bg(rgb(t.hover)))
+                        .hover(move |v| v.bg(t.hover_bg()))
                         .child(glyph(art, t.muted, 12.))
                 }),
             ),

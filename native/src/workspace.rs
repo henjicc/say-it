@@ -152,16 +152,18 @@ pub fn workspace(s: Studio) -> View {
             ));
             let t = theme();
             let root_bg = if glass_on {
-                // 对齐 ui/src/store/useThemeStore.ts:397-402：自定义背景优先，并与强调色按 2%/3% 混色生成 --system-glass-color。
-                let base_raw = if !colors.soft
-                    && let Some(bg_c) = colors.background
+                // 对齐 ui/src/store/useThemeStore.ts:60-65, 349-354, 397-402：
+                // followAccent（colors.soft）使用 #F8FAFC / #05070B 混色基底；custom 模式为空或相反色调回落 #F8F9FB / #121212。
+                let base_raw = if colors.soft {
+                    if dark() { 0x05070b } else { 0xf8fafc }
+                } else if let Some(bg_c) = colors.background
                     && widgets::same_tone(bg_c, dark())
                 {
                     bg_c
                 } else if dark() {
-                    0x05070b
+                    0x121212
                 } else {
-                    0xf8fafc
+                    0xf8f9fb
                 };
                 let glass_color = widgets::mix(colors.accent, base_raw, if dark() { 0.97 } else { 0.98 });
                 let alpha = (glass_tint.clamp(0, 40) as u32 * 255) / 100;
@@ -399,12 +401,21 @@ pub fn workspace(s: Studio) -> View {
                                                                     let _ = mac_perm_busy.try_set(false);
                                                                 });
                                                             } else {
+                                                                mac_perm_busy.set(true);
                                                                 spawn(async move {
                                                                     if let Err(err) = crate::onboarding::mac_perm::open_privacy_settings_async(
                                                                         "Privacy_Microphone",
                                                                     ).await {
                                                                         let _ = mac_action_error.try_set(err);
+                                                                    } else {
+                                                                        let _ = mac_mic_denied.try_set(
+                                                                            crate::onboarding::microphone_permission_denied(),
+                                                                        );
+                                                                        if let Some(n) = s.recheck.try_get() {
+                                                                            let _ = s.recheck.try_set(n.wrapping_add(1));
+                                                                        }
                                                                     }
+                                                                    let _ = mac_perm_busy.try_set(false);
                                                                 });
                                                             }
                                                         },
@@ -1350,7 +1361,7 @@ fn toast_host(s: Studio) -> AnyElement {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(if err {
-                    rgb(blend(t.overlay, t.err, 36))
+                    rgb(t.err)
                 } else {
                     rgb(t.edge)
                 })
@@ -1564,6 +1575,7 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
                     .w(px(264.))
                     .pt(px(4.))
                     .role(AccessibilityRole::Summary)
+                    .label(crate::i18n::t("专业模式切换提示").into_owned())
                     .accessibility_live_region(|| LiveRegion::Polite)
                     .bind_opacity(&phase)
                     .bind_translate_y(&dy)
@@ -1686,6 +1698,13 @@ fn update_floating_card(s: Studio) -> AnyElement {
             return view().into_element();
         }
 
+        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        crate::i18n::set_active(loc);
+        let list_sep = if loc == crate::i18n::Locale::En {
+            ", "
+        } else {
+            "、"
+        };
         let badge = match (app_rel.is_some(), model_n > 0, plugin_n > 0) {
             (true, true, true) => "软件 + 模型与插件",
             (true, false, true) => "软件 + 插件",
@@ -1734,103 +1753,131 @@ fn update_floating_card(s: Studio) -> AnyElement {
                     "安装包已下载并校验通过，随时可以安装".to_owned(),
                 )
             } else {
-                let excerpt = rel
-                    .body
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .map(|l| l.trim_start_matches('#').trim().to_owned());
                 let size_str = snap
                     .wire_available
                     .as_ref()
                     .filter(|w| w.size_bytes > 0)
                     .map(|w| crate::model_list::bytes(w.size_bytes));
-                let desc = match (size_str, excerpt) {
-                    (Some(sz), Some(ex)) => format!("{sz} · {ex}"),
-                    (Some(sz), None) => format!("{sz} · 点击查看更新内容并下载"),
-                    (None, Some(ex)) => ex,
-                    (None, None) => "点击查看更新内容与下载方式".to_owned(),
+                let desc = match size_str {
+                    Some(sz) => format!("{sz} · 点击查看更新内容并下载"),
+                    None => "点击查看更新内容与下载方式".to_owned(),
                 };
                 (format!("发现软件新版本 {v}"), desc)
             }
         } else if model_n == 1 && plugin_n == 0 {
             if let Some((pack, upd)) = model_updates.first() {
                 let cur = s.prefs.with_untracked(|p| pack.manifest_for(p).version);
-                let note = upd.notes.lines().map(str::trim).find(|l| !l.is_empty());
-                let mut parts = vec![format!("当前 {}", fmt_v(&cur))];
-                if upd.size_bytes > 0 {
-                    parts.push(crate::model_list::bytes(upd.size_bytes));
-                }
-                if let Some(n) = note {
-                    parts.push(n.to_owned());
-                }
+                let note = upd.notes.trim();
+                let desc = if !note.is_empty() {
+                    note.to_owned()
+                } else if upd.size_bytes > 0 {
+                    format!(
+                        "当前 {} · {}",
+                        fmt_v(&cur),
+                        crate::model_list::bytes(upd.size_bytes)
+                    )
+                } else {
+                    format!("当前 {}", fmt_v(&cur))
+                };
                 (
                     format!("{} 可更新至 {}", pack.manifest().name, fmt_v(&upd.version)),
-                    parts.join(" · "),
+                    desc,
                 )
             } else {
                 let (cur, upd) = &extra_updates[0];
-                let note = upd.notes.lines().map(str::trim).find(|l| !l.is_empty());
-                let mut parts = vec![format!("当前 {}", fmt_v(cur))];
-                if upd.size_bytes > 0 {
-                    parts.push(crate::model_list::bytes(upd.size_bytes));
-                }
-                if let Some(n) = note {
-                    parts.push(n.to_owned());
-                }
+                let note = upd.notes.trim();
+                let desc = if !note.is_empty() {
+                    note.to_owned()
+                } else if upd.size_bytes > 0 {
+                    format!(
+                        "当前 {} · {}",
+                        fmt_v(cur),
+                        crate::model_list::bytes(upd.size_bytes)
+                    )
+                } else {
+                    format!("当前 {}", fmt_v(cur))
+                };
                 (
                     format!("{} 可更新至 {}", upd.name, fmt_v(&upd.version)),
-                    parts.join(" · "),
+                    desc,
                 )
             }
         } else if plugin_n == 1 && model_n == 0 {
             let (inst, next) = &plugin_updates[0];
-            let note = next.notes.lines().map(str::trim).find(|l| !l.is_empty());
-            let mut parts = vec![format!("当前 {}", fmt_v(&inst.version))];
-            if next.bytes > 0 {
-                parts.push(crate::model_list::bytes(next.bytes));
-            }
-            if let Some(n) = note {
-                parts.push(n.to_owned());
-            }
+            let note = next.notes.trim();
+            let desc = if !note.is_empty() {
+                note.to_owned()
+            } else if next.bytes > 0 {
+                format!(
+                    "当前 {} · {}",
+                    fmt_v(&inst.version),
+                    crate::model_list::bytes(next.bytes)
+                )
+            } else {
+                format!("当前 {}", fmt_v(&inst.version))
+            };
             (
                 format!("{} 可更新至 {}", inst.name, fmt_v(&next.version)),
-                parts.join(" · "),
+                desc,
             )
         } else if model_n > 0 && plugin_n > 0 {
             let mut names = Vec::new();
             for (pack, upd) in &model_updates {
-                names.push(format!("{} ({})", pack.manifest().name, fmt_v(&upd.version)));
+                names.push(format!(
+                    "{} ({})",
+                    crate::i18n::t(&pack.manifest().name),
+                    fmt_v(&upd.version)
+                ));
             }
             for (_, upd) in &extra_updates {
-                names.push(format!("{} ({})", upd.name, fmt_v(&upd.version)));
+                names.push(format!(
+                    "{} ({})",
+                    crate::i18n::t(&upd.name),
+                    fmt_v(&upd.version)
+                ));
             }
             for (inst, next) in &plugin_updates {
-                names.push(format!("{} ({})", inst.name, fmt_v(&next.version)));
+                names.push(format!(
+                    "{} ({})",
+                    crate::i18n::t(&inst.name),
+                    fmt_v(&next.version)
+                ));
             }
             (
                 format!("{model_n} 个本地模型与 {plugin_n} 个插件有更新"),
-                names.join("、"),
+                names.join(list_sep),
             )
         } else if plugin_n > 0 {
             let names: Vec<String> = plugin_updates
                 .iter()
-                .map(|(inst, next)| format!("{} ({})", inst.name, fmt_v(&next.version)))
+                .map(|(inst, next)| {
+                    format!(
+                        "{} ({})",
+                        crate::i18n::t(&inst.name),
+                        fmt_v(&next.version)
+                    )
+                })
                 .collect();
-            (format!("{plugin_n} 个官方插件有更新"), names.join("、"))
+            (format!("{plugin_n} 个官方插件有更新"), names.join(list_sep))
         } else {
             let mut names = Vec::new();
             for (pack, upd) in &model_updates {
-                names.push(format!("{} ({})", pack.manifest().name, fmt_v(&upd.version)));
+                names.push(format!(
+                    "{} ({})",
+                    crate::i18n::t(&pack.manifest().name),
+                    fmt_v(&upd.version)
+                ));
             }
             for (_, upd) in &extra_updates {
-                names.push(format!("{} ({})", upd.name, fmt_v(&upd.version)));
+                names.push(format!(
+                    "{} ({})",
+                    crate::i18n::t(&upd.name),
+                    fmt_v(&upd.version)
+                ));
             }
-            (format!("{model_n} 个本地模型有更新"), names.join("、"))
+            (format!("{model_n} 个本地模型有更新"), names.join(list_sep))
         };
 
-        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
-        crate::i18n::set_active(loc);
         let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
         let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
         let sig_close = signature.clone();
@@ -1860,7 +1907,7 @@ fn update_floating_card(s: Studio) -> AnyElement {
             .shadow(menu_shadow())
             .role(AccessibilityRole::Summary)
             .accessibility_live_region(|| LiveRegion::Polite)
-            .label(crate::i18n::t("可用更新提醒").into_owned())
+            .label(crate::i18n::t("发现可用更新").into_owned())
             .bind_opacity(&phase)
             .bind_translate_y(&dy)
             .child(
@@ -2059,7 +2106,11 @@ fn nav(s: Studio, p: Page, label: &str, active: bool, vertical: bool, small: boo
         t.muted
     };
     action(p.name(), move || s.go(p))
-        .hover(move |v| v.bg(rgb(if active { t.soft } else { t.hover })))
+        .accessibility_state(AccessibilityState {
+            selected: active,
+            ..Default::default()
+        })
+        .hover(move |v| v.bg(if active { rgb(t.soft) } else { t.hover_bg() }))
         .border_1()
         .px(px(if vertical { 2. } else if small { 5. } else { 12. }))
         .gap(px(if vertical { 2. } else { 6. }))
@@ -2262,12 +2313,14 @@ fn rail(s: Studio, page: Page) -> View {
                         .rounded_full()
                         .border_2()
                         .border_color(rgb(t.bg))
-                        .bg(rgb(t.control.bg))
+                        .bg(rgb(t.accent))
                         .pointer_events(PointerEvents::None),
                 )
             })
     };
     view()
+        .role(AccessibilityRole::Navigation)
+        .label(crate::i18n::t("主导航").into_owned())
         .flex_col()
         .flex_none()
         .w(px(if en { 66. } else { 60. }))
@@ -2325,7 +2378,7 @@ fn node_button(label: &str, active: bool, go: impl Fn() + 'static) -> View {
         .border_1()
         .border_color(if active { rgb(t.soft_border) } else { rgba(0) })
         .bg(if active { rgb(t.soft) } else { t.canvas_bg() })
-        .hover(move |v| v.bg(rgb(if active { t.soft } else { t.hover })))
+        .hover(move |v| v.bg(if active { rgb(t.soft) } else { t.hover_bg() }))
 }
 
 pub(super) fn node(label: &str, active: bool, graphic: impl IntoElement, go: impl Fn() + 'static) -> View {
@@ -3132,17 +3185,19 @@ pub fn dialog(s: Studio) -> AnyElement {
         };
         if (page, tab) == crate::onboarding::DIALOG {
             // onboarding::show 内部保留步骤与草稿状态，在内部订阅 ui_locale 与 colors 实时刷新文案和主题。
-            nsh_core::element::provide_context(Theme::resolve(
+            nsh_core::element::provide_context(Theme::resolve_with_glass(
                 s.prefs.with_untracked(|p| p.colors),
                 dark(),
+                s.prefs.with_untracked(|p| p.orb.glass_enabled),
             ));
             return crate::onboarding::show(s);
         }
         let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
         crate::i18n::set_active(loc);
-        nsh_core::element::provide_context(Theme::resolve(
+        nsh_core::element::provide_context(Theme::resolve_with_glass(
             s.prefs.with(|p| p.colors),
             dark(),
+            s.prefs.with(|p| p.orb.glass_enabled),
         ));
         let t = theme();
         let close = move || {
@@ -3269,6 +3324,8 @@ pub fn dialog(s: Studio) -> AnyElement {
         let pending_focus = stored((intent || (page == Assistant && tab >= 7)) && !s.preview);
         let compact_fullbleed = notice
             || position
+            || rename_speaker
+            || trial_perm_modal
             || content_diag_modal
             || clear_logs_modal
             || reset_data_modal

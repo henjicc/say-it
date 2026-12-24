@@ -934,7 +934,7 @@ fn metric_line(
                             .h(px(3.))
                             .w_full()
                             .rounded_full()
-                            .bg(rgb(t.strong))
+                            .bg(t.strong_bg())
                             .child(
                                 view()
                                     .h_full()

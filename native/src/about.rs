@@ -218,7 +218,7 @@ pub fn about(s: Studio) -> View {
                 .child(
                     view()
                         .rounded(px(4.))
-                        .bg(rgb(t.hover))
+                        .bg(t.hover_bg())
                         .px(px(6.))
                         .py(px(1.))
                         .child(line("测试版", 11., t.muted)),
@@ -285,7 +285,7 @@ pub fn about_info_section(s: Studio) -> View {
                                 .child(
                                     view()
                                         .rounded(px(4.))
-                                        .bg(rgb(t.hover))
+                                        .bg(t.hover_bg())
                                         .px(px(6.))
                                         .py(px(1.))
                                         .child(line("测试版", 11., t.muted)),
@@ -613,7 +613,7 @@ pub fn readiness(s: Studio) -> View {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(t.edge))
-                .bg(rgb(t.surface))
+                .bg(t.surface_bg())
         })
         .child(glyph(
             "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M12 7v6m0 3v1",

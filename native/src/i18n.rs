@@ -752,17 +752,19 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(x) = s.strip_prefix("别名：") {
+        let xt_en = x.replace('、', ", ");
         return Some(pick(
             locale,
             format!("別名：{x}"),
-            format!("Aliases: {x}"),
+            format!("Aliases: {xt_en}"),
         ));
     }
     if let Some(x) = s.strip_prefix("黑名单：") {
+        let xt_en = x.replace('、', ", ");
         return Some(pick(
             locale,
             format!("黑名單：{x}"),
-            format!("Exclusions: {x}"),
+            format!("Exclusions: {xt_en}"),
         ));
     }
     if let Some(x) = s.strip_prefix("当前表达偏好：") {
@@ -1063,18 +1065,20 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     }
     if let Some((data, m)) = split_pattern(s, "润色时会将", "发送到", "，可能收费。") {
         let dt = sub(data);
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("潤飾時會將{dt}傳送到 {m}，可能收費。"),
-            format!("Polishing sends {dt} to {m}. Fees may apply."),
+            format!("潤飾時會將{dt}傳送到 {mt}，可能收費。"),
+            format!("Polishing sends {dt} to {mt}. Fees may apply."),
         ));
     }
     if let Some((data, m)) = split_pattern(s, "开启智能润色后，", "会发送到", "，可能收费。") {
         let dt = sub(data);
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("開啟智慧潤飾後，{dt}會傳送到 {m}，可能收費。"),
-            format!("When Smart Polish is on, {dt} is sent to {m}. Fees may apply."),
+            format!("開啟智慧潤飾後，{dt}會傳送到 {mt}，可能收費。"),
+            format!("When Smart Polish is on, {dt} is sent to {mt}. Fees may apply."),
         ));
     }
     if let Some((sample, dir)) = split_pattern(
@@ -1287,10 +1291,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(m) = strip_surround(s, "未找到 ", "，请在本地模型页下载") {
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("找不到 {m}，請在本機模型頁下載"),
-            format!("{m} not found. Download it under Local Models."),
+            format!("找不到 {mt}，請在本機模型頁下載"),
+            format!("{mt} not found. Download it under Local Models."),
         ));
     }
     if let Some(code) = strip_surround(s, "模型请求失败（HTTP ", "）") {
@@ -1655,7 +1660,9 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some((n, tail)) = split_pattern(s, "发现 ", " 个官方插件", "")
+        && is_number_token(n)
         && tail.contains("可更新")
+        && !s.ends_with("可更新，点击「查看更新」前往升级")
     {
         let tail_t = sub(tail.trim());
         return Some(pick(
@@ -1938,6 +1945,12 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             .map(|part| {
                 if let Some(n) = part.strip_suffix(" 个模型") {
                     pick(locale, format!("{n} 個模型"), en_unit(n, "model", "models"))
+                } else if let Some(n) = part.strip_suffix(" 个官方插件") {
+                    pick(
+                        locale,
+                        format!("{n} 個官方外掛"),
+                        en_unit(n, "official plugin", "official plugins"),
+                    )
                 } else if let Some(n) = part.strip_suffix(" 个插件") {
                     pick(locale, format!("{n} 個外掛"), en_unit(n, "plugin", "plugins"))
                 } else {
@@ -1951,6 +1964,13 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             locale,
             format!("發現 {joined_hant} 可更新，點擊「檢視更新」前往升級"),
             format!("Updates available for {joined_en}; click \"View Updates\" to upgrade"),
+        ));
+    }
+    if let Some(n) = s.strip_suffix(" 个官方插件") && is_number_token(n) {
+        return Some(pick(
+            locale,
+            format!("{n} 個官方外掛"),
+            en_unit(n, "official plugin", "official plugins"),
         ));
     }
     if let Some(n) = s.strip_suffix(" 个本地模型") && is_number_token(n) {
@@ -2084,10 +2104,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(m) = s.strip_prefix("本次处理模型：") {
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("本次處理模型：{m}"),
-            format!("Model used: {m}"),
+            format!("本次處理模型：{mt}"),
+            format!("Model used: {mt}"),
         ));
     }
     if let Some((head, tail)) = s.split_once("，总耗时 ") {
@@ -2323,10 +2344,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some((cur, sz)) = split_pattern(s, "当前 ", " · ", "") {
+        let szt = sub_name(sz);
         return Some(pick(
             locale,
-            format!("目前 {cur} · {sz}"),
-            format!("Current {cur} · {sz}"),
+            format!("目前 {cur} · {szt}"),
+            format!("Current {cur} · {szt}"),
         ));
     }
     if let Some(cur) = s.strip_prefix("当前 ")
@@ -2460,17 +2482,19 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
 
     // 离线模型包安装进度与确认文案
     if let Some(display) = strip_surround(s, "已安装 ", "，正在下载缺失的权重文件…") {
+        let dt = sub_name(display);
         return Some(pick(
             locale,
-            format!("已安裝 {display}，正在下載缺失的權重檔案…"),
-            format!("Installed {display}; downloading missing weight files…"),
+            format!("已安裝 {dt}，正在下載缺失的權重檔案…"),
+            format!("Installed {dt}; downloading missing weight files…"),
         ));
     }
     if let Some(rest) = s.strip_prefix("已安装离线模型包 ") {
+        let rt = sub_name(rest);
         return Some(pick(
             locale,
-            format!("已安裝離線模型套件 {rest}"),
-            format!("Installed offline model pack {rest}"),
+            format!("已安裝離線模型套件 {rt}"),
+            format!("Installed offline model pack {rt}"),
         ));
     }
     if let Some(sz) = strip_surround(
@@ -2631,7 +2655,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "」（云端请求可能产生费用）。",
     ) {
         let tpl_t = sub(tpl);
-        let model_t = sub(model);
+        let model_t = sub_name(model);
         return Some(pick(
             locale,
             format!("目前範本「{tpl_t}」· 模型「{model_t}」（雲端請求可能產生費用）。"),
@@ -2642,7 +2666,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         split_pattern(s, "当前模板「", "」· 模型「", "」，仅在本机运行。")
     {
         let tpl_t = sub(tpl);
-        let model_t = sub(model);
+        let model_t = sub_name(model);
         return Some(pick(
             locale,
             format!("目前範本「{tpl_t}」· 模型「{model_t}」，僅在本機執行。"),
@@ -2657,7 +2681,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(pname) = strip_surround(s, "已安装 ", "，配置密钥后即可使用") {
-        let pt = sub(pname);
+        let pt = sub_name(pname);
         return Some(pick(
             locale,
             format!("已安裝 {pt}，設定金鑰後即可使用"),
@@ -2665,7 +2689,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(pname) = s.strip_prefix("已安装 ") {
-        let pt = sub(pname);
+        let pt = sub_name(pname);
         return Some(pick(
             locale,
             format!("已安裝 {pt}"),
@@ -2673,7 +2697,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(pname) = s.strip_prefix("已更新 ") {
-        let pt = sub(pname);
+        let pt = sub_name(pname);
         return Some(pick(
             locale,
             format!("已更新 {pt}"),
@@ -2683,7 +2707,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     if let Some((model, n)) = split_pattern(s, "", "（", " 次）")
         && is_number_token(n)
     {
-        let mt = sub(model);
+        let mt = sub_name(model);
         return Some(pick(
             locale,
             format!("{mt}（{n} 次）"),
@@ -2727,7 +2751,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(rest) = s.strip_prefix("本地模型 · ") {
-        let rt = sub(rest);
+        let rt = sub_name(rest);
         return Some(pick(
             locale,
             format!("本機模型 · {rt}"),
@@ -2735,7 +2759,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(rest) = s.strip_prefix("专用翻译模型 · ") {
-        let rt = sub(rest);
+        let rt = sub_name(rest);
         return Some(pick(
             locale,
             format!("專用翻譯模型 · {rt}"),
@@ -2817,10 +2841,158 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(models) = s.strip_prefix("包含模型：") {
+        let mt = sub_name(models);
         return Some(pick(
             locale,
-            format!("包含模型：{models}"),
-            format!("Included models: {models}"),
+            format!("包含模型：{mt}"),
+            format!("Included models: {mt}"),
+        ));
+    }
+    if let Some((base, warns)) = split_pattern(
+        s,
+        "",
+        "（但旧目录部分文件未能清理：",
+        "，可稍后手动删除）",
+    ) {
+        let bt = sub(base);
+        let wt_en = warns.replace('、', ", ");
+        return Some(pick(
+            locale,
+            format!("{bt}（但舊目錄部分檔案未能清理：{warns}，可稍後手動刪除）"),
+            format!("{bt} (Some files in the old folder could not be cleaned up: {wt_en}; you can remove them manually later)"),
+        ));
+    }
+    if let Some(warns) = strip_surround(
+        s,
+        "数据目录已切换，但旧目录部分文件未能清理（",
+        "），可稍后手动删除。",
+    ) {
+        let wt_en = warns.replace('、', ", ");
+        return Some(pick(
+            locale,
+            format!("資料目錄已切換，但舊目錄部分檔案未能清理（{warns}），可稍後手動刪除。"),
+            format!("Data directory switched, but some files in the old folder could not be cleaned up ({wt_en}); you can remove them manually later."),
+        ));
+    }
+    if let Some((copied, total)) = split_pattern(s, "", "/", " 个文件")
+        && is_number_token(copied)
+        && is_number_token(total)
+    {
+        return Some(pick(
+            locale,
+            format!("{copied}/{total} 個檔案"),
+            format!("{copied}/{total} files"),
+        ));
+    }
+    if let Some(name) = strip_surround(s, "填入 ", " 密钥") {
+        let nt = sub_name(name);
+        return Some(pick(
+            locale,
+            format!("填入 {nt} 金鑰"),
+            format!("Enter {nt} API Key"),
+        ));
+    }
+    if let Some((n, label)) = split_pattern(s, "第 ", " 步：", "")
+        && is_number_token(n)
+    {
+        let lt = sub(label);
+        return Some(pick(
+            locale,
+            format!("第 {n} 步：{lt}"),
+            format!("Step {n}: {lt}"),
+        ));
+    }
+    if let Some((pid, expected)) = split_pattern(
+        s,
+        "更新资产归属产品（",
+        "）与原生测试版（",
+        "）不一致，已拒绝",
+    ) {
+        return Some(pick(
+            locale,
+            format!("更新資產歸屬產品（{pid}）與原生測試版（{expected}）不一致，已拒絕"),
+            format!("Update asset product ({pid}) does not match native beta ({expected}); rejected"),
+        ));
+    }
+    if let Some((ch, expected)) = split_pattern(
+        s,
+        "更新通道「",
+        "」不属于原生测试版独立通道（",
+        "），已拒绝",
+    ) {
+        return Some(pick(
+            locale,
+            format!("更新通道「{ch}」不屬於原生測試版獨立通道（{expected}），已拒絕"),
+            format!("Update channel \"{ch}\" does not belong to native beta channel ({expected}); rejected"),
+        ));
+    }
+    if let Some(fname) = strip_surround(
+        s,
+        "安装包「",
+        "」不是原生测试版专属资产（可能属于正式版），已拒绝操作",
+    ) {
+        return Some(pick(
+            locale,
+            format!("安裝套件「{fname}」不是原生測試版專屬資產（可能屬於正式版），已拒絕操作"),
+            format!("Installer \"{fname}\" is not a native beta asset (may belong to stable); operation rejected"),
+        ));
+    }
+    if let Some((dir, err)) = split_pattern(s, "读取目录 ", " 失败：", "") {
+        return Some(pick(
+            locale,
+            format!("讀取目錄 {dir} 失敗：{err}"),
+            format!("Failed to read folder {dir}: {err}"),
+        ));
+    }
+    if let Some((dir, err)) = split_pattern(s, "遍历目录 ", " 失败：", "") {
+        return Some(pick(
+            locale,
+            format!("遍歷目錄 {dir} 失敗：{err}"),
+            format!("Failed to traverse folder {dir}: {err}"),
+        ));
+    }
+    if let Some((path, err)) = split_pattern(s, "读取文件属性 ", " 失败：", "") {
+        return Some(pick(
+            locale,
+            format!("讀取檔案屬性 {path} 失敗：{err}"),
+            format!("Failed to read file metadata for {path}: {err}"),
+        ));
+    }
+    if let Some((rel, err)) = split_pattern(s, "备份目标目录已有文件失败（", "）：", "") {
+        return Some(pick(
+            locale,
+            format!("備份目標目錄已有檔案失敗（{rel}）：{err}"),
+            format!("Failed to back up existing target file ({rel}): {err}"),
+        ));
+    }
+    if let Some((got, exp)) = split_pattern(s, "校验失败：已复制文件数 ", " 与源端 ", " 不一致") {
+        return Some(pick(
+            locale,
+            format!("驗證失敗：已複製檔案數 {got} 與來源端 {exp} 不一致"),
+            format!("Verification failed: copied file count {got} does not match source {exp}"),
+        ));
+    }
+    if let Some((path, err)) = split_pattern(s, "校验失败：无法读取目标文件 ", "（", "）") {
+        return Some(pick(
+            locale,
+            format!("驗證失敗：無法讀取目標檔案 {path}（{err}）"),
+            format!("Verification failed: unable to read target file {path} ({err})"),
+        ));
+    }
+    if let Some((path, rest)) = split_pattern(s, "校验失败：文件 ", " 字节数 ", " 不一致")
+        && let Some((actual, exp)) = rest.split_once(" 与源端 ")
+    {
+        return Some(pick(
+            locale,
+            format!("驗證失敗：檔案 {path} 位元組數 {actual} 與來源端 {exp} 不一致"),
+            format!("Verification failed: file {path} size {actual} does not match source {exp}"),
+        ));
+    }
+    if let Some((got, exp)) = split_pattern(s, "校验失败：目标字节数 ", " 与源端 ", " 不一致") {
+        return Some(pick(
+            locale,
+            format!("驗證失敗：目標位元組數 {got} 與來源端 {exp} 不一致"),
+            format!("Verification failed: target byte count {got} does not match source {exp}"),
         ));
     }
     if let Some(backup) = s.strip_prefix(
@@ -3107,6 +3279,30 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ("卸载模型失败（请确认模型未在使用中）：", "卸載模型失敗（請確認模型未在使用中）：", "Failed to uninstall model (make sure it is not in use): "),
         ("请先配置插件密钥字段：", "請先設定外掛金鑰欄位：", "Please configure plugin secret field: "),
         ("测试版数据目录不可写：", "測試版資料目錄不可寫入：", "Beta data directory is not writable: "),
+        ("重置失败：", "重設失敗：", "Reset failed: "),
+        ("磁盘数据已清理，但重置偏好写入失败：", "磁碟資料已清理，但重設偏好寫入失敗：", "Disk data cleared, but saving reset preferences failed: "),
+        ("请求辅助功能权限失败：", "請求輔助使用權限失敗：", "Failed to request Accessibility permission: "),
+        ("无法打开浏览器：", "無法開啟瀏覽器：", "Unable to open browser: "),
+        ("重新扫描失败：", "重新掃描失敗：", "Rescan failed: "),
+        ("目标目录写入校验失败：", "目標目錄寫入驗證失敗：", "Target folder write check failed: "),
+        ("无法检查目标目录内容：", "無法檢查目標目錄內容：", "Unable to inspect target folder contents: "),
+        ("数据目录包含不允许迁移的符号链接：", "資料目錄包含不允許遷移的符號連結：", "Data folder contains a symlink that cannot be migrated: "),
+        ("无法查询目标磁盘剩余空间：", "無法查詢目標磁碟剩餘空間：", "Unable to check free disk space on target: "),
+        ("检查备份目录属性失败：", "檢查備份目錄屬性失敗：", "Failed to inspect backup folder metadata: "),
+        ("创建恢复备份目录失败：", "建立復原備份目錄失敗：", "Failed to create backup folder: "),
+        ("检查目标文件失败：", "檢查目標檔案失敗：", "Failed to inspect target file: "),
+        ("目标中存在无法安全备份的符号链接或目录碰撞：", "目標中存在無法安全備份的符號連結或目錄衝突：", "Target contains a symlink or folder conflict that cannot be safely backed up: "),
+        ("创建备份子目录失败：", "建立備份子目錄失敗：", "Failed to create backup subfolder: "),
+        ("创建目录失败：", "建立目錄失敗：", "Failed to create folder: "),
+        ("打开源文件失败：", "開啟來源檔案失敗：", "Failed to open source file: "),
+        ("创建目标文件失败：", "建立目標檔案失敗：", "Failed to create target file: "),
+        ("读取源文件失败：", "讀取來源檔案失敗：", "Failed to read source file: "),
+        ("写入目标文件失败：", "寫入目標檔案失敗：", "Failed to write target file: "),
+        ("落盘目标文件失败：", "寫入磁碟目標檔案失敗：", "Failed to flush target file to disk: "),
+        ("校验失败：目标缺少文件 ", "驗證失敗：目標缺少檔案 ", "Verification failed: target is missing file "),
+        ("读取日志目录失败：", "讀取日誌目錄失敗：", "Failed to read log folder: "),
+        ("枚举日志文件失败：", "列舉日誌檔案失敗：", "Failed to list log files: "),
+        ("删除日志文件失败：", "刪除日誌檔案失敗：", "Failed to delete log file: "),
         ("测试版数据目录写入校验失败：", "測試版資料目錄寫入驗證失敗：", "Beta data directory write check failed: "),
         ("安装包文件名非法：", "安裝套件檔案名稱非法：", "Invalid installer filename: "),
         ("安装包扩展名与当前平台不匹配：", "安裝套件副檔名與目前平台不相符：", "Installer extension does not match current platform: "),
@@ -3143,6 +3339,16 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
 
     if let Some(localized) = localize_model_suffixes(locale, s) {
         return Some(localized);
+    }
+
+    for sep in [" / ", " · "] {
+        if s.contains(sep) {
+            let parts: Vec<String> = s.split(sep).map(sub).collect();
+            let joined = parts.join(sep);
+            if joined != s {
+                return Some(joined);
+            }
+        }
     }
 
     None
@@ -3197,8 +3403,20 @@ mod tests {
         assert_eq!(t_for(Locale::En, "管理 (5)"), "Manage (5)");
         assert_eq!(t_for(Locale::En, "说话人 2"), "Speaker 2");
         assert_eq!(
-            t_for(Locale::En, "同步失败：网络超时"),
-            "Sync failed: Network timeout"
+            t_for(Locale::En, "同步失败：模型加载失败"),
+            "Sync failed: Failed to load model"
+        );
+        assert_eq!(
+            t_for(Locale::En, "发现 1 个本地模型、2 个官方插件 可更新，点击「查看更新」前往升级"),
+            "Updates available for 1 local model & 2 official plugins; click \"View Updates\" to upgrade"
+        );
+        assert_eq!(
+            t_for(Locale::En, "阿里云百炼 / qwen4-max"),
+            "Alibaba DashScope / qwen4-max"
+        );
+        assert_eq!(
+            t_for(Locale::En, "3/10 个文件"),
+            "3/10 files"
         );
         assert_eq!(
             t_for(Locale::En, "成功 1 次 · 输出 9 字 · 口述 0 分钟 · 估算节省 0 分钟"),

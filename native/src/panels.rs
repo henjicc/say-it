@@ -330,7 +330,7 @@ fn ai(s: Studio, pro: bool) -> View {
                     .px(px(6.))
                     .mr(px(-6.))
                     .gap(px(6.))
-                    .hover(move |v| v.bg(rgb(t.surface)))
+                    .hover(move |v| v.bg(t.surface_bg()))
                     .child(line(label, 13., color).min_w(px(0.)).truncate())
                     .child(glyph(NEXT, t.muted, 14.))
             }),
@@ -357,7 +357,7 @@ fn ai(s: Studio, pro: bool) -> View {
                         .px(px(6.))
                         .mr(px(-6.))
                         .gap(px(6.))
-                        .hover(move |v| v.bg(rgb(t.surface)))
+                        .hover(move |v| v.bg(t.surface_bg()))
                         .child(line(label, 13., color).min_w(px(0.)).truncate())
                         .child(glyph(NEXT, t.muted, 14.))
                 }),
@@ -990,7 +990,7 @@ fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> O
             }
             if !p.asr_visibility.get(&m.id).copied().unwrap_or(true) {
                 return Some(UsageIssue {
-                    text: format!("{name} 的该识别模型已隐藏或不可用。"),
+                    text: format!("{name} 的该模型已隐藏或不可用。"),
                     is_err: false,
                     action: Some(("前往启用", tab, custom)),
                 });
@@ -998,14 +998,14 @@ fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> O
             return None;
         }
     }
+    if task == Task::Optimize && p.is_acp_route(task) {
+        return Some(UsageIssue {
+            text: "字幕 AI 优化不支持 Agent（ACP），请改选云端或本地模型".into(),
+            is_err: true,
+            action: None,
+        });
+    }
     if let Some(svc) = p.service(task) {
-        if svc.endpoint.starts_with("acp:") && task == Task::Optimize {
-            return Some(UsageIssue {
-                text: "字幕 AI 优化不支持 Agent（ACP），请改选云端或本地模型".into(),
-                is_err: true,
-                action: None,
-            });
-        }
         return service_usage_issue(p, svc);
     }
     if let Some(id) = route
@@ -1079,7 +1079,7 @@ fn live_interpret_usage_issue(p: &Preferences) -> Option<UsageIssue> {
     }
     if !p.asr_visibility.get(&m.id).copied().unwrap_or(true) {
         return Some(UsageIssue {
-            text: format!("{name} 的该识别模型已隐藏或不可用。"),
+            text: format!("{name} 的该模型已隐藏或不可用。"),
             is_err: false,
             action: Some(("前往启用", tab, custom)),
         });
@@ -1173,11 +1173,13 @@ fn uses(s: Studio, pro: bool) -> View {
                         action: None,
                     });
                 }
-                if p.pending_default().is_some() {
+                if let Some((provider_id, _)) = p.pending_default() {
+                    let (tab, custom) = provider_tab_for_key(p, provider_id);
+                    let name = provider_display_name(p, provider_id);
                     return Some(UsageIssue {
-                        text: "所选大模型不可用，请检查密钥和模型显示设置".into(),
+                        text: format!("{name} 还没有填写密钥。"),
                         is_err: true,
-                        action: None,
+                        action: Some(("去填写", tab, custom)),
                     });
                 }
                 p.default_service()
@@ -1279,7 +1281,16 @@ pub fn model_actions(s: Studio) -> View {
                         Ok((detected, issues)) => {
                             let _ = s.installed.try_set(detected);
                             if let Some((name, err)) = issues.first() {
-                                let _ = s.message.try_set(format!("{name}：{err}"));
+                                let sep = if crate::i18n::current() == crate::i18n::Locale::En {
+                                    ": "
+                                } else {
+                                    "："
+                                };
+                                let _ = s.message.try_set(format!(
+                                    "{}{sep}{}",
+                                    crate::i18n::t(name),
+                                    crate::i18n::t(err)
+                                ));
                             } else {
                                 let _ = s.message.try_set("已重新扫描并校验本地模型".into());
                             }
@@ -1492,7 +1503,7 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                         .px(px(14.))
                         .h(px(64.))
                         .gap(px(10.))
-                        .bg(rgb(t.surface))
+                        .bg(t.surface_bg())
                         .border_1()
                         .border_color(rgb(t.edge))
                         .child(glyph(
@@ -1554,7 +1565,7 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(rgb(t.line))
-                    .bg(rgb(t.surface))
+                    .bg(t.surface_bg())
                     .child(
                         view()
                             .w(px(32.))
@@ -1602,7 +1613,7 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                 .rounded(px(8.))
                 .border_1()
                 .border_dashed()
-                .bg(rgb(t.surface))
+                .bg(t.surface_bg())
                 .border_color(move || -> AdaptiveColor {
                     rgb(if hover.get() { t.accent } else { t.edge }).into()
                 })
@@ -1615,7 +1626,7 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                         .justify_center()
                         .when(s.layout.get_untracked() == Layout::Pro, |v| {
                             v.rounded_full()
-                                .bg(rgb(t.strong))
+                                .bg(t.strong_bg())
                                 .w(px(46.))
                                 .h(px(46.))
                                 .mb(px(6.))
@@ -2042,7 +2053,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 .rounded(px(4.))
                                 .border_1()
                                 .border_color(rgb(t.line))
-                                .bg(rgb(t.surface))
+                                .bg(t.surface_bg())
                                 .px(px(6.))
                                 .py(px(1.))
                                 .child(
@@ -2627,19 +2638,20 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 ))
                 .child(
                     view()
+                        .label(crate::i18n::t("外观预览").into_owned())
                         .flex_row()
                         .flex_wrap()
                         .gap(px(12.))
                         .items_center()
                         .py(px(12.))
-                        .child(button("主要操作", true, || {}).h(px(28.)))
-                        .child(secondary("次要操作", || {}))
+                        .child(button("主要操作", true, || {}).h(px(26.)))
+                        .child(secondary("次要操作", || {}).h(px(26.)))
                         .child(
                             view()
                                 .rounded_full()
                                 .h(px(6.))
                                 .w(px(96.))
-                                .bg(rgb(t.strong))
+                                .bg(t.strong_bg())
                                 .child(
                                     view()
                                         .rounded_full()
@@ -2886,11 +2898,11 @@ pub fn more(s: Studio) -> View {
         .rounded(px(8.))
         .border_1()
         .border_color(rgb(t.line))
-        .bg(rgb(t.surface))
+        .bg(t.surface_bg())
         .flex_col()
         .items_start()
         .justify_between()
-        .hover(move |v| v.border_color(rgb(t.edge)).bg(rgb(t.hover)))
+        .hover(move |v| v.border_color(rgb(t.edge)).bg(t.hover_bg()))
         .child(
             view()
                 .w_full()
@@ -3350,7 +3362,7 @@ fn slider_parts(
             _ => {}
         })
         .child(
-            view().rounded_full().h(px(4.)).bg(rgb(t.strong)).child(
+            view().rounded_full().h(px(4.)).bg(t.strong_bg()).child(
                 view()
                     .h_full()
                     .rounded_full()
@@ -3593,7 +3605,18 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
                 }
             }
         };
-        let bad = move || parse_color(&code.get()).is_none_or(|c| !key.valid(c));
+        let bad = move || {
+            let raw = code.get();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let parsed = parse_color(trimmed);
+            if parsed == Some(current.get()) {
+                return false;
+            }
+            parsed.is_none_or(|c| !key.valid(c))
+        };
         let err_msg = move || -> &'static str {
             if parse_color(&code.get()).is_none() {
                 "请输入 3 位或 6 位颜色代码，例如 #369 或 #336699。"
@@ -3635,7 +3658,9 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
                 .on_blur(commit)
                 .on_submit(move |_: &str| commit()),
             )
-            .child(when(bad, move || line(err_msg(), 11.5, t.err)))
+            .when(!(in_popup && changing_theme), |v| {
+                v.child(when(bad, move || line(err_msg(), 11.5, t.err)))
+            })
     };
     let size = if small {
         24.
@@ -3731,8 +3756,20 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
                     },
                 ))
                 .when(changing_theme, |v| {
+                    let popup_bad = move || {
+                        let raw = code.get();
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return false;
+                        }
+                        let c = candidate.get();
+                        if c == Some(current.get()) {
+                            return false;
+                        }
+                        c.is_none_or(|v| !key.valid(v))
+                    };
                     v.child(when(
-                        move || candidate.get().is_none_or(|c| !key.valid(c)),
+                        popup_bad,
                         move || {
                             line(
                                 if candidate.get().is_none() {
@@ -3743,7 +3780,7 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
                                     "亮色调需要足够浅的背景，这个颜色下文字会看不清。"
                                 },
                                 12.,
-                                RED,
+                                t.err,
                             )
                         },
                     ))

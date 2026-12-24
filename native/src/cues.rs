@@ -747,7 +747,7 @@ pub fn picker(s: Studio) -> View {
                                     })
                                     .into()
                                 })
-                                .bg(rgb(t.surface))
+                                .bg(t.surface_bg())
                                 .shadow_sm()
                                 .child(dynamic(move || {
                                     if active.get() && !custom_file {

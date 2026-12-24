@@ -3232,17 +3232,17 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                                                 .justify_start()
                                                                 .gap(px(8.))
                                                                 .bg(move || {
-                                                                    rgb(if active {
-                                                                        t.soft
+                                                                    if active {
+                                                                        rgb(t.soft)
                                                                     } else if menu_cursor.get()
                                                                         == Some(i)
                                                                     {
-                                                                        t.hover
+                                                                        t.hover_bg()
                                                                     } else {
-                                                                        t.overlay
-                                                                    })
+                                                                        t.overlay_bg()
+                                                                    }
                                                                 })
-                                                                .hover(move |v| v.bg(rgb(t.hover)))
+                                                                .hover(move |v| v.bg(t.hover_bg()))
                                                                 .child(crate::provider::brand(
                                                                     &icon_key, 15.,
                                                                 ))
@@ -3429,8 +3429,8 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(if active { t.accent } else { t.line }))
-                        .bg(rgb(if active { t.soft } else { t.surface }))
-                        .hover(move |v| v.bg(rgb(if active { t.soft } else { t.hover })))
+                        .bg(if active { rgb(t.soft) } else { t.surface_bg() })
+                        .hover(move |v| v.bg(if active { rgb(t.soft) } else { t.hover_bg() }))
                         .justify_between()
                         .gap(px(10.))
                         .child(

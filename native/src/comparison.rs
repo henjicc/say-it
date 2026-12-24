@@ -155,7 +155,7 @@ fn result(s: Studio, model_key: String) -> View {
             .relative()
             .border_1()
             .border_color(rgb(t.line))
-            .bg(rgb(t.surface))
+            .bg(t.surface_bg())
             .rounded(px(8.))
             .child(
                 scroll().element_ref(&scroller).flex_1().child(
@@ -267,7 +267,7 @@ pub fn panel(s: Studio) -> View {
                             .border_color(rgb(t.line))
                             .p(px(4.))
                             .gap(px(4.))
-                            .bg(rgb(t.surface))
+                            .bg(t.surface_bg())
                             .children(["录音", "上传音频文件"].into_iter().enumerate().map(
                                 move |(i, name)| {
                                     dynamic(move || {
@@ -312,7 +312,11 @@ pub fn panel(s: Studio) -> View {
                                         rgb(if drag_over.get() { t.accent } else { t.line })
                                     })
                                     .bg(move || {
-                                        rgb(if drag_over.get() { t.soft } else { t.surface })
+                                        if drag_over.get() {
+                                            rgb(t.soft)
+                                        } else {
+                                            t.surface_bg()
+                                        }
                                     })
                                     .on_file_drag_enter(move |_: &FileDragEvent| {
                                         if !untracked(disabled) {
@@ -406,7 +410,7 @@ pub fn panel(s: Studio) -> View {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(rgb(t.err))
-                    .bg(rgb(t.surface))
+                    .bg(t.surface_bg())
                     .child(
                         text(move || crate::i18n::t(&s.comparison.global_error.get()).into_owned())
                             .font_family(FONT)

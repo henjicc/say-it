@@ -11,7 +11,7 @@ fn guide_button(s: Studio, outlined: bool) -> View {
         .when(outlined, |v| {
             v.border_1()
                 .border_color(rgb(t.edge))
-                .bg(rgb(t.surface))
+                .bg(t.surface_bg())
                 .shadow_sm()
         })
         .child(glyph(BOOK, t.muted, 14.))
@@ -22,7 +22,7 @@ fn surface() -> View {
     let t = theme();
     view()
         .w_full()
-        .bg(rgb(t.surface))
+        .bg(t.surface_bg())
         .border_1()
         .border_color(rgb(t.line))
         .rounded(px(8.))
@@ -332,7 +332,7 @@ fn run_button(s: Studio) -> View {
             s.start(Page::Assistant,engine::Source::Interpret(bus))
         });
         let v=if unavailable{
-            v.bg(rgb(t.strong)).disabled(true).disabled_style(|d| d.opacity(1.))
+            v.bg(t.strong_bg()).disabled(true).disabled_style(|d| d.opacity(1.))
         }else{
             primary_face(v)
         };
@@ -928,7 +928,7 @@ fn diagram(index: usize, english: bool) -> View {
             .rounded(px(8.))
             .border_1()
             .border_color(rgb(if active { t.soft_border } else { t.edge }))
-            .bg(rgb(if active { t.soft } else { t.surface }))
+            .bg(if active { rgb(t.soft) } else { t.surface_bg() })
             .items_center()
             .justify_center()
             .child(

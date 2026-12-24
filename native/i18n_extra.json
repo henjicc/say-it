@@ -3559,10 +3559,6 @@
     "重新整理中…",
     "Refreshing…"
   ],
-  "会清除自定义规则": [
-    "會清除自訂規則",
-    "Clears custom rules"
-  ],
   "恢复默认软件分类": [
     "恢復預設軟體分類",
     "Reset App Categories"
@@ -4735,10 +4731,6 @@
     "問答",
     "Q&A"
   ],
-  "网络超时": [
-    "網路逾時",
-    "Network timeout"
-  ],
   "网络连接超时": [
     "網路連線逾時",
     "Network connection timed out"
@@ -5594,5 +5586,201 @@
   "用于实时双语字幕翻译。大模型的译文会比专用翻译模型晚一些出来。": [
     "用於即時雙語字幕翻譯。大型模型的譯文會比專用翻譯模型晚一些出來。",
     "Used for live bilingual captions. LLMs stream translations slightly slower than dedicated translation models."
+  ],
+  "已常驻内存，随时响应": [
+    "已常駐記憶體，隨時回應",
+    "Pinned in memory, ready anytime"
+  ],
+  "已自动待命，随时响应": [
+    "已自動待命，隨時回應",
+    "Auto standby, ready anytime"
+  ],
+  "正在预热加载模型…": [
+    "正在預熱載入模型…",
+    "Warming up model…"
+  ],
+  "显存紧张，已暂让显存": [
+    "顯示記憶體吃緊，已暫讓顯示記憶體",
+    "Low VRAM; yielded temporarily"
+  ],
+  "模型加载失败": [
+    "模型載入失敗",
+    "Failed to load model"
+  ],
+  "等待加载…": [
+    "等待載入…",
+    "Waiting to load…"
+  ],
+  "首次使用引导": [
+    "首次使用引導",
+    "Getting Started"
+  ],
+  "可用更新提醒": [
+    "可用更新提醒",
+    "Available Updates"
+  ],
+  "已有纪要，可重新生成覆盖": [
+    "已有紀要，可重新產生覆蓋",
+    "Summary ready; regenerate to overwrite"
+  ],
+  "请先结束当前录音任务": [
+    "請先結束目前的錄音任務",
+    "Finish the current recording first"
+  ],
+  "正在录制会议，请先停止录制": [
+    "正在錄製會議，請先停止錄製",
+    "Meeting recording is in progress; stop it first"
+  ],
+  "测试期间开始了语音输入，本次测试已中止": [
+    "測試期間開始了語音輸入，本次測試已中止",
+    "Dictation started during the test; test aborted"
+  ],
+  "智能处理失败，已注入原文": [
+    "智慧處理失敗，已注入原文",
+    "Smart processing failed; inserted raw text"
+  ],
+  "智能处理失败，原文已复制到剪贴板": [
+    "智慧處理失敗，原文已複製到剪貼簿",
+    "Smart processing failed; raw text copied to clipboard"
+  ],
+  "智能处理失败，原文已保存在历史记录": [
+    "智慧處理失敗，原文已儲存在歷史記錄",
+    "Smart processing failed; raw text saved to history"
+  ],
+  "智能处理失败，已保留原文": [
+    "智慧處理失敗，已保留原文",
+    "Smart processing failed; kept raw text"
+  ],
+  "不支持的文件格式，请选择常见音频或视频文件": [
+    "不支援的檔案格式，請選擇常見音訊或視訊檔案",
+    "Unsupported file format; please choose a common audio or video file"
+  ],
+  "请先完成首次设置引导后再开启实时字幕": [
+    "請先完成首次設定引導後再開啟即時字幕",
+    "Complete initial setup before starting live captions"
+  ],
+  "当前有其他任务正在进行，请先结束后再开启实时字幕": [
+    "目前有其他任務正在進行，請先結束後再開啟即時字幕",
+    "Another task is running; finish it before starting live captions"
+  ],
+  "当前正在使用悬浮球听写，请先结束本次听写": [
+    "目前正在使用懸浮球聽寫，請先結束本次聽寫",
+    "Floating orb dictation is active; finish it first"
+  ],
+  "正在自动续期插件登录会话…": [
+    "正在自動續期外掛登入工作階段…",
+    "Refreshing plugin login session…"
+  ],
+  "正在清理浏览器数据…": [
+    "正在清理瀏覽器資料…",
+    "Clearing browser data…"
+  ],
+  "供应商没有返回可用模型，已保留原模型列表": [
+    "供應商沒有傳回可用模型，已保留原模型清單",
+    "Provider returned no available models; kept existing list"
+  ],
+  "供应商配置在获取模型期间发生变化，请重新刷新": [
+    "供應商設定在取得模型期間發生變化，請重新重新整理",
+    "Provider settings changed while fetching models; please refresh again"
+  ],
+  "麦克风被这台电脑的管理策略禁用": [
+    "麥克風被這台電腦的管理原則停用",
+    "Microphone is disabled by device policy"
+  ],
+  "大语言模型只返回了未完成的思考过程，请关闭该模型的推理或提高最大输出 Token": [
+    "大型語言模型只傳回了未完成的思考過程，請關閉該模型的推理或提高最大輸出 Token",
+    "Model returned only incomplete reasoning; disable reasoning or raise max output tokens"
+  ],
+  "大语言模型没有返回可用的最终文本": [
+    "大型語言模型沒有傳回可用的最終文字",
+    "Model returned no usable final text"
+  ],
+  "模型发现线程异常退出": [
+    "模型探索執行緒異常結束",
+    "Model discovery worker exited unexpectedly"
+  ],
+  "检查更新超时，请稍后重试": [
+    "檢查更新逾時，請稍後重試",
+    "Update check timed out; please try again"
+  ],
+  "正在打开登录…": [
+    "正在開啟登入…",
+    "Opening login…"
+  ],
+  "正在切换目录…": [
+    "正在切換目錄…",
+    "Switching folder…"
+  ],
+  "引导步骤": [
+    "引導步驟",
+    "Setup steps"
+  ],
+  "个模型": [
+    "個模型",
+    "models"
+  ],
+  "暂停下载（保留已下载进度）": [
+    "暫停下載（保留已下載進度）",
+    "Pause download (keep progress)"
+  ],
+  "取消下载并清理未完成文件": [
+    "取消下載並清理未完成檔案",
+    "Cancel download and clean up partial files"
+  ],
+  "macOS 上 CapsLock 仅支持按一下开关模式": [
+    "macOS 上 CapsLock 僅支援按一下開關模式",
+    "Caps Lock only supports toggle mode on macOS"
+  ],
+  "显示内容": [
+    "顯示內容",
+    "Show content"
+  ],
+  "隐藏内容": [
+    "隱藏內容",
+    "Hide content"
+  ],
+  "数据目录并发写入过多，请稍后重试": [
+    "資料目錄並行寫入過多，請稍後重試",
+    "Too many concurrent writes to data directory; try again later"
+  ],
+  "路径或其上级目录包含符号链接或目录联接点，已拒绝操作": [
+    "路徑或其上層目錄包含符號連結或目錄聯結點，已拒絕操作",
+    "Path or parent contains a symlink or junction; operation blocked"
+  ],
+  "路径解析后指向正式版数据目录，已拒绝操作": [
+    "路徑解析後指向正式版資料目錄，已拒絕操作",
+    "Resolved path points to the stable data directory; operation blocked"
+  ],
+  "无法定位目标磁盘分区": [
+    "無法定位目標磁碟分割區",
+    "Unable to locate target disk volume"
+  ],
+  "目标路径包含非法字符": [
+    "目標路徑包含無效字元",
+    "Target path contains invalid characters"
+  ],
+  "无法查询目标磁盘剩余空间": [
+    "無法查詢目標磁碟剩餘空間",
+    "Unable to check free space on target disk"
+  ],
+  "备份基础目录是符号链接或非目录，已拒绝恢复备份": [
+    "備份基礎目錄是符號連結或非目錄，已拒絕復原備份",
+    "Backup base path is a symlink or not a folder; backup restore blocked"
+  ],
+  "目标子路径是符号链接或非目录，已拒绝迁移": [
+    "目標子路徑是符號連結或非目錄，已拒絕遷移",
+    "Target subpath is a symlink or not a folder; migration blocked"
+  ],
+  "更新缓存目录非法或指向正式版目录，已拒绝安装": [
+    "更新快取目錄無效或指向正式版目錄，已拒絕安裝",
+    "Invalid update cache directory or points to stable data; install blocked"
+  ],
+  "安装包元数据无效，已拒绝安装": [
+    "安裝套件中繼資料無效，已拒絕安裝",
+    "Invalid installer metadata; install blocked"
+  ],
+  "未找到已校验的原生测试版安装包": [
+    "找不到已驗證的原生測試版安裝套件",
+    "Verified native beta installer not found"
   ]
 }
