@@ -2981,51 +2981,64 @@ pub fn dialog(s: Studio) -> View {
         .justify_end()
         .items_center()
         .gap(px(8.))
-        .pt(px(12.))
-        .mt(px(4.))
+        .px(px(20.))
+        .py(px(12.))
         .border_t_1()
         .border_color(rgb(t.line));
     let _ = model;
-    body.child(dynamic(move || {
-        if !installing.get() {
-            return view().into_element();
-        }
-        let prog = manager.progress_text.get();
-        let st = manager.status.get();
-        let msg = if !prog.is_empty() {
-            prog
-        } else if st.is_empty() {
-            "正在解包并校验安装包…".to_owned()
+    let body_content = body
+        .px(px(20.))
+        .py(px(16.))
+        .child(dynamic(move || {
+            if !installing.get() {
+                return view().into_element();
+            }
+            let prog = manager.progress_text.get();
+            let st = manager.status.get();
+            let msg = if !prog.is_empty() {
+                prog
+            } else if st.is_empty() {
+                "正在解包并校验安装包…".to_owned()
+            } else {
+                st.to_owned()
+            };
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .py(px(4.))
+                .child(line(msg, 12.5, t.accent))
+                .into_element()
+        }))
+        .child(dynamic(move || {
+            view().when_some(failed_error.get(), |v, err| {
+                v.child(line(err, 12.5, t.err).py(px(2.)))
+            })
+        }));
+    view()
+        .child(scroll().max_h(px(420.)).child(body_content))
+        .child(if remove || danger {
+            footer
+                .child(danger_hover_button(label, submit).disabled(disabled).h(px(26.)))
+                .child(
+                    cancel_primary_button("取消", !s.preview, close)
+                        .disabled(move || installing.get())
+                        .h(px(26.)),
+                )
         } else {
-            st.to_owned()
-        };
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .py(px(4.))
-            .child(line(msg, 12.5, t.accent))
-            .into_element()
-    }))
-    .child(dynamic(move || {
-        view().when_some(failed_error.get(), |v, err| {
-            v.child(line(err, 12.5, t.err).py(px(2.)))
+            footer
+                .child(
+                    secondary("取消", close)
+                        .disabled(move || installing.get())
+                        .h(px(26.)),
+                )
+                .child(dynamic(move || {
+                    let btn_lbl = if failed_error.with(Option::is_some) {
+                        "重试安装"
+                    } else {
+                        label
+                    };
+                    button(btn_lbl, true, submit).disabled(disabled).h(px(26.))
+                }))
         })
-    }))
-    .child(if remove || danger {
-        footer
-            .child(danger_hover_button(label, submit).disabled(disabled))
-            .child(cancel_primary_button("取消", !s.preview, close).disabled(move || installing.get()))
-    } else {
-        footer
-            .child(secondary("取消", close).disabled(move || installing.get()))
-            .child(dynamic(move || {
-                let btn_lbl = if failed_error.with(Option::is_some) {
-                    "重试安装"
-                } else {
-                    label
-                };
-                button(btn_lbl, true, submit).disabled(disabled)
-            }))
-    })
 }

@@ -164,14 +164,13 @@ pub(super) fn picker_sources(p: &Preferences) -> Vec<Source> {
         brand: String::new(),
         ready: None,
     };
-    let mut rows = vec![fixed(0, "全部")];
+    let mut rows = vec![fixed(0, "全部"), fixed(usize::MAX, "默认")];
     rows.extend(sources(p, 0).into_iter().map(|mut src| {
         if src.tab == 1 {
             src.name = "本地".into();
         }
         src
     }));
-    rows.push(fixed(usize::MAX, "默认"));
     rows.push(fixed(OTHER_TAB, "其他"));
     rows.push(fixed(crate::plugins::TAB, "插件"));
     rows
@@ -390,5 +389,8 @@ fn dragged_source_order_preserves_hidden_providers_and_picker_ids() {
     assert_eq!(p.model_source_order.last().unwrap(), "llm-deepseek");
     assert_eq!(sources(&p, 0)[0].tab, FIRST);
     let menu = picker_sources(&p);
-    assert_eq!([menu[0].tab, menu[1].tab, menu[2].tab], [0, FIRST, 1]);
+    assert_eq!(
+        [menu[0].tab, menu[1].tab, menu[2].tab, menu[3].tab],
+        [0, usize::MAX, FIRST, 1]
+    );
 }

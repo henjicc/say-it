@@ -701,10 +701,11 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
         )
         .child(
             view()
+                .role(AccessibilityRole::Dialog)
                 .w_full()
                 .max_w(px(512.))
                 .max_h(relative(1.))
-                .bg(rgb(t.overlay))
+                .bg(t.overlay_bg())
                 .rounded(px(10.))
                 .border_1()
                 .border_color(rgb(t.edge))

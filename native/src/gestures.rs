@@ -450,13 +450,9 @@ pub fn controls(s: Studio, pro: bool) -> View {
             if on_rapid != want_rapid {
                 return view().into_element();
             }
-            raw_line(
-                format!("{}：{}", crate::i18n::t("鼠标手势暂不可用"), crate::i18n::t(&err)),
-                12.,
-                theme().err,
-            )
-            .pb(px(6.))
-            .into_element()
+            line(format!("鼠标手势暂不可用：{err}"), 12., theme().err)
+                .pb(px(6.))
+                .into_element()
         })
     };
     view()

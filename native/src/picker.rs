@@ -328,7 +328,7 @@ impl Picker {
                 .with(|p| crate::ime_panel::ranking_label(&p.ime).into()),
             Self::UiLocale => s
                 .prefs
-                .with(|p| crate::settings_ext::locale_label(&p.ui_locale).into()),
+                .with(|p| crate::settings_ext::locale_display_label(&p.ui_locale)),
             Self::Reasoning => s.prefs.with(|p| p.assistant.reasoning.label().into()),
             Self::Template(tab) => s.prefs.with(|p| {
                 let c = &p.assistant.templates[tab];
@@ -508,7 +508,7 @@ impl Picker {
                 .collect()),
             Self::UiLocale => Ok(crate::settings_ext::UI_LOCALES
                 .iter()
-                .map(|(_, l)| (*l).to_owned())
+                .map(|(code, _)| crate::settings_ext::locale_display_label(code))
                 .collect()),
             Self::Reasoning => Ok(services::Thinking::LEVELS
                 .map(|v| v.label().into())
@@ -847,6 +847,21 @@ impl Picker {
                                             && !p.assistant.screen_vision_notice_dismissed
                                     });
                                 if !needs_ctx && !needs_vision {
+                                    let needs_ask_text = p.context_enabled()
+                                        && !p.context_online_notice_dismissed
+                                        && candidate.service(engine::Task::Ask).is_some_and(|target| {
+                                            p.service(engine::Task::Ask) != Some(target)
+                                                && !candidate.ask_capabilities_for(target).vision
+                                        });
+                                    if needs_ask_text {
+                                        return Some(
+                                            crate::context_panel::PendingScreenNotice::AssistantTextSwitch {
+                                                route_key: self.title().to_owned(),
+                                                route_value: svc.id.clone(),
+                                                model_label: svc.title(),
+                                            },
+                                        );
+                                    }
                                     return None;
                                 }
                                 Some(crate::context_panel::PendingScreenNotice::UsageDefaultModelSwitch {
@@ -1083,27 +1098,31 @@ pub fn ocr_confirm_dialog(s: Studio) -> View {
     let cancel_ref = element_ref();
     let did_focus = stored(false);
     view()
-        .gap(px(16.))
         .child(
-            line(
-                format!(
-                    "选择“{label}”后，场景感知会把当前窗口截图发送给该第三方供应商进行识别。确认后才会保存选择并发送截图。"
-                ),
-                13.5,
-                t.subtle,
-            )
-            .line_height(nsh_core::LineHeight::Multiple(1.6)),
+            view().px(px(20.)).py(px(16.)).child(
+                line(
+                    format!(
+                        "选择“{label}”后，场景感知会把当前窗口截图发送给该第三方供应商进行识别。确认后才会保存选择并发送截图。"
+                    ),
+                    13.5,
+                    t.subtle,
+                )
+                .line_height(nsh_core::LineHeight::Multiple(1.6)),
+            ),
         )
         .child(
             view()
                 .flex_row()
                 .justify_end()
+                .items_center()
                 .gap(px(8.))
-                .pt(px(12.))
+                .px(px(20.))
+                .py(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
                 .child(
                     secondary("取消", close)
+                        .h(px(26.))
                         .element_ref(&cancel_ref)
                         .on_layout(move |_: &Bounds<Points>| {
                             if !did_focus.replace(true) {
@@ -1111,19 +1130,22 @@ pub fn ocr_confirm_dialog(s: Studio) -> View {
                             }
                         }),
                 )
-                .child(button("确认并使用", true, move || {
-                    let chosen_id = mid.get();
-                    let chosen_provider = pid.get();
-                    s.prefs.update(|p| {
-                        p.ocr_model = chosen_id;
-                        if !chosen_provider.is_empty()
-                            && !p.ocr_approved_providers.iter().any(|x| x == &chosen_provider)
-                        {
-                            p.ocr_approved_providers.push(chosen_provider);
-                        }
-                    });
-                    close();
-                })),
+                .child(
+                    button("确认并使用", true, move || {
+                        let chosen_id = mid.get();
+                        let chosen_provider = pid.get();
+                        s.prefs.update(|p| {
+                            p.ocr_model = chosen_id;
+                            if !chosen_provider.is_empty()
+                                && !p.ocr_approved_providers.iter().any(|x| x == &chosen_provider)
+                            {
+                                p.ocr_approved_providers.push(chosen_provider);
+                            }
+                        });
+                        close();
+                    })
+                    .h(px(26.)),
+                ),
         )
 }
 
@@ -1723,7 +1745,14 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         let natural = entries.with(|items| {
             items
                 .iter()
-                .map(|v| measure_text(&font, &crate::i18n::t(label(v))).0.ceil() + 48.)
+                .map(|v| {
+                    let display = if kind == Picker::UiLocale {
+                        std::borrow::Cow::Borrowed(label(v))
+                    } else {
+                        crate::i18n::t(label(v))
+                    };
+                    measure_text(&font, &display).0.ceil() + 48.
+                })
                 .fold(0., f32::max)
         });
         spawn(async move {
@@ -1934,16 +1963,21 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             v.child(
                 text(move || {
                     selected.with(|v| {
-                        let raw = if loading.get() {
-                            "加载中…"
-                        } else if kind.paused(s) {
-                            "当前模式已暂停"
-                        } else if model && v.is_empty() {
-                            "请选择模型"
+                        if loading.get() {
+                            return crate::i18n::t("加载中…").into_owned();
+                        }
+                        if kind.paused(s) {
+                            return crate::i18n::t("当前模式已暂停").into_owned();
+                        }
+                        if model && v.is_empty() {
+                            return crate::i18n::t("请选择模型").into_owned();
+                        }
+                        let raw = label(v);
+                        if kind == Picker::UiLocale {
+                            raw.to_owned()
                         } else {
-                            label(v)
-                        };
-                        crate::i18n::t(raw).into_owned()
+                            crate::i18n::t(raw).into_owned()
+                        }
                     })
                 })
                 .font_family(FONT)
@@ -2074,6 +2108,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         })
         .when(kind == Picker::Polish, |v| {
             v.child(dynamic(move || {
+                if s.page.get() == Page::Models && s.tab.get() == 0 {
+                    return view();
+                }
                 s.prefs.with(|p| {
                     if p.dictation_service().is_none()
                         && (p.execution == ExecutionMode::Cloud || p.dictation_route().is_some())
@@ -2087,6 +2124,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         })
         .when(matches!(kind, Picker::Asr(_)), |v| {
             v.child(dynamic(move || {
+                if s.page.get() == Page::Models && s.tab.get() == 0 {
+                    return view();
+                }
                 let Picker::Asr(usage) = kind else {
                     return view();
                 };
@@ -2365,10 +2405,18 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     }
                                 })
                                 .child(
-                                    line(title, 13., if active { on_accent() } else { t.muted })
-                                        .min_w(px(0.))
-                                        .truncate()
-                                        .flex_1(),
+                                    if kind == Picker::UiLocale {
+                                        raw_line(
+                                            title.to_owned(),
+                                            13.,
+                                            if active { on_accent() } else { t.muted },
+                                        )
+                                    } else {
+                                        line(title, 13., if active { on_accent() } else { t.muted })
+                                    }
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .flex_1(),
                                 )
                                 .when_some(price_text, |v, price| {
                                     v.child(line(
@@ -2461,7 +2509,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .rounded(px(if model { 10. } else { 8. }))
                 .border_1()
                 .border_color(rgb(t.edge))
-                .bg(rgb(t.overlay))
+                .bg(t.overlay_bg())
                 .shadow(menu_shadow())
                 .transform_origin(TransformOrigin {
                     y: relative(if pos.up { 1. } else { 0. }).into(),
@@ -2738,8 +2786,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                             sources.with(|rows| rows[provider.get_untracked()].clone());
                                         close();
                                         if s.try_go(Page::Models) {
-                                            if source.tab == crate::provider::CUSTOM_TAB {
+                                            let is_standalone_plugin = source.tab
+                                                == crate::plugins::TAB
+                                                && source.key.starts_with("plugin:");
+                                            if source.tab == crate::provider::CUSTOM_TAB
+                                                || is_standalone_plugin
+                                            {
                                                 s.active_custom_provider.set(Some(source.key));
+                                            } else {
+                                                s.active_custom_provider.set(None);
                                             }
                                             let target_tab = if compare {
                                                 1

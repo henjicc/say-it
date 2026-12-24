@@ -238,6 +238,7 @@ struct GroupedModelOption {
     group: String,
     brand: Option<String>,
     value: String,
+    model_id: String,
     label: String,
     price: Option<String>,
     has_token_price: bool,
@@ -312,12 +313,11 @@ fn llm_brand(p: &Preferences, cur: Option<&str>) -> Option<String> {
 
 fn option_group_icon(group: &str, brand: Option<&str>, size: f32) -> AnyElement {
     let t = theme();
+    const SPARKLES: &str = "M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0zM20 3v4M22 5h-4M4 17v2M5 18H3";
     match brand {
         Some("plugin") => glyph(crate::plugins::ICON, t.muted, size).into_element(),
         Some(b) if !b.is_empty() => crate::provider::brand(b, size).into_element(),
-        _ if group == "通用" || group == "默认" => {
-            glyph(icon_path(Page::Models), t.subtle, size).into_element()
-        }
+        _ if group == "通用" || group == "默认" => glyph(SPARKLES, t.subtle, size).into_element(),
         _ => glyph(icon_path(Page::Models), t.subtle, size).into_element(),
     }
 }
@@ -418,6 +418,7 @@ fn dual_column_model_select(
             || o.group.to_lowercase().contains(q)
             || grp_tr.to_lowercase().contains(q)
             || o.value.to_lowercase().contains(q)
+            || o.model_id.to_lowercase().contains(q)
     };
     let filtered_items = move || -> Vec<GroupedModelOption> {
         let cur_g = active_group.get_untracked();
@@ -572,7 +573,7 @@ fn dual_column_model_select(
                         .rounded(px(10.))
                         .border_1()
                         .border_color(rgb(t.edge))
-                        .bg(rgb(t.overlay))
+                        .bg(t.overlay_bg())
                         .shadow(menu_shadow())
                         .flex_col()
                         .on_layout(move |_: &Bounds<Points>| {
@@ -684,6 +685,14 @@ fn dual_column_model_select(
                                                         false,
                                                     );
                                                 })
+                                                .accessibility_state(AccessibilityState {
+                                                    pressed: Some(if cur_g.is_empty() {
+                                                        nsh_core::Checked::True
+                                                    } else {
+                                                        nsh_core::Checked::False
+                                                    }),
+                                                    ..Default::default()
+                                                })
                                                 .h(px(32.))
                                                 .w_full()
                                                 .px(px(8.))
@@ -732,6 +741,14 @@ fn dual_column_model_select(
                                                             point(px(0.), px(0.)),
                                                             false,
                                                         );
+                                                    })
+                                                    .accessibility_state(AccessibilityState {
+                                                        pressed: Some(if active {
+                                                            nsh_core::Checked::True
+                                                        } else {
+                                                            nsh_core::Checked::False
+                                                        }),
+                                                        ..Default::default()
                                                     })
                                                     .h(px(32.))
                                                     .w_full()
@@ -992,8 +1009,15 @@ fn dual_column_model_select(
                                     close();
                                     if s.try_go(Page::Models) {
                                         if let Some(src) = matched_src {
-                                            if src.tab == crate::provider::CUSTOM_TAB {
+                                            let is_standalone_plugin = src.tab
+                                                == crate::plugins::TAB
+                                                && src.key.starts_with("plugin:");
+                                            if src.tab == crate::provider::CUSTOM_TAB
+                                                || is_standalone_plugin
+                                            {
                                                 s.active_custom_provider.set(Some(src.key));
+                                            } else {
+                                                s.active_custom_provider.set(None);
                                             }
                                             if src.tab != usize::MAX
                                                 && src.tab != crate::model_sources::OTHER_TAB
@@ -1002,6 +1026,9 @@ fn dual_column_model_select(
                                             } else {
                                                 s.tab.set(0);
                                             }
+                                        } else {
+                                            s.active_custom_provider.set(None);
+                                            s.tab.set(0);
                                         }
                                     }
                                 })),
@@ -1108,7 +1135,8 @@ pub(crate) fn popup_select(
                 on_key_with(
                     key,
                     KeyOptions {
-                        when: nsh_core::keymap::When::Always,
+                        when: nsh_core::keymap::When::NotEditing,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| {
@@ -1129,7 +1157,8 @@ pub(crate) fn popup_select(
             on_key_with(
                 "enter",
                 KeyOptions {
-                    when: nsh_core::keymap::When::Always,
+                    when: nsh_core::keymap::When::NotEditing,
+                    for_focus: true,
                     ..Default::default()
                 },
                 move |_| {
@@ -1176,7 +1205,7 @@ pub(crate) fn popup_select(
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(t.edge))
-                        .bg(rgb(t.overlay))
+                        .bg(t.overlay_bg())
                         .shadow(menu_shadow())
                         .p(px(4.))
                         .child(
@@ -1319,8 +1348,35 @@ fn section_toggle(
 pub fn header_actions(s: Studio) -> View {
     let t = theme();
     let menu_open = signal(false);
+    let place_up = signal(false);
+    let cursor = signal(None::<usize>);
     let anchor = element_ref();
     let at_limit = move || s.prefs.with(|p| p.profiles.len() >= MAX_DICTATION_PROFILES);
+    let close_menu = move || {
+        menu_open.set(false);
+        cursor.set(None);
+    };
+    let toggle_menu = move || {
+        if menu_open.get_untracked() {
+            close_menu();
+            return;
+        }
+        cursor.set(Some(0));
+        menu_open.set(true);
+        spawn(async move {
+            if let (Some(rect), Some(win)) = (
+                anchor.measure().await,
+                nsh_core::element::desktop::window_state(),
+            ) {
+                let below = (win.bounds.size.height.0
+                    - (rect.page.y.0 + rect.frame.size.height.0)
+                    - 16.)
+                    .max(0.);
+                let above = (rect.page.y.0 - 16.).max(0.);
+                place_up.try_set(below < 220. && above > below);
+            }
+        });
+    };
     view()
         .flex_row()
         .items_center()
@@ -1329,8 +1385,22 @@ pub fn header_actions(s: Studio) -> View {
             view()
                 .relative()
                 .child(
-                    secondary("从预设创建", move || menu_open.update(|v| *v = !*v))
+                    secondary("从预设创建", toggle_menu)
                         .element_ref(&anchor)
+                        .role(AccessibilityRole::Combobox)
+                        .accessibility_state(move || AccessibilityState {
+                            disabled: at_limit(),
+                            expanded: Some(menu_open.get()),
+                            has_popup: true,
+                            ..Default::default()
+                        })
+                        .on_key_down(move |e: &KeyEvent| {
+                            if matches!(e.key.as_ref(), "ArrowDown" | "ArrowUp")
+                                && !menu_open.get_untracked()
+                            {
+                                toggle_menu();
+                            }
+                        })
                         .disabled(at_limit)
                         .gap(px(4.))
                         .child(glyph(CHEVRON_DOWN, t.muted, 13.)),
@@ -1339,30 +1409,87 @@ pub fn header_actions(s: Studio) -> View {
                     if !menu_open.get() || outgoing() {
                         return view().into_element();
                     }
+                    let count = PRESETS.len();
+                    for (key, forward) in [("down", true), ("up", false)] {
+                        on_key_with(
+                            key,
+                            KeyOptions {
+                                when: nsh_core::keymap::When::NotEditing,
+                                for_focus: true,
+                                ..Default::default()
+                            },
+                            move |_| {
+                                if count == 0 || !menu_open.get_untracked() {
+                                    return;
+                                }
+                                cursor.update(|c| {
+                                    *c = Some(match (*c, forward) {
+                                        (None, true) => 0,
+                                        (None, false) => count - 1,
+                                        (Some(i), true) => (i + 1) % count,
+                                        (Some(i), false) => (i + count - 1) % count,
+                                    });
+                                });
+                            },
+                        );
+                    }
+                    on_key_with(
+                        "enter",
+                        KeyOptions {
+                            when: nsh_core::keymap::When::NotEditing,
+                            for_focus: true,
+                            ..Default::default()
+                        },
+                        move |_| {
+                            if !menu_open.get_untracked() {
+                                return;
+                            }
+                            if let Some(i) = cursor.get_untracked()
+                                && let Some(preset) = PRESETS.get(i)
+                            {
+                                close_menu();
+                                anchor.focus();
+                                add_profile(s, (preset.build)(s), Some(s.editing_profile));
+                            }
+                        },
+                    );
+                    let up = place_up.get();
                     overlay()
                         .anchor(&anchor)
-                        .placement(Placement::Bottom)
+                        .placement(if up { Placement::Top } else { Placement::Bottom })
                         .align(Align::End)
                         .offset(px(4.))
-                        .on_cancel(move || menu_open.set(false))
-                        .on_press_outside(move |_: &Point<Points>| menu_open.set(false))
+                        .on_cancel(move || {
+                            close_menu();
+                            anchor.focus();
+                        })
+                        .on_press_outside(move |_: &Point<Points>| close_menu())
                         .child(
                             view()
+                                .role(AccessibilityRole::Listbox)
+                                .label(crate::i18n::t("从预设创建").into_owned())
                                 .w(px(268.))
                                 .rounded(px(8.))
                                 .border_1()
                                 .border_color(rgb(t.edge))
-                                .bg(rgb(t.overlay))
+                                .bg(t.overlay_bg())
                                 .shadow(menu_shadow())
                                 .p(px(4.))
-                                .children(PRESETS.into_iter().map(move |preset| {
+                                .children(PRESETS.into_iter().enumerate().map(move |(idx, preset)| {
+                                    let highlighted = move || cursor.get() == Some(idx);
                                     action(preset.title, move || {
-                                        menu_open.set(false);
+                                        close_menu();
+                                        anchor.focus();
                                         add_profile(
                                             s,
                                             (preset.build)(s),
                                             Some(s.editing_profile),
                                         );
+                                    })
+                                    .role(AccessibilityRole::Option)
+                                    .accessibility_state(move || AccessibilityState {
+                                        selected: highlighted(),
+                                        ..Default::default()
                                     })
                                     .w_full()
                                     .px(px(10.))
@@ -1370,7 +1497,14 @@ pub fn header_actions(s: Studio) -> View {
                                     .h(Length::Auto)
                                     .rounded(px(4.))
                                     .items_start()
-                                    .hover(move |v| v.bg(rgb(t.hover)))
+                                    .bg(move || -> AdaptiveColor {
+                                        if highlighted() {
+                                            t.hover_bg().into()
+                                        } else {
+                                            rgba(0).into()
+                                        }
+                                    })
+                                    .hover(move |v| v.bg(t.hover_bg()))
                                     .child(
                                         view()
                                             .gap(px(2.))
@@ -2274,9 +2408,10 @@ fn profile_item(
                                             },
                                             move || {
                                                 let mut opts = vec![GroupedModelOption {
-                                                    group: "通用".into(),
+                                                    group: "默认".into(),
                                                     brand: None,
                                                     value: String::new(),
+                                                    model_id: String::new(),
                                                     label: "跟随全局识别模型".into(),
                                                     price: None,
                                                     has_token_price: false,
@@ -2300,6 +2435,7 @@ fn profile_item(
                                                                 group: "本地".into(),
                                                                 brand: Some("local".into()),
                                                                 value: m.key().into(),
+                                                                model_id: m.key().into(),
                                                                 label: m.title(Recognition::Dictation).into(),
                                                                 price: Some("免费".into()),
                                                                 has_token_price: false,
@@ -2314,6 +2450,7 @@ fn profile_item(
                                                                 group: "本地".into(),
                                                                 brand: Some("local".into()),
                                                                 value: m.id.clone(),
+                                                                model_id: m.id.clone(),
                                                                 label: m.label.clone(),
                                                                 price: Some("免费".into()),
                                                                 has_token_price: false,
@@ -2333,6 +2470,7 @@ fn profile_item(
                                                                 group: gname,
                                                                 brand: Some(m.provider_id.clone()),
                                                                 value: m.id.clone(),
+                                                                model_id: m.id.clone(),
                                                                 label: m.label.clone(),
                                                                 price: crate::provider::asr_price(&m.id).map(|v| v.to_owned()),
                                                                 has_token_price: false,
@@ -2366,6 +2504,7 @@ fn profile_item(
                                                                 group: gname,
                                                                 brand: Some(c.provider.clone()),
                                                                 value: c.id.clone(),
+                                                                model_id: c.model.clone(),
                                                                 label: c.label.clone(),
                                                                 price: crate::provider::asr_price(&c.model)
                                                                     .map(|v| v.to_owned()),
@@ -2408,6 +2547,7 @@ fn profile_item(
                                                                         .unwrap_or_else(|| "plugin".into()),
                                                                 ),
                                                                 value: ext.id,
+                                                                model_id: ext.model,
                                                                 label: ext.label,
                                                                 price: None,
                                                                 has_token_price: false,
@@ -2453,9 +2593,10 @@ fn profile_item(
                                             },
                                             move || {
                                                 let mut opts = vec![GroupedModelOption {
-                                                    group: "通用".into(),
+                                                    group: "默认".into(),
                                                     brand: None,
                                                     value: String::new(),
+                                                    model_id: String::new(),
                                                     label: "跟随全局智能模型".into(),
                                                     price: None,
                                                     has_token_price: false,
@@ -2479,6 +2620,7 @@ fn profile_item(
                                                                 group: "本地".into(),
                                                                 brand: Some("local".into()),
                                                                 value: tier.key().into(),
+                                                                model_id: tier.key().into(),
                                                                 label: tier.label().into(),
                                                                 price: None,
                                                                 has_token_price: false,
@@ -2499,7 +2641,7 @@ fn profile_item(
                                                                         p, id,
                                                                     )
                                                                 })
-                                                                .unwrap_or_else(|| "自定义服务".into());
+                                                                .unwrap_or_else(|| "其他".into());
                                                             let brand = service_brand(p, svc);
                                                             let is_acp = svc.endpoint.starts_with("acp:");
                                                             let price = if is_acp {
@@ -2515,6 +2657,7 @@ fn profile_item(
                                                                 group: gname,
                                                                 brand,
                                                                 value: svc.id.clone(),
+                                                                model_id: svc.model.clone(),
                                                                 label: svc.title(),
                                                                 has_token_price: price.is_some(),
                                                                 price,
@@ -3110,10 +3253,11 @@ pub fn delete_dialog(s: Studio) -> View {
         .unwrap_or_else(|| (String::new(), "未命名方案".into()));
     let id_del = stored(id);
     view()
-        .gap(px(16.))
         .child(
-            line(format!("确定删除听写方案“{name}”吗？此操作不可撤销。"), 13.5, t.subtle)
-                .line_height(nsh_core::LineHeight::Multiple(1.6)),
+            view().px(px(20.)).py(px(16.)).child(
+                line(format!("确定删除听写方案“{name}”吗？此操作不可撤销。"), 13.5, t.subtle)
+                    .line_height(nsh_core::LineHeight::Multiple(1.6)),
+            ),
         )
         .child(
             view()
@@ -3121,14 +3265,18 @@ pub fn delete_dialog(s: Studio) -> View {
                 .justify_end()
                 .items_center()
                 .gap(px(8.))
-                .pt(px(12.))
+                .px(px(20.))
+                .py(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .child(danger_hover_button("删除", move || {
-                    let target = id_del.get();
-                    s.prefs.update(|p| p.profiles.retain(|v| v.id != target));
-                    close();
-                }))
-                .child(cancel_primary_button("取消", !s.preview, close)),
+                .child(
+                    danger_hover_button("删除", move || {
+                        let target = id_del.get();
+                        s.prefs.update(|p| p.profiles.retain(|v| v.id != target));
+                        close();
+                    })
+                    .h(px(26.)),
+                )
+                .child(cancel_primary_button("取消", !s.preview, close).h(px(26.))),
         )
 }

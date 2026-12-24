@@ -54,7 +54,7 @@ pub fn menu(s:Studio, shown:Signal<bool>, trigger:View, above:bool, width:f32, b
             if shown.get(){let _=phase.timing(1.,duration(150.),Easing::Bezier(0.22,1.,0.36,1.));}
             else {let _=phase.timing(0.,duration(125.),Easing::Bezier(0.4,0.,1.,1.));}
         });
-        let panel=view().p(px(4.)).bg(rgb(t.overlay)).border_1().border_color(rgb(t.edge)).rounded(px(8.)).shadow(menu_shadow())
+        let panel=view().p(px(4.)).bg(t.overlay_bg()).border_1().border_color(rgb(t.edge)).rounded(px(8.)).shadow(menu_shadow())
             .bind_opacity(&phase).child(body());
         overlay().anchor(&anchor).align(Align::End).placement(if above{Placement::Top}else{Placement::Bottom})
             .offset(px(6.)).margin(px(8.)).w(px(width)).closing(move||!shown.get())

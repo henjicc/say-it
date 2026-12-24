@@ -948,10 +948,19 @@ fn live_scene(s: Studio, tab: usize, clock: AnimatedValue, shake: bool, direct: 
         ))
 }
 
-pub fn trigger_guide(s: Studio) -> View {
+pub fn trigger_guide(s: Studio, pending_caps: Signal<bool>) -> View {
     let t = theme();
     let phase = signal(1usize);
-    let binding = computed(move || s.prefs.with(|p| p.shortcuts.0[0].clone()));
+    let binding = computed(move || {
+        if pending_caps.get() {
+            crate::application::Binding {
+                key: "capslock".into(),
+                hold: false,
+            }
+        } else {
+            s.prefs.with(|p| p.shortcuts.0[0].clone())
+        }
+    });
     let timer_gen = stored(0u64);
     cleanup(move || {
         timer_gen.replace(timer_gen.get().wrapping_add(1));

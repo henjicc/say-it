@@ -549,7 +549,7 @@ fn export_menu(
                     .child(line(extension, 11., t.faint))
             };
             let panel = view()
-                .bg(rgb(t.overlay))
+                .bg(t.overlay_bg())
                 .border_1()
                 .border_color(rgb(t.edge))
                 .shadow_lg()

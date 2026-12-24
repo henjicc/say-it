@@ -3,7 +3,7 @@ use Page::{Dictation, Models, Settings, Transcript};
 use nsh_core::overlay::{Align, Placement};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Hit {
+pub struct Hit {
     page: Page,
     tab: usize,
     label: &'static str,
@@ -556,9 +556,9 @@ pub struct Target {
     pub offset: Signal<f32>,
 }
 impl Target {
-    pub fn new() -> Self {
+    pub fn new(hit: Signal<Option<Hit>>) -> Self {
         Self {
-            hit: signal(None),
+            hit,
             scroll: element_ref(),
             offset: signal(0.),
         }
@@ -651,6 +651,7 @@ pub fn field(s: Studio, target: Target) -> View {
     let index = signal(0usize);
     let shown = signal(false);
     let results = signal(Vec::<Hit>::new());
+    let anchor_w = signal(220.0_f32);
     let current = computed(move || matches(&query.get()));
     let height = computed(move || {
         results.with(|v| {
@@ -687,6 +688,11 @@ pub fn field(s: Studio, target: Target) -> View {
         .justify_center()
         .mb(px(12.))
         .element_ref(&anchor)
+        .on_layout(move |b: &Bounds<Points>| {
+            if b.size.width.0 > 0. {
+                anchor_w.set(b.size.width.0);
+            }
+        })
         .child(
             editor(
                 "搜索设置",
@@ -700,8 +706,14 @@ pub fn field(s: Studio, target: Target) -> View {
                 },
             )
             .element_ref(&input)
+            .role(AccessibilityRole::Combobox)
+            .accessibility_state(move || AccessibilityState {
+                expanded: Some(open.get() && !query.with(|q| q.trim().is_empty())),
+                has_popup: true,
+                ..Default::default()
+            })
             .pl(px(30.))
-            .pr(px(10.))
+            .pr(px(40.))
             .text_size(px(13.))
             .on_focus(move || open.set(!query.with_untracked(|q| q.trim().is_empty())))
             .on_key_down(move |e: &KeyEvent| {
@@ -772,7 +784,7 @@ pub fn field(s: Studio, target: Target) -> View {
                 .flex_1()
                 .border_1()
                 .border_color(rgb(t.edge))
-                .bg(rgb(t.overlay))
+                .bg(t.overlay_bg())
                 .shadow(menu_shadow())
                 .rounded(px(8.))
                 .p(px(6.))
@@ -795,6 +807,11 @@ pub fn field(s: Studio, target: Target) -> View {
                             _ => h.page.name(),
                         };
                         action(h.label, move || choose(h))
+                            .role(AccessibilityRole::Option)
+                            .accessibility_state(move || AccessibilityState {
+                                selected: index.get() == i,
+                                ..Default::default()
+                            })
                             .h(px(HEIGHT))
                             .gap(px(6.))
                             .px(px(10.))
@@ -841,7 +858,7 @@ pub fn field(s: Studio, target: Target) -> View {
                 .placement(Placement::Bottom)
                 .margin(px(8.))
                 .offset(px(8.))
-                .w(px(192.))
+                .w(move || Length::from(px(anchor_w.get().max(220.))))
                 .h(move || Length::from(px(height.get())))
                 .closing(move || !open.get())
                 .on_press_outside(move |_: &Point<Points>| close())

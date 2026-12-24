@@ -48,9 +48,9 @@ fn with_default_ask_shortcut(
     prefs
 }
 
-fn api_key_link(aria_label: &str, url: &'static str, height: f32) -> View {
+fn api_key_link(label: &str, url: &'static str, height: f32) -> View {
     let t = theme();
-    action(aria_label, move || {
+    action(label, move || {
         spawn(async move {
             let _ = nsh_core::element::open_url(url).await;
         });
@@ -58,7 +58,7 @@ fn api_key_link(aria_label: &str, url: &'static str, height: f32) -> View {
     .px(px(4.))
     .h(px(height))
     .gap(px(4.))
-    .child(line("获取 Key", 12., t.accent))
+    .child(line(label, 12., t.accent))
     .child(glyph(EXTERNAL_LINK, t.accent, 12.))
 }
 
@@ -66,12 +66,21 @@ fn secret_editor(
     label: &str,
     placeholder: &str,
     height: f32,
-    value: Signal<String>,
+    draft_key: String,
+    drafts: Signal<std::collections::BTreeMap<String, String>>,
     step_error: Signal<String>,
 ) -> View {
     let visible = signal(false);
     let field = element_ref();
+    let container = element_ref();
+    container.on_focus_out(move || visible.set(false));
+    let key_read = draft_key.clone();
+    let key_write = draft_key.clone();
+    let key_toggle = draft_key.clone();
+    let key_a11y = draft_key.clone();
+    let key_disabled = draft_key;
     view()
+        .element_ref(&container)
         .w_full()
         .relative()
         .justify_center()
@@ -80,10 +89,20 @@ fn secret_editor(
                 label,
                 placeholder,
                 height,
-                move || value.get(),
+                move || {
+                    drafts.with(|m| m.get(&key_read).cloned().unwrap_or_default())
+                },
                 move |v| {
-                    value.set(v.into());
-                    if v.is_empty() {
+                    let next = v.to_owned();
+                    let empty = next.is_empty();
+                    drafts.update(|m| {
+                        if empty {
+                            m.remove(&key_write);
+                        } else {
+                            m.insert(key_write.clone(), next);
+                        }
+                    });
+                    if empty {
                         visible.set(false);
                     }
                     step_error.set(String::new());
@@ -91,22 +110,36 @@ fn secret_editor(
             )
             .element_ref(&field)
             .masked(move || !visible.get())
-            .on_blur(move || visible.set(false))
             .pr(px(36.)),
         )
         .child(
             action("显示或隐藏密钥", move || {
-                if value.with_untracked(String::is_empty) {
+                let empty = drafts.with_untracked(|m| {
+                    m.get(&key_toggle).is_none_or(String::is_empty)
+                });
+                if empty {
                     return;
                 }
                 visible.update(|b| *b = !*b);
                 field.focus();
             })
+            .accessibility_state(move || {
+                let empty = drafts.with(|m| m.get(&key_a11y).is_none_or(String::is_empty));
+                AccessibilityState {
+                    disabled: empty,
+                    pressed: Some(if visible.get() {
+                        Checked::True
+                    } else {
+                        Checked::False
+                    }),
+                    ..Default::default()
+                }
+            })
             .tooltip(line("显示或隐藏密钥", 12., theme().fg))
             .px(px(0.))
             .w(px(28.))
             .h(px((height - 4.).max(24.)))
-            .disabled(move || value.with(String::is_empty))
+            .disabled(move || drafts.with(|m| m.get(&key_disabled).is_none_or(String::is_empty)))
             .absolute()
             .right(px(4.))
             .child(dynamic(move || {
@@ -632,11 +665,9 @@ struct Guide {
     polish: Signal<Polish>,
     asr_tier_17b: Signal<bool>,
     cloud_idx: Signal<usize>,
-    cloud_key1: Signal<String>,
-    cloud_key2: Signal<String>,
     hybrid_online_asr: Signal<bool>,
     hybrid_idx: Signal<usize>,
-    hybrid_key: Signal<String>,
+    key_drafts: Signal<std::collections::BTreeMap<String, String>>,
     data_root: Signal<DataRootStatus>,
     data_dir_open: Signal<bool>,
     data_dir_busy: Signal<bool>,
@@ -646,7 +677,6 @@ struct Guide {
     acp_busy: Signal<bool>,
     acp_submitting: Signal<bool>,
     assistant_cloud_idx: Signal<usize>,
-    assistant_cloud_key: Signal<String>,
     context: Signal<String>,
     draft_context: Signal<bool>,
     draft_context_touched: Signal<bool>,
@@ -2029,8 +2059,6 @@ impl Guide {
                                 .label(crate::i18n::t(spec.name).into_owned())
                                 .on_press(move || {
                                     self.cloud_idx.set(idx);
-                                    self.cloud_key1.set(String::new());
-                                    self.cloud_key2.set(String::new());
                                     self.step_error.set(String::new());
                                 })
                                 .child(
@@ -2093,7 +2121,12 @@ impl Guide {
                                     ),
                             )
                             .when_some(key_url, |v, url| {
-                                v.child(api_key_link("获取 API Key", url, 22.))
+                                let link_lbl = if spec.key2.is_some() {
+                                    "获取 Key"
+                                } else {
+                                    "获取 API Key"
+                                };
+                                v.child(api_key_link(link_lbl, url, 22.))
                             }),
                     )
                     .child(secret_editor(
@@ -2104,7 +2137,8 @@ impl Guide {
                             spec.key1_placeholder
                         },
                         32.,
-                        self.cloud_key1,
+                        spec.key1_owner.to_owned(),
+                        self.key_drafts,
                         self.step_error,
                     ))
                     .when_some(spec.key2, |v, (owner2, _, lbl2, ph2)| {
@@ -2117,7 +2151,7 @@ impl Guide {
                                 .justify_between()
                                 .child(line(lbl2, 12.5, t.fg).font_weight(FontWeight::MEDIUM))
                                 .when_some(key2_url, |vv, url| {
-                                    vv.child(api_key_link("获取方舟 API Key", url, 22.))
+                                    vv.child(api_key_link("获取 Key", url, 22.))
                                 }),
                         )
                         .child(secret_editor(
@@ -2128,7 +2162,8 @@ impl Guide {
                                 ph2
                             },
                             32.,
-                            self.cloud_key2,
+                            owner2.to_owned(),
+                            self.key_drafts,
                             self.step_error,
                         ))
                     })
@@ -2167,7 +2202,6 @@ impl Guide {
                                 if !local_polish_blocked {
                                     self.hybrid_online_asr.set(true);
                                     self.hybrid_idx.set(0);
-                                    self.hybrid_key.set(String::new());
                                     self.step_error.set(String::new());
                                 }
                             })
@@ -2223,7 +2257,6 @@ impl Guide {
                             action("本地识别 + 在线润色", move || {
                                 self.hybrid_online_asr.set(false);
                                 self.hybrid_idx.set(0);
-                                self.hybrid_key.set(String::new());
                                 self.step_error.set(String::new());
                             })
                             .role(AccessibilityRole::Radio)
@@ -2327,7 +2360,6 @@ impl Guide {
                                 .label(crate::i18n::t(spec.name).into_owned())
                                 .on_press(move || {
                                     self.hybrid_idx.set(pos);
-                                    self.hybrid_key.set(String::new());
                                     self.step_error.set(String::new());
                                 })
                                 .child(
@@ -2401,7 +2433,8 @@ impl Guide {
                                     h_placeholder
                                 },
                                 30.,
-                                self.hybrid_key,
+                                h_owner.to_owned(),
+                                self.key_drafts,
                                 self.step_error,
                             )),
                     )
@@ -2549,8 +2582,14 @@ impl Guide {
                                     ),
                                 ]
                                 .map(move |(name, content)| {
-                                    secondary(name, move || self.context.set(content.into()))
-                                        .h(px(22.))
+                                    secondary(name, move || {
+                                        let localized: String = crate::i18n::t(content)
+                                            .chars()
+                                            .take(crate::application::MAX_CONTEXT_CHARS)
+                                            .collect();
+                                        self.context.set(localized);
+                                    })
+                                    .h(px(22.))
                                 }),
                             )),
                     )
@@ -2559,7 +2598,13 @@ impl Guide {
                         "写一两句你的职业、常用工具或口吻偏好（留空也可直接下一步）",
                         64.,
                         move || self.context.get(),
-                        move |v| self.context.set(v.into()),
+                        move |v| {
+                            let clamped: String = v
+                                .chars()
+                                .take(crate::application::MAX_CONTEXT_CHARS)
+                                .collect();
+                            self.context.set(clamped);
+                        },
                     )),
             )
             .items_center()
@@ -3213,7 +3258,6 @@ impl Guide {
                                                 .label(crate::i18n::t(spec.name).into_owned())
                                                 .on_press(move || {
                                                     self.assistant_cloud_idx.set(idx);
-                                                    self.assistant_cloud_key.set(String::new());
                                                     self.step_error.set(String::new());
                                                 })
                                                 .child(
@@ -3275,7 +3319,8 @@ impl Guide {
                                                     active.key_label,
                                                     active.placeholder,
                                                     30.,
-                                                    self.assistant_cloud_key,
+                                                    active.provider_id.to_owned(),
+                                                    self.key_drafts,
                                                     self.step_error,
                                                 )
                                                 .flex_1()
@@ -3329,6 +3374,14 @@ impl Guide {
                                                 p.assistant_keys[2] = key.to_owned();
                                                 p.assistant_holds[2] = false;
                                             });
+                                        })
+                                        .accessibility_state(move || AccessibilityState {
+                                            pressed: Some(if active.get() {
+                                                Checked::True
+                                            } else {
+                                                Checked::False
+                                            }),
+                                            ..Default::default()
                                         })
                                         .h(px(28.))
                                         .px(px(10.))
@@ -3417,17 +3470,36 @@ impl Guide {
                     )
                     .mb(px(16.)),
                 )
-                .child(demo::trigger_guide(s))
+                .child(demo::trigger_guide(s, self.pending_caps))
                 .child(shortcuts::guide(s, self.pending_caps).mt(px(16.))),
             _ => self.assistant_step(),
         }
     }
 
+    fn draft_for(self, key: &str) -> String {
+        self.key_drafts
+            .with(|m| m.get(key).cloned().unwrap_or_default())
+    }
+
+    fn draft_for_untracked(self, key: &str) -> String {
+        self.key_drafts
+            .with_untracked(|m| m.get(key).cloned().unwrap_or_default())
+    }
+
+    fn remove_draft(self, key: &str) {
+        self.key_drafts.update(|m| {
+            m.remove(key);
+        });
+    }
+
     fn save_cloud_plan(self) -> Result<(), String> {
         let s = self.s;
         let spec = CLOUD_BUNDLES[self.cloud_idx.get_untracked()];
-        let k1 = self.cloud_key1.get_untracked().trim().to_owned();
-        let k2 = self.cloud_key2.get_untracked().trim().to_owned();
+        let k1 = self.draft_for_untracked(spec.key1_owner).trim().to_owned();
+        let k2 = spec
+            .key2
+            .map(|(owner2, ..)| self.draft_for_untracked(owner2).trim().to_owned())
+            .unwrap_or_default();
         let mut next = s.prefs.get_untracked();
         if !k1.is_empty() && !s.preview {
             let acc = engine::cloud::account_field(spec.provider_id, spec.key1_field);
@@ -3461,8 +3533,10 @@ impl Guide {
         }
         next.polish = true;
         s.prefs.set(next);
-        self.cloud_key1.set(String::new());
-        self.cloud_key2.set(String::new());
+        self.remove_draft(spec.key1_owner);
+        if let Some((owner2, ..)) = spec.key2 {
+            self.remove_draft(owner2);
+        }
         Ok(())
     }
 
@@ -3473,7 +3547,7 @@ impl Guide {
         let sel = self.hybrid_idx.get_untracked().min(indices.len() - 1);
         let spec = CLOUD_BUNDLES[indices[sel]];
         let (owner, field, label, _, _) = hybrid_key_spec(spec, online_asr);
-        let key = self.hybrid_key.get_untracked().trim().to_owned();
+        let key = self.draft_for_untracked(owner).trim().to_owned();
         let mut next = s.prefs.get_untracked();
         let eff_pid = resolve_bundle_provider_id(&next, spec.provider_id);
         let eff_owner = resolve_bundle_provider_id(&next, owner);
@@ -3523,15 +3597,12 @@ impl Guide {
             next.polish = true;
         }
         s.prefs.set(next);
-        self.hybrid_key.set(String::new());
+        self.remove_draft(owner);
         Ok(())
     }
 
     fn clear_secret_drafts(self) {
-        let _ = self.cloud_key1.try_set(String::new());
-        let _ = self.cloud_key2.try_set(String::new());
-        let _ = self.hybrid_key.try_set(String::new());
-        let _ = self.assistant_cloud_key.try_set(String::new());
+        let _ = self.key_drafts.try_set(std::collections::BTreeMap::new());
     }
 
     fn finish(self, enable: bool) {
@@ -3756,7 +3827,7 @@ impl Guide {
                 } else {
                     let spec = ASSISTANT_CLOUDS
                         [self.assistant_cloud_idx.get_untracked().min(ASSISTANT_CLOUDS.len() - 1)];
-                    let key = self.assistant_cloud_key.get_untracked().trim().to_owned();
+                    let key = self.draft_for_untracked(spec.provider_id).trim().to_owned();
                     if !key.is_empty() && !s.preview {
                         let acc = engine::cloud::account(spec.provider_id);
                         provider::apply_secret_saved(&mut p, spec.provider_id);
@@ -3985,7 +4056,6 @@ impl Guide {
                     action(label, move || {
                         if i < step.get_untracked() {
                             s.recording_key.set(None);
-                            self.clear_secret_drafts();
                             self.step_error.set(String::new());
                             step.set(i);
                         }
@@ -4034,7 +4104,7 @@ impl Guide {
                 let spec = ASSISTANT_CLOUDS
                     [self.assistant_cloud_idx.get().min(ASSISTANT_CLOUDS.len() - 1)];
                 s.prefs.with(|p| p.asr_keys.contains(spec.provider_id))
-                    || !self.assistant_cloud_key.with(|k| k.trim().is_empty())
+                    || !self.draft_for(spec.provider_id).trim().is_empty()
             } else {
                 true
             };
@@ -4044,10 +4114,10 @@ impl Guide {
                     GuideMode::Cloud => {
                         let spec = CLOUD_BUNDLES[self.cloud_idx.get().min(3)];
                         let k1_ok = s.prefs.with(|p| p.asr_keys.contains(spec.key1_owner))
-                            || !self.cloud_key1.with(|k| k.trim().is_empty());
+                            || !self.draft_for(spec.key1_owner).trim().is_empty();
                         let k2_ok = spec.key2.is_none_or(|(owner2, ..)| {
                             s.prefs.with(|p| p.asr_keys.contains(owner2))
-                                || !self.cloud_key2.with(|k| k.trim().is_empty())
+                                || !self.draft_for(owner2).trim().is_empty()
                         });
                         if !k1_ok {
                             Some(spec.key1_label.to_owned())
@@ -4067,7 +4137,7 @@ impl Guide {
                             let eff = resolve_bundle_provider_id(p, owner);
                             p.asr_keys.contains(&eff)
                         });
-                        if !(saved || !self.hybrid_key.with(|k| k.trim().is_empty())) {
+                        if !(saved || !self.draft_for(owner).trim().is_empty()) {
                             Some(lbl.to_owned())
                         } else {
                             None
@@ -4083,8 +4153,9 @@ impl Guide {
             let mac_caps_blocked = cfg!(target_os = "macos")
                 && cur == 5
                 && !self.mac_input_ok.get()
-                && s.prefs
-                    .with(|p| p.shortcuts.0[0].key.eq_ignore_ascii_case("capslock"));
+                && (self.pending_caps.get()
+                    || s.prefs
+                        .with(|p| crate::shortcuts::is_capslock_shortcut(&p.shortcuts.0[0].key)));
             let blocked = mic_blocked
                 || mac_ax_blocked
                 || mac_caps_blocked
@@ -4159,7 +4230,6 @@ impl Guide {
                                 move || {
                                     button("← 上一步", false, move || {
                                         s.recording_key.set(None);
-                                        self.clear_secret_drafts();
                                         self.step_error.set(String::new());
                                         step.update(|i| *i = i.saturating_sub(1));
                                     })
@@ -4486,11 +4556,9 @@ pub fn show(s: Studio) -> AnyElement {
         polish: signal(Polish::Balanced),
         asr_tier_17b: signal(p.speech_model(Recognition::Dictation) == SpeechModel::Qwen17),
         cloud_idx: signal(0),
-        cloud_key1: signal(String::new()),
-        cloud_key2: signal(String::new()),
         hybrid_online_asr: signal(!hw_local_polish_blocked && hw_local_polish_ok),
         hybrid_idx: signal(0),
-        hybrid_key: signal(String::new()),
+        key_drafts: signal(std::collections::BTreeMap::new()),
         data_root: data_root_sig,
         data_dir_open,
         data_dir_busy,
@@ -4500,7 +4568,6 @@ pub fn show(s: Studio) -> AnyElement {
         acp_busy,
         acp_submitting,
         assistant_cloud_idx: signal(0),
-        assistant_cloud_key: signal(String::new()),
         level: signal(None),
         context: signal(p.context),
         draft_context,
@@ -4536,15 +4603,27 @@ pub fn show(s: Studio) -> AnyElement {
     let h = signal(0.);
     let locale = computed(move || crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone())));
     let palette = computed(move || s.prefs.with(|p| p.colors));
+    let wiz_origin = capture_focus_origin();
+    let wiz_panel = element_ref();
+    restore_focus_on_unmount(wiz_panel, wiz_origin);
     dynamic(move || {
         crate::i18n::set_active(locale.get());
         nsh_core::element::provide_context(Theme::resolve(palette.get(), dark()));
         let t = theme();
+        let start = if s.preview || reduce_motion() { 1. } else { 0. };
+        let phase = animated_value(start);
+        if start < 1. {
+            let _ = phase.timing(1., duration(180.), Easing::Bezier(0.22, 1., 0.36, 1.));
+        }
         overlay()
             .absolute()
             .inset(px(0.))
             .top(px(if cfg!(windows) { 42. } else { 0. }))
             .bg(rgb(t.bg))
+            .role(AccessibilityRole::Dialog)
+            .label(crate::i18n::t("首次使用引导").into_owned())
+            .element_ref(&wiz_panel)
+            .bind_opacity(&phase)
             .on_cancel(close)
             .closing(move || s.modal.get().is_none())
             .when(cfg!(target_os = "macos") || !required, |v| {
@@ -4609,6 +4688,17 @@ pub fn show(s: Studio) -> AnyElement {
                         g.data_dir_open.try_set(false);
                     }
                 };
+                let dir_origin = capture_focus_origin();
+                let dir_panel = element_ref();
+                restore_focus_on_unmount(dir_panel, dir_origin);
+                let dir_start = if s.preview || reduce_motion() { 1. } else { 0. };
+                let dir_phase = animated_value(dir_start);
+                let dir_scale = animated_value(if dir_start < 1. { 0.97 } else { 1. });
+                if dir_start < 1. {
+                    let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+                    let _ = dir_phase.timing(1., duration(160.), ease);
+                    let _ = dir_scale.timing(1., duration(160.), ease);
+                }
                 overlay()
                     .absolute()
                     .inset(px(0.))
@@ -4621,17 +4711,23 @@ pub fn show(s: Studio) -> AnyElement {
                             .absolute()
                             .inset(px(0.))
                             .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                            .bind_opacity(&dir_phase)
                             .on_press(close_dir),
                     )
                     .child(
                         view()
+                            .element_ref(&dir_panel)
+                            .role(AccessibilityRole::Dialog)
+                            .label(crate::i18n::t("选择数据与模型存放目录").into_owned())
                             .w_full()
-                            .max_w(px(468.))
+                            .max_w(px(460.))
                             .rounded(px(10.))
                             .border_1()
                             .border_color(rgb(t.edge))
-                            .bg(rgb(t.overlay))
+                            .bg(t.overlay_bg())
                             .shadow(menu_shadow())
+                            .bind_opacity(&dir_phase)
+                            .bind_scale(&dir_scale)
                             .child(
                                 view()
                                     .flex_row()
@@ -4652,14 +4748,12 @@ pub fn show(s: Studio) -> AnyElement {
                                             .disabled(move || g.data_dir_busy.get()),
                                     ),
                             )
-                            .child(
-                                view().p(px(20.)).child(settings_ext::data_dir_dialog(
-                                    s,
-                                    g.data_root,
-                                    g.data_dir_busy,
-                                    close_dir,
-                                )),
-                            ),
+                            .child(settings_ext::data_dir_dialog(
+                                s,
+                                g.data_root,
+                                g.data_dir_busy,
+                                close_dir,
+                            )),
                     )
                     .into_element()
             }))

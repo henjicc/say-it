@@ -46,7 +46,7 @@ pub fn accent() -> u32 {
 pub fn on_accent() -> u32 {
     theme().control.fg
 }
-fn mix(a: u32, b: u32, amount: f64) -> u32 {
+pub(crate) fn mix(a: u32, b: u32, amount: f64) -> u32 {
     let channel = |shift: u32| {
         let x = ((a >> shift) & 255) as f64;
         let y = ((b >> shift) & 255) as f64;
@@ -113,6 +113,10 @@ pub fn theme() -> Theme {
     nsh_core::element::use_context::<Theme>()
         .unwrap_or_else(|| Theme::resolve(Default::default(), dark()))
 }
+pub fn same_tone(c: u32, dark: bool) -> bool {
+    (contrast(c, 0) < contrast(c, WHITE)) == dark
+}
+
 impl Theme {
     pub fn resolve(colors: crate::application::Colors, dark: bool) -> Self {
         Self::resolve_with_glass(colors, dark, false)
@@ -129,7 +133,7 @@ impl Theme {
         } else {
             colors
                 .background
-                .filter(|&c| readable(c, dark))
+                .filter(|&c| same_tone(c, dark))
                 .unwrap_or(base)
         };
         let surface = if dark { mix(bg, WHITE, 0.038) } else { WHITE };
@@ -188,6 +192,34 @@ impl Theme {
             rgb(self.surface)
         }
     }
+    pub fn overlay_bg(self) -> nsh_core::Rgba {
+        if self.glass {
+            rgba((self.overlay << 8) | 0x94)
+        } else {
+            rgb(self.overlay)
+        }
+    }
+    pub fn hover_bg(self) -> nsh_core::Rgba {
+        if self.glass {
+            rgba((self.overlay << 8) | 0x57)
+        } else {
+            rgb(self.hover)
+        }
+    }
+    pub fn strong_bg(self) -> nsh_core::Rgba {
+        if self.glass {
+            rgba((self.overlay << 8) | 0x6b)
+        } else {
+            rgb(self.strong)
+        }
+    }
+    pub fn stage_bg(self) -> nsh_core::Rgba {
+        if self.glass {
+            rgba((self.stage << 8) | 0x26)
+        } else {
+            rgb(self.stage)
+        }
+    }
 }
 #[cfg(test)]
 mod palette_tests {
@@ -203,6 +235,28 @@ mod palette_tests {
         );
         assert_eq!(t.bg, 0x242424);
         assert!(contrast(t.subtle, t.overlay) >= 4.5);
+    }
+    #[test]
+    fn saved_same_tone_soft_background_is_preserved_while_opposite_tone_falls_back() {
+        // 0xcbd5e1 相对浅色文字对比度低于 4.5，但属浅色调，已保存值渲染时保留（对齐 useThemeStore.ts）。
+        let light = Theme::resolve(
+            crate::application::Colors {
+                background: Some(0xcbd5e1),
+                soft: false,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(light.bg, 0xcbd5e1);
+        let dark_opposite = Theme::resolve(
+            crate::application::Colors {
+                background: Some(0xf8f9fb),
+                soft: false,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(dark_opposite.bg, 0x121212);
     }
     #[test]
     fn custom_colors_keep_controls_and_accent_text_readable() {
@@ -307,9 +361,32 @@ pub fn group(label: &str) -> View {
         .child(line(label, 12., theme().muted).font_weight(FontWeight::MEDIUM))
 }
 
+thread_local! {
+    static LAST_FOCUS_ORIGIN: std::cell::RefCell<Option<ElementRef>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn record_focus_origin(el: ElementRef) {
+    LAST_FOCUS_ORIGIN.with(|slot| *slot.borrow_mut() = Some(el));
+}
+
+pub fn capture_focus_origin() -> Option<ElementRef> {
+    LAST_FOCUS_ORIGIN.with(|slot| *slot.borrow())
+}
+
+pub fn restore_focus_on_unmount(overlay_ref: ElementRef, prev: Option<ElementRef>) {
+    cleanup(move || {
+        if let Some(target) = prev {
+            target.focus_back(overlay_ref);
+        }
+    });
+}
+
 pub fn action(label: &str, f: impl Fn() + 'static) -> View {
     let t = theme();
+    let self_ref = element_ref();
     view()
+        .element_ref(&self_ref)
         .flex_row()
         .items_center()
         .justify_center()
@@ -325,7 +402,7 @@ pub fn action(label: &str, f: impl Fn() + 'static) -> View {
         .transition()
         .duration(duration(FAST))
         .ease_out()
-        .hover(move |v| v.bg(rgb(t.hover)))
+        .hover(move |v| v.bg(t.hover_bg()))
         .active(|v| v.opacity(0.76))
         .focus_visible(move |v| {
             v.outline(px(1.5))
@@ -333,7 +410,11 @@ pub fn action(label: &str, f: impl Fn() + 'static) -> View {
                 .outline_offset(px(1.))
         })
         .disabled_style(|v| v.opacity(0.45))
-        .on_press(move || f())
+        .on_focus(move || record_focus_origin(self_ref))
+        .on_press(move || {
+            record_focus_origin(self_ref);
+            f();
+        })
 }
 pub fn stop_button(label: &str, height: f32, f: impl Fn() + 'static) -> View {
     let t = theme();
@@ -375,7 +456,7 @@ pub fn primary_face(v: View) -> View {
         .active(move |v| v.opacity(1.).translate_y(px(0.5)).bg(rgb(c.pressed)))
         .disabled_style(move |v| {
             v.opacity(1.)
-                .bg(rgb(t.strong))
+                .bg(t.strong_bg())
                 .text_color(rgb(t.faint))
                 .border_color(rgba(0))
                 .shadow_none()
@@ -638,7 +719,11 @@ pub fn confirm_modal_overlay(
         let _ = scale.timing(1., duration(180.), ease);
         let _ = offset.timing(0., duration(180.), ease);
     }
+    let prev_focus = capture_focus_origin();
+    let overlay_ref = element_ref();
+    restore_focus_on_unmount(overlay_ref, prev_focus);
     overlay()
+        .element_ref(&overlay_ref)
         .on_cancel(on_cancel)
         .absolute()
         .inset(px(0.))
@@ -661,7 +746,7 @@ pub fn confirm_modal_overlay(
                 .rounded(px(10.))
                 .border_1()
                 .border_color(rgb(t.edge))
-                .bg(rgb(t.overlay))
+                .bg(t.overlay_bg())
                 .shadow(menu_shadow())
                 .role(AccessibilityRole::AlertDialog)
                 .label(crate::i18n::t(title).into_owned())
@@ -733,7 +818,7 @@ fn copy_action(
     });
     if labeled {
         return face
-            .bg(rgb(t.surface))
+            .bg(t.surface_bg())
             .border_1()
             .border_color(rgb(t.edge))
             .shadow_sm()
@@ -791,7 +876,7 @@ pub fn value(label: &str, chevron: &str, f: impl Fn() + 'static) -> View {
         .gap(px(6.))
         .max_w(relative(0.68))
         .tooltip(line(label, 12., t.fg))
-        .hover(move |v| v.bg(rgb(t.surface)))
+        .hover(move |v| v.bg(t.surface_bg()))
         .child(line(label, 13., t.muted).min_w(px(0.)).truncate())
         .child(glyph(chevron, t.muted, 14.))
 }
@@ -831,12 +916,11 @@ pub fn checkbox(
                     rgb(if active.get() { t.control.bg } else { t.track }).into()
                 })
                 .bg(move || -> AdaptiveColor {
-                    rgb(if active.get() {
-                        t.control.bg
+                    if active.get() {
+                        rgb(t.control.bg).into()
                     } else {
-                        t.surface
-                    })
-                    .into()
+                        t.surface_bg().into()
+                    }
                 })
                 .child(
                     view()
@@ -1259,7 +1343,7 @@ pub fn editor(
         .line_height(LineHeight::Multiple(1.55))
         .text_color(rgb(t.fg))
         .h(px(height))
-        .bg(rgb(t.surface))
+        .bg(t.surface_bg())
         .rounded(px(6.))
         .border_1()
         .border_color(rgb(t.edge))

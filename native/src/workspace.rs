@@ -144,17 +144,28 @@ pub fn workspace(s: Studio) -> View {
         .child(dynamic(move || {
             crate::i18n::set_active(locale.get());
             let (glass_on, glass_tint, _) = glass.get();
+            let colors = palette.get();
             nsh_core::element::provide_context(Theme::resolve_with_glass(
-                palette.get(),
+                colors,
                 dark(),
                 glass_on,
             ));
             let t = theme();
             let root_bg = if glass_on {
-                // 对齐 ui/src/index.css:95-96 的 --system-glass-color（#F8FAFC / #05070B）。
-                let glass_base: u32 = if dark() { 0x05070b } else { 0xf8fafc };
+                // 对齐 ui/src/store/useThemeStore.ts:397-402：自定义背景优先，并与强调色按 2%/3% 混色生成 --system-glass-color。
+                let base_raw = if !colors.soft
+                    && let Some(bg_c) = colors.background
+                    && widgets::same_tone(bg_c, dark())
+                {
+                    bg_c
+                } else if dark() {
+                    0x05070b
+                } else {
+                    0xf8fafc
+                };
+                let glass_color = widgets::mix(colors.accent, base_raw, if dark() { 0.97 } else { 0.98 });
                 let alpha = (glass_tint.clamp(0, 40) as u32 * 255) / 100;
-                rgba((glass_base << 8) | alpha)
+                rgba((glass_color << 8) | alpha)
             } else {
                 rgb(t.bg)
             };
@@ -311,6 +322,8 @@ pub fn workspace(s: Studio) -> View {
                                                 .gap(px(12.))
                                                 .px(px(20.))
                                                 .py(px(10.))
+                                                .role(AccessibilityRole::Alert)
+                                                .accessibility_live_region(|| LiveRegion::Assertive)
                                                 .when(mac_pro, |b| b.border_t_1())
                                                 .border_b_1()
                                                 .border_color(rgb(t.line))
@@ -397,7 +410,7 @@ pub fn workspace(s: Studio) -> View {
                                                         },
                                                     )
                                                     .disabled(move || mac_perm_busy.get())
-                                                    .h(px(28.)),
+                                                    .h(px(26.)),
                                                 ),
                                         )
                                 }))
@@ -439,7 +452,7 @@ pub fn workspace(s: Studio) -> View {
             move || drag_sayit.get(),
             move || {
                 crate::i18n::set_active(locale.get());
-                let t = Theme::resolve(palette.get(), dark());
+                let t = Theme::resolve_with_glass(palette.get(), dark(), s.prefs.with(|p| p.orb.glass_enabled));
                 view()
                     .absolute()
                     .inset(px(0.))
@@ -455,7 +468,7 @@ pub fn workspace(s: Studio) -> View {
                             .rounded(px(10.))
                             .border_2()
                             .border_color(rgb(t.accent))
-                            .bg(rgb(t.overlay))
+                            .bg(t.overlay_bg())
                             .shadow(menu_shadow())
                             .items_center()
                             .justify_center()
@@ -501,7 +514,7 @@ fn workspace_body(
     split: Signal<f32>,
     mac_banner_visible: Memo<bool>,
 ) -> View {
-    let target = search::Target::new();
+    let target = search::Target::new(s.search_hit);
     #[cfg(windows)]
     if s.preview
         && let Some(
@@ -1093,7 +1106,7 @@ fn workspace_body(
                 view()
                     .flex_1()
                     .min_w(px(0.))
-                    .bg(rgb(t.stage))
+                    .bg(t.stage_bg())
                     .px(px(32.))
                     .py(px(28.))
                     .justify_center()
@@ -1290,9 +1303,10 @@ fn unified_update_counts(s: Studio) -> (bool, usize, usize) {
 fn toast_host(s: Studio) -> AnyElement {
     view()
         .absolute()
-        .bottom(px(20.))
+        .bottom(px(24.))
         .left(px(0.))
         .right(px(0.))
+        .px(px(24.))
         .z_index(70)
         .items_center()
         .pointer_events(PointerEvents::BoxNone)
@@ -1307,7 +1321,8 @@ fn toast_host(s: Studio) -> AnyElement {
             let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
             crate::i18n::set_active(loc);
             let colors = s.prefs.with(|p| p.colors);
-            let t = Theme::resolve(colors, dark());
+            let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
+            let t = Theme::resolve_with_glass(colors, dark(), glass_on);
             let err = match s.toast_tone.get() {
                 Some((ref m, crate::state::ToastTone::Err)) if m == &msg => true,
                 Some((ref m, crate::state::ToastTone::Info)) if m == &msg => false,
@@ -1328,15 +1343,20 @@ fn toast_host(s: Studio) -> AnyElement {
             }
             view()
                 .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .max_w(px(520.))
-                .px(px(14.))
-                .py(px(9.))
+                .items_start()
+                .gap(px(8.))
+                .max_w(px(480.))
+                .pl(px(14.))
+                .pr(px(if err { 6. } else { 14. }))
+                .py(px(8.))
                 .rounded(px(8.))
                 .border_1()
-                .border_color(if err { rgb(t.err) } else { rgb(t.edge) })
-                .bg(rgb(t.overlay))
+                .border_color(if err {
+                    rgb(blend(t.overlay, t.err, 36))
+                } else {
+                    rgb(t.edge)
+                })
+                .bg(t.overlay_bg())
                 .shadow(menu_shadow())
                 .role(if err {
                     AccessibilityRole::Alert
@@ -1368,11 +1388,15 @@ fn toast_host(s: Studio) -> AnyElement {
                     }))
                 })
                 .when(err, |v| {
-                    v.child(tool("关闭", CLOSE, move || {
-                        s.toast_tone.set(None);
-                        s.toast_action.replace(None);
-                        s.message.set(String::new());
-                    }))
+                    v.child(
+                        tool("关闭提示", CLOSE, move || {
+                            s.toast_tone.set(None);
+                            s.toast_action.replace(None);
+                            s.message.set(String::new());
+                        })
+                        .w(px(24.))
+                        .h(px(24.)),
+                    )
                 })
                 .into_element()
         }))
@@ -1386,11 +1410,28 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
         };
         let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
         crate::i18n::set_active(loc);
-        let t = Theme::resolve(s.prefs.with(|p| p.colors), dark());
+        let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
+        let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
         let close = move || s.shortcut_conflict.set(None);
         const TRIANGLE_ALERT: &str =
             "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4M12 17h.01";
+        let prev_focus = capture_focus_origin();
+        let modal_overlay_ref = element_ref();
+        restore_focus_on_unmount(modal_overlay_ref, prev_focus);
+        let start = if s.preview || reduce_motion() { 1. } else { 0. };
+        let scrim = animated_value(start);
+        let phase = animated_value(start);
+        let scale = animated_value(0.975 + 0.025 * start);
+        let offset = animated_value((1. - start) * 8.);
+        if start < 1. {
+            let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+            let _ = scrim.timing(1., duration(160.), ease);
+            let _ = phase.timing(1., duration(180.), ease);
+            let _ = scale.timing(1., duration(180.), ease);
+            let _ = offset.timing(0., duration(180.), ease);
+        }
         overlay()
+            .element_ref(&modal_overlay_ref)
             .on_cancel(close)
             .absolute()
             .inset(px(0.))
@@ -1403,17 +1444,23 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
                     .absolute()
                     .inset(px(0.))
                     .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                    .bind_opacity(&scrim)
                     .on_press(close),
             )
             .child(
                 view()
                     .w_full()
-                    .max_w(px(420.))
+                    .max_w(px(448.))
                     .rounded(px(10.))
                     .border_1()
                     .border_color(rgb(t.edge))
-                    .bg(rgb(t.overlay))
+                    .bg(t.overlay_bg())
                     .shadow(menu_shadow())
+                    .role(AccessibilityRole::AlertDialog)
+                    .label(crate::i18n::t("快捷键冲突").into_owned())
+                    .bind_opacity(&phase)
+                    .bind_scale(&scale)
+                    .bind_translate_y(&offset)
                     .child(
                         view()
                             .flex_row()
@@ -1457,7 +1504,7 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
                             .py(px(12.))
                             .border_t_1()
                             .border_color(rgb(t.line))
-                            .child(cancel_primary_button("知道了", true, close)),
+                            .child(cancel_primary_button("知道了", !s.preview, close).h(px(26.))),
                     ),
             )
             .into_element()
@@ -1490,13 +1537,22 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
         }
         let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
         crate::i18n::set_active(loc);
-        let t = Theme::resolve(s.prefs.with(|p| p.colors), dark());
+        let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
+        let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
         let dismiss = move || {
             s.prefs.update(|p| {
                 p.pro_mode_tip_pending = false;
                 p.pro_mode_tip_dismissed = true;
             });
         };
+        let start = if reduce_motion() { 1. } else { 0. };
+        let phase = animated_value(start);
+        let dy = animated_value((1. - start) * -4.);
+        if start < 1. {
+            let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+            let _ = phase.timing(1., duration(160.), ease);
+            let _ = dy.timing(0., duration(160.), ease);
+        }
         overlay()
             .anchor(&settings_anchor)
             .placement(Placement::Bottom)
@@ -1509,6 +1565,10 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
                     .relative()
                     .w(px(264.))
                     .pt(px(4.))
+                    .role(AccessibilityRole::Summary)
+                    .accessibility_live_region(|| LiveRegion::Polite)
+                    .bind_opacity(&phase)
+                    .bind_translate_y(&dy)
                     .child(
                         view()
                             .w_full()
@@ -1517,7 +1577,7 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
                             .rounded(px(8.))
                             .border_1()
                             .border_color(rgb(t.edge))
-                            .bg(rgb(t.overlay))
+                            .bg(t.overlay_bg())
                             .shadow(menu_shadow())
                             .child(
                                 line("想尝试更多进阶功能？", 13., t.fg)
@@ -1544,13 +1604,13 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
                                             let _ = s.try_go(Settings);
                                             s.tab.set(0);
                                         })
-                                        .h(px(28.))
+                                        .h(px(26.))
                                         .px(px(8.))
                                         .rounded(px(6.))
-                                        .hover(move |v| v.bg(rgb(t.hover)))
-                                        .child(line("去设置", 12.5, t.muted)),
+                                        .hover(move |v| v.bg(t.hover_bg()))
+                                        .child(line("去设置", 12., t.muted)),
                                     )
-                                    .child(button("知道了", true, dismiss)),
+                                    .child(button("知道了", true, dismiss).h(px(26.))),
                             ),
                     )
                     .child(
@@ -1562,7 +1622,7 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
                             .w(px(8.))
                             .h(px(8.))
                             .rotate(deg(45.))
-                            .bg(rgb(t.overlay))
+                            .bg(t.overlay_bg())
                             .border_t_1()
                             .border_l_1()
                             .border_color(rgb(t.edge))
@@ -1773,10 +1833,19 @@ fn update_floating_card(s: Studio) -> AnyElement {
 
         let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
         crate::i18n::set_active(loc);
-        let t = Theme::resolve(s.prefs.with(|p| p.colors), dark());
+        let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
+        let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
         let sig_close = signature.clone();
         let sig_later = signature.clone();
         let sig_view = signature;
+        let start = if s.preview || reduce_motion() { 1. } else { 0. };
+        let phase = animated_value(start);
+        let dy = animated_value((1. - start) * 8.);
+        if start < 1. {
+            let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+            let _ = phase.timing(1., duration(180.), ease);
+            let _ = dy.timing(0., duration(180.), ease);
+        }
         view()
             .absolute()
             .bottom(px(16.))
@@ -1789,8 +1858,13 @@ fn update_floating_card(s: Studio) -> AnyElement {
             .rounded(px(10.))
             .border_1()
             .border_color(rgb(t.edge))
-            .bg(rgb(t.overlay))
+            .bg(t.overlay_bg())
             .shadow(menu_shadow())
+            .role(AccessibilityRole::Summary)
+            .accessibility_live_region(|| LiveRegion::Polite)
+            .label(crate::i18n::t("可用更新提醒").into_owned())
+            .bind_opacity(&phase)
+            .bind_translate_y(&dy)
             .child(
                 view()
                     .flex_row()
@@ -1818,7 +1892,9 @@ fn update_floating_card(s: Studio) -> AnyElement {
                             )
                             .child(
                                 line(description, 12., t.subtle)
-                                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                                    .line_height(nsh_core::LineHeight::Multiple(1.5))
+                                    .number_of_lines(2u32)
+                                    .text_overflow(nsh_core::EllipsizeMode::Tail),
                             ),
                     )
                     .child(
@@ -1836,16 +1912,22 @@ fn update_floating_card(s: Studio) -> AnyElement {
                     .justify_end()
                     .items_center()
                     .gap(px(8.))
-                    .child(button("稍后再说", false, move || {
-                        let sig = sig_later.clone();
-                        s.prefs.update(|p| p.updater.dismissed_update_signature = sig);
-                    }))
-                    .child(button("查看更新", true, move || {
-                        let sig = sig_view.clone();
-                        s.prefs
-                            .update(|p| p.updater.dismissed_update_signature = sig);
-                        s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
-                    })),
+                    .child(
+                        button("稍后再说", false, move || {
+                            let sig = sig_later.clone();
+                            s.prefs.update(|p| p.updater.dismissed_update_signature = sig);
+                        })
+                        .h(px(26.)),
+                    )
+                    .child(
+                        button("查看更新", true, move || {
+                            let sig = sig_view.clone();
+                            s.prefs
+                                .update(|p| p.updater.dismissed_update_signature = sig);
+                            s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
+                        })
+                        .h(px(26.)),
+                    ),
             )
             .into_element()
     })
@@ -2221,7 +2303,7 @@ fn rail(s: Studio, page: Page) -> View {
                             view()
                                 .items_center()
                                 .child(view().w(px(24.)).h(px(1.)).my(px(8.)).bg(rgb(t.line)))
-                                .child(nav(s, Developer, "开发者", page == Developer, true, false))
+                                .child(item((Developer, "开发者")))
                         },
                     )),
             ),
@@ -3185,7 +3267,30 @@ pub fn dialog(s: Studio) -> AnyElement {
         });
         let close_button = element_ref();
         let pending_focus = stored((intent || (page == Assistant && tab >= 7)) && !s.preview);
+        let compact_fullbleed = notice
+            || position
+            || content_diag_modal
+            || clear_logs_modal
+            || reset_data_modal
+            || delete_profile_modal
+            || remove_provider_modal
+            || acp_bypass
+            || ocr_confirm_modal
+            || (page == Models && tab == 3);
+        let is_alert_dialog = content_diag_modal
+            || clear_logs_modal
+            || reset_data_modal
+            || delete_profile_modal
+            || remove_provider_modal
+            || acp_bypass
+            || ocr_confirm_modal
+            || remove_plugin
+            || confirm_plugin_action;
+        let prev_focus = capture_focus_origin();
+        let modal_overlay_ref = element_ref();
+        restore_focus_on_unmount(modal_overlay_ref, prev_focus);
         overlay()
+            .element_ref(&modal_overlay_ref)
             .absolute()
             .inset(px(0.))
             .on_cancel(close)
@@ -3208,7 +3313,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice || trial_perm_modal{472.}else if ocr_confirm_modal{460.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if model_import || remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice{436.}else if trial_perm_modal{472.}else if ocr_confirm_modal{460.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if model_import || remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         380.
@@ -3219,7 +3324,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     } else {
                         768.
                     }))
-                    .when(!ocr_confirm_modal, |v| {
+                    .when(!compact_fullbleed, |v| {
                         v.h(relative(if adding_service {0.85} else if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){0.84}else if persona{0.66}else if intent{0.90}else if templates{0.82}else if guide { 0.92 } else if script {
                             0.68
                         } else if about || page == Settings && tab == 2 {
@@ -3229,7 +3334,9 @@ pub fn dialog(s: Studio) -> AnyElement {
                         }))
                     })
                     .max_h(move || {
-                        Length::from(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if notice{276.}else if ocr_confirm_modal{240.}else if acp_bypass{228.}else if rename_speaker{248.}else if position{216.}else if script {
+                        Length::from(px(if compact_fullbleed {
+                            640.
+                        } else if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if rename_speaker{248.}else if script {
                             580.
                         } else if about {
                             if s.developer.get() { 504. } else { 462. }
@@ -3238,17 +3345,13 @@ pub fn dialog(s: Studio) -> AnyElement {
                                 2 => 534.,
                                 3 => 348.,
                                 10 => 600.,
-                                11 | 12 => 205.,
-                                13 => 210.,
                                 1 if !s.prefs.with(|p| p.polish) => 382.,
                                 _ => 446.,
                             }
-                        } else if delete_profile_modal {
-                            195.
                         } else if trial_perm_modal {
                             320.
                         } else if page == Models {
-                            if model_import { 254. } else if remove_plugin || confirm_plugin_action || remove_provider_modal { 210. } else if llm_picker_modal { 580. } else if custom_provider_modal { 600. } else if tab==3 { 400. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else if adding_service { service_height.get() } else { 458. }
+                            if llm_picker_modal { 580. } else if custom_provider_modal { 600. } else if tab == 1 { 246. } else if tab>=crate::provider::FIRST {600.} else if adding_service { service_height.get() } else { 458. }
                         } else {
                             720.
                         }))
@@ -3256,8 +3359,14 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .rounded(px(10.))
                     .border_1()
                     .border_color(rgb(t.edge))
-                    .bg(rgb(t.overlay))
+                    .bg(t.overlay_bg())
                     .shadow(menu_shadow())
+                    .role(if is_alert_dialog {
+                        AccessibilityRole::AlertDialog
+                    } else {
+                        AccessibilityRole::Dialog
+                    })
+                    .label(crate::i18n::t(title).into_owned())
                     .bind_opacity(&phase)
                     .bind_scale(&scale)
                     .bind_translate_y(&offset)
@@ -3312,7 +3421,8 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         && !remove_provider_modal
                                         && !delete_profile_modal
                                         && !confirm_plugin_action
-                                        && !ocr_confirm_modal,
+                                        && !ocr_confirm_modal
+                                        && !acp_bypass,
                                     |v| {
                                         v.child(
                                             tool("关闭", CLOSE, close)
@@ -3338,7 +3448,34 @@ pub fn dialog(s: Studio) -> AnyElement {
                         .when(persona, |v| v.child(crate::lexicon_panel::persona_modal(s)))
                         .when(llm_picker_modal, |v| v.child(crate::provider::llm_picker_dialog(s)))
                         .when(adding_service, |v| v.child(services::form(s, service_height)))
-                        .when(!script && !scenes && !templates && !intent && !persona && !llm_picker_modal && !adding_service, |v| {
+                        .when(notice, |v| v.child(crate::context_panel::dialog(s)))
+                        .when(position, |v| {
+                            v.child(
+                                view().px(px(20.)).py(px(16.)).child(
+                                    line("当前字幕输出目标为 OBS，因此“位置”和“位置偏移”由 OBS 画布控制。请在 OBS 中选中字幕源后，通过拖动、缩放或变换设置调整位置。", 13.5, t.subtle)
+                                        .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                                ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .justify_end()
+                                    .px(px(20.))
+                                    .py(px(12.))
+                                    .border_t_1()
+                                    .border_color(rgb(t.line))
+                                    .child(cancel_primary_button("关闭", !s.preview, close).h(px(26.))),
+                            )
+                        })
+                        .when(content_diag_modal, |v| v.child(crate::settings_ext::content_diag_dialog(s)))
+                        .when(clear_logs_modal, |v| v.child(crate::settings_ext::clear_logs_dialog(s)))
+                        .when(reset_data_modal, |v| v.child(crate::settings_ext::reset_data_dialog(s)))
+                        .when(delete_profile_modal, |v| v.child(crate::profile_panel::delete_dialog(s)))
+                        .when(remove_provider_modal, |v| v.child(crate::provider::remove_provider_dialog(s)))
+                        .when(acp_bypass, |v| v.child(crate::template_panel::acp_bypass_dialog(s)))
+                        .when(ocr_confirm_modal, |v| v.child(crate::picker::ocr_confirm_dialog(s)))
+                        .when(page == Models && tab == 3, |v| v.child(crate::plugins::dialog(s)))
+                        .when(!script && !scenes && !templates && !intent && !persona && !llm_picker_modal && !adding_service && !compact_fullbleed, |v| {
                             v.child(scroll_fade(
                                 s.preview,
                                 view()
@@ -3348,10 +3485,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         (Settings, t) if t < 10 => 4.,
                                         _ => 20.,
                                     }))
-                                    .child(if notice { crate::context_panel::dialog(s) } else if position {
-                                        view().gap(px(22.)).child(line("当前字幕输出目标为 OBS，因此“位置”和“位置偏移”由 OBS 画布控制。请在 OBS 中选中字幕源后，通过拖动、缩放或变换设置调整位置。", 14., t.muted).line_height(nsh_core::LineHeight::Multiple(1.7)))
-                                        .child(view().flex_row().justify_end().child(button("关闭",true,close)))
-                                    }else if page == Settings && tab == 2 {
+                                    .child(if page == Settings && tab == 2 {
                                         crate::cues::picker(s)
                                     } else if page == Settings && tab == 3 {
                                         crate::cues::sound(s, true)
@@ -3359,24 +3493,12 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::history::settings(s, false)
                                     } else if update_modal {
                                         crate::settings_ext::update_dialog(s)
-                                    } else if content_diag_modal {
-                                        crate::settings_ext::content_diag_dialog(s)
-                                    } else if clear_logs_modal {
-                                        crate::settings_ext::clear_logs_dialog(s)
-                                    } else if reset_data_modal {
-                                        crate::settings_ext::reset_data_dialog(s)
-                                    } else if delete_profile_modal {
-                                        crate::profile_panel::delete_dialog(s)
                                     } else if trial_perm_modal {
                                         crate::demo::trial_permission_dialog(s)
-                                    } else if ocr_confirm_modal {
-                                        crate::picker::ocr_confirm_dialog(s)
                                     } else if page == Settings {
                                         about::environment(s)
                                     } else if guide {
                                         view().child(dynamic(move||crate::interpret::guide(lang.get()==1)))
-                                    } else if acp_bypass {
-                                        crate::template_panel::acp_bypass_dialog(s)
                                     } else if rename_speaker {
                                         crate::transcript::rename_speaker_dialog(s)
                                     } else if page==Assistant && tab>=7{crate::interpret::dialog(s,tab)
@@ -3386,10 +3508,6 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::snippet_panel::panel(s, true)
                                     } else if custom_provider_modal {
                                         crate::provider::custom_panel(s, true)
-                                    } else if remove_provider_modal {
-                                        crate::provider::remove_provider_dialog(s)
-                                    } else if page == Models && tab == 3 {
-                                        crate::plugins::dialog(s)
                                     } else if page == Models && tab == 2 {
                                         crate::provider::directory(s).child(services::list(s))
                                     } else if page == Models && tab == 1 {

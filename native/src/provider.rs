@@ -169,8 +169,15 @@ pub(crate) fn secret_field(
             )
         })
         .child(view().flex_1())
-        .child(
+        .child({
+            let container = element_ref();
+            let commit_focus_out = commit.clone();
+            container.on_focus_out(move || {
+                commit_focus_out();
+                visible.set(false);
+            });
             view()
+                .element_ref(&container)
                 .relative()
                 .justify_center()
                 .min_w(px(110.))
@@ -206,10 +213,6 @@ pub(crate) fn secret_field(
                     .element_ref(&field)
                     .masked(move || !visible.get())
                     .readonly(move || s.mode_locked())
-                    .on_blur(move || {
-                        commit();
-                        visible.set(false);
-                    })
                     .pr(px(40.))
                     .text_size(px(13.)),
                 )
@@ -225,11 +228,20 @@ pub(crate) fn secret_field(
                             field.focus();
                         },
                     )
+                    .accessibility_state(move || AccessibilityState {
+                        disabled: draft.with(|v| v.is_empty()),
+                        pressed: Some(if visible.get() {
+                            nsh_core::Checked::True
+                        } else {
+                            nsh_core::Checked::False
+                        }),
+                        ..Default::default()
+                    })
                     .disabled(move || draft.with(|v| v.is_empty()))
                     .absolute()
                     .right(px(5.)),
-                ),
-        )
+                )
+        })
 }
 
 pub(crate) fn api_key(
@@ -735,7 +747,8 @@ pub(crate) fn thinking_picker(
                 on_key_with(
                     key,
                     KeyOptions {
-                        when: nsh_core::keymap::When::Always,
+                        when: nsh_core::keymap::When::NotEditing,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| {
@@ -756,7 +769,8 @@ pub(crate) fn thinking_picker(
             on_key_with(
                 "enter",
                 KeyOptions {
-                    when: nsh_core::keymap::When::Always,
+                    when: nsh_core::keymap::When::NotEditing,
+                    for_focus: true,
                     ..Default::default()
                 },
                 move |_| {
@@ -795,7 +809,7 @@ pub(crate) fn thinking_picker(
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(t.edge))
-                        .bg(rgb(t.overlay))
+                        .bg(t.overlay_bg())
                         .shadow(menu_shadow())
                         .p(px(4.))
                         .children(list.into_iter().enumerate().map(move |(idx, (val, lbl))| {
@@ -2941,17 +2955,20 @@ pub fn remove_provider_dialog(s: Studio) -> View {
             format!("确定删除“{name}”吗？已保存的配置会一并移除。")
         };
         view()
-            .gap(px(18.))
             .child(
-                line(prompt, 14., t.muted)
-                    .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                view().px(px(20.)).py(px(16.)).child(
+                    line(prompt, 13.5, t.subtle)
+                        .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                ),
             )
             .child(
                 view()
                     .flex_row()
                     .justify_end()
+                    .items_center()
                     .gap(px(8.))
-                    .pt(px(12.))
+                    .px(px(20.))
+                    .py(px(12.))
                     .border_t_1()
                     .border_color(rgb(t.line))
                     .child(danger_hover_button(
@@ -3009,11 +3026,15 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                             s.pending_remove_provider.set(None);
                             s.modal.set(None);
                         },
-                    ))
-                    .child(cancel_primary_button("取消", !s.preview, move || {
-                        s.pending_remove_provider.set(None);
-                        s.modal.set(None);
-                    })),
+                    )
+                    .h(px(26.)))
+                    .child(
+                        cancel_primary_button("取消", !s.preview, move || {
+                            s.pending_remove_provider.set(None);
+                            s.modal.set(None);
+                        })
+                        .h(px(26.)),
+                    ),
             )
     }))
 }

@@ -231,8 +231,12 @@ fn localize_model_suffixes(locale: Locale, s: &str) -> Option<String> {
         || s.contains("（实时）")
         || s.contains("（非实时）")
         || s.contains("（无标点）")
+        || s.contains("（插件失败已回退）")
         || s.contains(" 文件识别")
         || s.contains(" 整句")
+        || s.contains("中英标点")
+        || s.contains("中英双语")
+        || s.contains("多语种")
         || s.starts_with("本地 ");
     if !has_marker {
         return None;
@@ -247,8 +251,12 @@ fn localize_model_suffixes(locale: Locale, s: &str) -> Option<String> {
                 .replace("（实时）", " (Realtime)")
                 .replace("（非实时）", " (Offline)")
                 .replace("（无标点）", " (No Punctuation)")
+                .replace("（插件失败已回退）", " (Plugin failed; fell back)")
                 .replace(" 文件识别", " File ASR")
-                .replace(" 整句", " Sentence");
+                .replace(" 整句", " Sentence")
+                .replace("中英标点", "ZH/EN Punctuation")
+                .replace("中英双语", "ZH/EN Bilingual")
+                .replace("多语种", "Multilingual");
             if let Some(rest) = r.strip_prefix("本地 ") {
                 r = format!("Local {rest}");
             }
@@ -263,7 +271,11 @@ fn localize_model_suffixes(locale: Locale, s: &str) -> Option<String> {
                 .replace("（实时）", "（即時）")
                 .replace("（非实时）", "（非即時）")
                 .replace("（无标点）", "（無標點）")
-                .replace(" 文件识别", " 檔案辨識");
+                .replace("（插件失败已回退）", "（外掛失敗已回退）")
+                .replace(" 文件识别", " 檔案辨識")
+                .replace("中英标点", "中英標點")
+                .replace("中英双语", "中英雙語")
+                .replace("多语种", "多語種");
             if let Some(rest) = r.strip_prefix("本地 ") {
                 r = format!("本機 {rest}");
             }
@@ -276,11 +288,32 @@ fn localize_model_suffixes(locale: Locale, s: &str) -> Option<String> {
 
 fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     let sub = |inner: &str| t_for(locale, inner).into_owned();
+    let sub_name = |raw: &str| -> String {
+        let direct = sub(raw);
+        if direct != raw {
+            return direct;
+        }
+        if raw.contains(" / ") {
+            return raw.split(" / ").map(sub).collect::<Vec<_>>().join(" / ");
+        }
+        if raw.contains(" · ") {
+            return raw.split(" · ").map(sub).collect::<Vec<_>>().join(" · ");
+        }
+        if raw.contains(" + ") {
+            return raw.split(" + ").map(sub).collect::<Vec<_>>().join(" + ");
+        }
+        if raw.contains('、') {
+            let sep = if locale == Locale::En { ", " } else { "、" };
+            return raw.split('、').map(sub).collect::<Vec<_>>().join(sep);
+        }
+        direct
+    };
     if let Some(size) = strip_surround(s, "此包仅含模型清单，还需下载 ", " 的权重文件。") {
         return Some(pick(locale, format!("此套件僅含模型清單，還需下載 {size} 的權重檔案。"), format!("This package contains only the manifest. Download {size} of model weights to install it.")));
     }
     if let Some(name) = s.strip_suffix(" 已安装") {
-        return Some(pick(locale, format!("{name} 已安裝"), format!("{name} is already installed")));
+        let nt = sub_name(name);
+        return Some(pick(locale, format!("{nt} 已安裝"), format!("{nt} is already installed")));
     }
 
     // 常见计数与单位短语（仅匹配纯数字前缀，避免劫持以单位结尾的整句）
@@ -768,17 +801,19 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(x) = strip_surround(s, "使用 ", " 优化字幕") {
+        let xt = sub_name(x);
         return Some(pick(
             locale,
-            format!("使用 {x} 最佳化字幕"),
-            format!("Optimize subtitles with {x}"),
+            format!("使用 {xt} 最佳化字幕"),
+            format!("Optimize subtitles with {xt}"),
         ));
     }
     if let Some(x) = strip_surround(s, "将字幕和热词发给 ", "，可能产生费用") {
+        let xt = sub_name(x);
         return Some(pick(
             locale,
-            format!("將字幕和熱詞發給 {x}，可能產生費用"),
-            format!("Sends subtitles and hotwords to {x}; fees may apply"),
+            format!("將字幕和熱詞發給 {xt}，可能產生費用"),
+            format!("Sends subtitles and hotwords to {xt}; fees may apply"),
         ));
     }
     if let Some((n, key)) = split_pattern(s, "立即运行 ", " 条已启用的本地规则（", " 可撤销）") {
@@ -807,13 +842,15 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(x) = s.strip_suffix(" · 云端") {
-        return Some(pick(locale, format!("{x} · 雲端"), format!("{x} · Cloud")));
+        let xt = sub_name(x);
+        return Some(pick(locale, format!("{xt} · 雲端"), format!("{xt} · Cloud")));
     }
     if let Some(x) = s.strip_suffix(" · 发送可能收费") {
+        let xt = sub_name(x);
         return Some(pick(
             locale,
-            format!("{x} · 傳送可能收費"),
-            format!("{x} · Usage fees may apply"),
+            format!("{xt} · 傳送可能收費"),
+            format!("{xt} · Usage fees may apply"),
         ));
     }
     if let Some(x) = s.strip_suffix("（当前模型不支持）") {
@@ -825,10 +862,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(x) = s.strip_suffix("（不可用）") {
+        let xt = sub_name(x);
         return Some(pick(
             locale,
-            format!("{x}（不可用）"),
-            format!("{x} (unavailable)"),
+            format!("{xt}（不可用）"),
+            format!("{xt} (unavailable)"),
         ));
     }
     if let Some(x) = s.strip_suffix("（副本）") {
@@ -989,17 +1027,19 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(x) = strip_surround(s, "确定删除“", "”吗？已保存的配置会一并移除。") {
+        let xt = sub_name(x);
         return Some(pick(
             locale,
-            format!("確定刪除「{x}」嗎？已儲存的設定會一併移除。"),
-            format!("Delete \"{x}\"? Saved settings will be removed."),
+            format!("確定刪除「{xt}」嗎？已儲存的設定會一併移除。"),
+            format!("Delete \"{xt}\"? Saved settings will be removed."),
         ));
     }
     if let Some(m) = strip_surround(s, "提交后会将文本和指令发送给 ", "，可能收费。") {
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("提交後會將文字和指令傳送給 {m}，可能收費。"),
-            format!("Submitting sends text and instructions to {m}. Fees may apply."),
+            format!("提交後會將文字和指令傳送給 {mt}，可能收費。"),
+            format!("Submitting sends text and instructions to {mt}. Fees may apply."),
         ));
     }
     if let Some(m) = strip_surround(
@@ -1061,10 +1101,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             " 后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。",
         )
     }) {
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("目前已開啟「提問時允許看螢幕截圖」。切換至支援視覺的 {m} 後，提問時會傳送目前視窗截圖，幫助助手直接看懂螢幕內容。"),
-            format!("Screen Vision is enabled. Switching to vision-capable {m} will attach a screenshot of your active window when asking questions."),
+            format!("目前已開啟「提問時允許看螢幕截圖」。切換至支援視覺的 {mt} 後，提問時會傳送目前視窗截圖，幫助助手直接看懂螢幕內容。"),
+            format!("Screen Vision is enabled. Switching to vision-capable {mt} will attach a screenshot of your active window when asking questions."),
         ));
     }
     if let Some(m) = strip_surround(
@@ -1072,10 +1113,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "当前智能助手使用的是支持视觉的在线模型 ",
         "。开启后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。",
     ) {
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("目前智慧助手使用的是支援視覺的線上模型 {m}。開啟後，提問時會傳送目前視窗截圖，幫助助手直接看懂螢幕內容。"),
-            format!("Assistant uses vision-capable cloud model {m}. Enabling attaches a screenshot of the active window with your questions."),
+            format!("目前智慧助手使用的是支援視覺的線上模型 {mt}。開啟後，提問時會傳送目前視窗截圖，幫助助手直接看懂螢幕內容。"),
+            format!("Assistant uses vision-capable cloud model {mt}. Enabling attaches a screenshot of the active window with your questions."),
         ));
     }
     if let Some(m) = strip_surround(
@@ -1083,10 +1125,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "关闭后，当前窗口中的文字会直接发送至 ",
         "，其中可能包含密钥、手机号等敏感信息。",
     ) {
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("關閉後，目前視窗中的文字會直接傳送至 {m}，其中可能包含金鑰、手機號等敏感資訊。"),
-            format!("When disabled, text from the active window is sent directly to {m} without redaction, which may include keys or phone numbers."),
+            format!("關閉後，目前視窗中的文字會直接傳送至 {mt}，其中可能包含金鑰、手機號等敏感資訊。"),
+            format!("When disabled, text from the active window is sent directly to {mt} without redaction, which may include keys or phone numbers."),
         ));
     }
     if let Some(m) = strip_surround(
@@ -1094,10 +1137,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "听写时会截取当前输入窗口，在本机识别文字并发送给 ",
         " 润色。截图不会保存或上传。",
     ) {
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("聽寫時會擷取目前輸入視窗，在本機辨識文字並傳送給 {m} 潤飾。截圖不會儲存或上傳。"),
-            format!("Captures the active input window during dictation, runs OCR locally, and sends recognized text to {m} for polishing. Screenshots are never saved or uploaded."),
+            format!("聽寫時會擷取目前輸入視窗，在本機辨識文字並傳送給 {mt} 潤飾。截圖不會儲存或上傳。"),
+            format!("Captures the active input window during dictation, runs OCR locally, and sends recognized text to {mt} for polishing. Screenshots are never saved or uploaded."),
         ));
     }
 
@@ -1205,18 +1249,34 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             ),
         ));
     }
-    if let Some((m, val)) = split_pattern(s, "首字最快的是 ", "（", "）") {
+    if let Some((first_part, rate_part)) = s.split_once("，生成最快的是 ")
+        && let Some((a_name, a_ms)) = split_pattern(first_part, "首字最快的是 ", "（", "）")
+        && let Some((b_name, b_rate)) = split_pattern(rate_part, "", "（", " token/秒）")
+    {
+        let an = sub_name(a_name);
+        let at = sub(a_ms);
+        let bn = sub_name(b_name);
         return Some(pick(
             locale,
-            format!("首字最快的是 {m}（{val}）"),
-            format!("Fastest TTFT: {m} ({val})"),
+            format!("首字最快的是 {an}（{at}），生成最快的是 {bn}（{b_rate} token/秒）"),
+            format!("Fastest TTFT: {an} ({at}), fastest throughput: {bn} ({b_rate} tok/s)"),
+        ));
+    }
+    if let Some((m, val)) = split_pattern(s, "首字最快的是 ", "（", "）") {
+        let mt = sub_name(m);
+        let vt = sub(val);
+        return Some(pick(
+            locale,
+            format!("首字最快的是 {mt}（{vt}）"),
+            format!("Fastest TTFT: {mt} ({vt})"),
         ));
     }
     if let Some((m, r)) = split_pattern(s, "", " · 第 ", " 轮") {
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("{m} · 第 {r} 輪"),
-            format!("{m} · Run {r}"),
+            format!("{mt} · 第 {r} 輪"),
+            format!("{mt} · Run {r}"),
         ));
     }
     if let Some(v) = s.strip_prefix("已连接 OBS ") {
@@ -1471,13 +1531,14 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         " 发送以下 ",
         " 条局部修改，可能产生费用。请确认没有私人内容。",
     ) {
+        let mt = sub_name(model);
         return Some(pick(
             locale,
-            format!("將向 {model} 傳送以下 {count} 條局部修改，可能產生費用。請確認沒有私人內容。"),
+            format!("將向 {mt} 傳送以下 {count} 條局部修改，可能產生費用。請確認沒有私人內容。"),
             if is_one(count) {
-                format!("Will send this 1 local edit to {model} (fees may apply). Confirm there is no private content.")
+                format!("Will send this 1 local edit to {mt} (fees may apply). Confirm there is no private content.")
             } else {
-                format!("Will send these {count} local edits to {model} (fees may apply). Confirm there is no private content.")
+                format!("Will send these {count} local edits to {mt} (fees may apply). Confirm there is no private content.")
             },
         ));
     }
@@ -1486,10 +1547,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "要立即释放“",
         "”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。",
     ) {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("要立即釋放「{name}」佔用的記憶體和顯示記憶體嗎？模型檔案會保留，下次使用時重新載入。正在使用的辨識模型會在任務結束後釋放。"),
-            format!("Release RAM/VRAM used by \"{name}\" now? Model files remain on disk and reload on next use. Active ASR models release after the task ends."),
+            format!("要立即釋放「{nt}」佔用的記憶體和顯示記憶體嗎？模型檔案會保留，下次使用時重新載入。正在使用的辨識模型會在任務結束後釋放。"),
+            format!("Release RAM/VRAM used by \"{nt}\" now? Model files remain on disk and reload on next use. Active ASR models release after the task ends."),
         ));
     }
     if let Some(rest) = s.strip_prefix("合计约占 ") {
@@ -1540,11 +1602,12 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         " 基于最近 ",
         " 条修改证据总结你的表达偏好草稿（可能产生少量费用），生成后需你确认才会生效。",
     ) {
+        let mt = sub_name(model);
         return Some(pick(
             locale,
-            format!("將使用 {model} 基於最近 {count} 條修改證據總結你的表達偏好草稿（可能產生少量費用），產生後需你確認才會生效。"),
+            format!("將使用 {mt} 基於最近 {count} 條修改證據總結你的表達偏好草稿（可能產生少量費用），產生後需你確認才會生效。"),
             format!(
-                "Will summarize your expression profile draft with {model} from {} (small fee may apply). Review required before activating.",
+                "Will summarize your expression profile draft with {mt} from {} (small fee may apply). Review required before activating.",
                 en_unit(count, "recent edit", "recent edits")
             ),
         ));
@@ -1593,10 +1656,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "确定移除“",
         "”吗？移除后将从模型来源隐藏（已保存的凭据会保留，可随时重新添加）。",
     ) {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("確定移除「{name}」嗎？移除後將從模型來源隱藏（已儲存的憑證會保留，可隨時重新新增）。"),
-            format!("Remove \"{name}\"? It will be hidden from model sources (saved credentials remain and can be re-added anytime)."),
+            format!("確定移除「{nt}」嗎？移除後將從模型來源隱藏（已儲存的憑證會保留，可隨時重新新增）。"),
+            format!("Remove \"{nt}\"? It will be hidden from model sources (saved credentials remain and can be re-added anytime)."),
         ));
     }
     if let Some(name) = strip_surround(
@@ -1604,10 +1668,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "确定要卸载「",
         "」吗？卸载后会删除本地模型文件，下次使用需重新下载。",
     ) {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("確定要解除安裝「{name}」嗎？解除安裝後會刪除本機模型檔案，下次使用需重新下載。"),
-            format!("Uninstall \"{name}\"? Local model files will be deleted and must be re-downloaded next time."),
+            format!("確定要解除安裝「{nt}」嗎？解除安裝後會刪除本機模型檔案，下次使用需重新下載。"),
+            format!("Uninstall \"{nt}\"? Local model files will be deleted and must be re-downloaded next time."),
         ));
     }
     if let Some(n) = strip_surround(s, "最多只能为 ", " 个听写方案设置专属快捷键") {
@@ -1658,10 +1723,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(name) = s.strip_suffix(" 已停用，请在本地模型页启用") {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("{name} 已停用，請在本機模型頁啟用"),
-            format!("{name} is disabled. Enable it under Local Models."),
+            format!("{nt} 已停用，請在本機模型頁啟用"),
+            format!("{nt} is disabled. Enable it under Local Models."),
         ));
     }
     if let Some((total, rest)) = split_pattern(s, "采样 ", " 次，认出指向 ", " ms")
@@ -1752,17 +1818,19 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(name) = s.strip_prefix("已隐藏原默认模型 ") {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("已隱藏原預設模型 {name}"),
-            format!("Hidden previous default model {name}"),
+            format!("已隱藏原預設模型 {nt}"),
+            format!("Hidden previous default model {nt}"),
         ));
     }
     if let Some(name) = s.strip_prefix("已隐藏 ") {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("已隱藏 {name}"),
-            format!("Hidden {name}"),
+            format!("已隱藏 {nt}"),
+            format!("Hidden {nt}"),
         ));
     }
     if let Some(n) = s.strip_prefix("同声传译 ") {
@@ -1812,17 +1880,19 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "确定要卸载「",
         "」吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。",
     ) {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("確定要卸載「{name}」嗎？卸載後會立即釋放記憶體/顯示記憶體並刪除本機模型檔案，下次使用需重新下載。"),
-            format!("Uninstall \"{name}\"? This frees RAM/VRAM and deletes local files; re-download is required for future use."),
+            format!("確定要卸載「{nt}」嗎？卸載後會立即釋放記憶體/顯示記憶體並刪除本機模型檔案，下次使用需重新下載。"),
+            format!("Uninstall \"{nt}\"? This frees RAM/VRAM and deletes local files; re-download is required for future use."),
         ));
     }
     if let Some(name) = s.strip_prefix("已卸载 ") {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("已卸載 {name}"),
-            format!("Uninstalled {name}"),
+            format!("已卸載 {nt}"),
+            format!("Uninstalled {nt}"),
         ));
     }
     if let Some(ver) = s.strip_prefix("发现新版本 ") {
@@ -2069,17 +2139,19 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(name) = s.strip_prefix("显示 ") {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("顯示 {name}"),
-            format!("Show {name}"),
+            format!("顯示 {nt}"),
+            format!("Show {nt}"),
         ));
     }
     if let Some(name) = s.strip_prefix("移除 ") {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("移除 {name}"),
-            format!("Remove {name}"),
+            format!("移除 {nt}"),
+            format!("Remove {nt}"),
         ));
     }
     if let Some(err) = strip_surround(s, "屏幕文字插件识别失败（", "），已降级为内置文字识别") {
@@ -2169,31 +2241,48 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
 
     // 右下角更新悬浮卡片（UpdateFloatingCard）
     if let Some((v, extras)) = split_pattern(s, "发现软件 ", " 及 ", "更新") {
+        let mut total_items: u64 = 0;
         let parts: Vec<String> = extras
             .split('、')
             .map(|part| {
                 if let Some(n) = part.strip_suffix(" 个模型") {
+                    total_items += n.trim().parse::<u64>().unwrap_or(2);
                     pick(locale, format!("{n} 個模型"), en_unit(n, "model", "models"))
                 } else if let Some(n) = part.strip_suffix(" 个插件") {
+                    total_items += n.trim().parse::<u64>().unwrap_or(2);
                     pick(locale, format!("{n} 個外掛"), en_unit(n, "plugin", "plugins"))
                 } else {
+                    total_items += 2;
                     sub(part)
                 }
             })
             .collect();
         let joined_hant = parts.join("、");
         let joined_en = parts.join(" & ");
+        let noun = if total_items == 1 {
+            "update"
+        } else {
+            "updates"
+        };
         return Some(pick(
             locale,
             format!("發現軟體 {v} 及 {joined_hant}更新"),
-            format!("SayIt {v} and {joined_en} updates available"),
+            format!("SayIt {v} and {joined_en} {noun} available"),
         ));
     }
     if let Some(names) = s.strip_suffix(" 也有新版本可升级") {
+        let items: Vec<String> = names.split('、').map(sub_name).collect();
+        let joined_hant = items.join("、");
+        let joined_en = items.join(", ");
+        let en_clause = if items.len() == 1 {
+            format!("{joined_en} also has an update available")
+        } else {
+            format!("{joined_en} also have updates available")
+        };
         return Some(pick(
             locale,
-            format!("{names} 也有新版本可升級"),
-            format!("{names} also have updates available"),
+            format!("{joined_hant} 也有新版本可升級"),
+            en_clause,
         ));
     }
     if let Some(v) = strip_surround(s, "软件 ", " 已就绪") {
@@ -2234,10 +2323,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some((name, ver)) = split_pattern(s, "", " 可更新至 ", "") {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("{name} 可更新至 {ver}"),
-            format!("{name} can update to {ver}"),
+            format!("{nt} 可更新至 {ver}"),
+            format!("{nt} can update to {ver}"),
         ));
     }
     if let Some((m, p)) = split_pattern(s, "", " 个本地模型与 ", " 个插件有更新") {
@@ -2278,10 +2368,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "当前同时开启了「看屏识词」与「提问时允许看屏截图」。切换默认大模型为 ",
         " 后，听写时会发送本机识别的窗口文字，提问时会附带当前窗口截图。",
     ) {
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("目前同時開啟了「看螢幕識詞」與「提問時允許看螢幕截圖」。切換預設大型模型為 {m} 後，聽寫時會傳送本機辨識的視窗文字，提問時會附帶目前視窗截圖。"),
-            format!("Both Screen Context and Screen Vision are enabled. Switching the default model to {m} will send local window text during dictation and attach window screenshots for questions."),
+            format!("目前同時開啟了「看螢幕識詞」與「提問時允許看螢幕截圖」。切換預設大型模型為 {mt} 後，聽寫時會傳送本機辨識的視窗文字，提問時會附帶目前視窗截圖。"),
+            format!("Both Screen Context and Screen Vision are enabled. Switching the default model to {mt} will send local window text during dictation and attach window screenshots for questions."),
         ));
     }
     if let Some(m) = strip_surround(
@@ -2289,10 +2380,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "当前已开启「软件上下文」。切换至 ",
         " 后，提问时会将本机识别的当前窗口文字发送给该在线模型（截图不会上传）。",
     ) {
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("目前已開啟「軟體上下文」。切換至 {m} 後，提問時會將本機辨識的目前視窗文字傳送給該線上模型（截圖不會上傳）。"),
-            format!("App Context is enabled. Switching to {m} will send locally recognized window text to this cloud model when asking questions (screenshots are not uploaded)."),
+            format!("目前已開啟「軟體上下文」。切換至 {mt} 後，提問時會將本機辨識的目前視窗文字傳送給該線上模型（截圖不會上傳）。"),
+            format!("App Context is enabled. Switching to {mt} will send locally recognized window text to this cloud model when asking questions (screenshots are not uploaded)."),
         ));
     }
     if let Some(m) = strip_surround(
@@ -2300,10 +2392,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "当前已开启「软件上下文 / 看屏识词」。切换至 ",
         " 后，本机识别的当前窗口文字会发送给该在线模型（截图不会上传）。",
     ) {
+        let mt = sub_name(m);
         return Some(pick(
             locale,
-            format!("目前已開啟「軟體上下文 / 看螢幕識詞」。切換至 {m} 後，本機辨識的目前視窗文字會傳送給該線上模型（截圖不會上傳）。"),
-            format!("App Context / Screen Context is enabled. Switching to {m} will send locally recognized window text to this cloud model (screenshots are not uploaded)."),
+            format!("目前已開啟「軟體上下文 / 看螢幕識詞」。切換至 {mt} 後，本機辨識的目前視窗文字會傳送給該線上模型（截圖不會上傳）。"),
+            format!("App Context / Screen Context is enabled. Switching to {mt} will send locally recognized window text to this cloud model (screenshots are not uploaded)."),
         ));
     }
     if let Some(lbl) = strip_surround(
@@ -2644,22 +2737,12 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("TTFT {ft} · {rate} tok/s · Total {tt}"),
         ));
     }
-    if let Some((first_part, rate_part)) = s.split_once("，生成最快的是 ")
-        && let Some((a_name, a_ms)) = split_pattern(first_part, "首字最快的是 ", "（", "）")
-        && let Some((b_name, b_rate)) = split_pattern(rate_part, "", "（", " token/秒）")
-    {
-        let at = sub(a_ms);
-        return Some(pick(
-            locale,
-            format!("首字最快的是 {a_name}（{at}），生成最快的是 {b_name}（{b_rate} token/秒）"),
-            format!("Fastest TTFT: {a_name} ({at}), fastest throughput: {b_name} ({b_rate} tok/s)"),
-        ));
-    }
     if let Some((name, r)) = split_pattern(s, "生成最快的是 ", "（", " token/秒）") {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("生成最快的是 {name}（{r} token/秒）"),
-            format!("Fastest throughput: {name} ({r} tok/s)"),
+            format!("生成最快的是 {nt}（{r} token/秒）"),
+            format!("Fastest throughput: {nt} ({r} tok/s)"),
         ));
     }
     if let Some(n) = strip_surround(s, "", " 个模型有失败的轮次，详情见每轮明细")
@@ -2675,10 +2758,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(model_name) = strip_surround(s, "说吧 AI 自动重排当前使用专用模型：", "。") {
+        let mt = sub_name(model_name);
         return Some(pick(
             locale,
-            format!("說吧 AI 自動重排目前使用專用模型：{model_name}。"),
-            format!("SayIt AI rerank currently uses dedicated model: {model_name}."),
+            format!("說吧 AI 自動重排目前使用專用模型：{mt}。"),
+            format!("SayIt AI rerank currently uses dedicated model: {mt}."),
         ));
     }
     if let Some(mb) = strip_surround(s, "当前模型单次仅支持不超过 ", " MB 的文件") {
@@ -2689,10 +2773,12 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(exts) = strip_surround(s, "当前模型仅支持 ", " 格式") {
+        let is_multi = exts.contains('/') || exts.contains('、') || exts.contains(',');
+        let word = if is_multi { "formats" } else { "format" };
         return Some(pick(
             locale,
             format!("目前模型僅支援 {exts} 格式"),
-            format!("Current model only supports {exts} formats"),
+            format!("Current model only supports {exts} {word}"),
         ));
     }
     if let Some((avail, req)) = split_pattern(
@@ -2735,10 +2821,11 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "确认卸载“",
         "”吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。",
     ) {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("確認卸載「{name}」嗎？卸載後會立即釋放記憶體/顯示卡記憶體並刪除本機模型檔案，下次使用需重新下載。"),
-            format!("Uninstall \"{name}\"? This frees RAM/VRAM and deletes local files; re-download is required for future use."),
+            format!("確認卸載「{nt}」嗎？卸載後會立即釋放記憶體/顯示卡記憶體並刪除本機模型檔案，下次使用需重新下載。"),
+            format!("Uninstall \"{nt}\"? This frees RAM/VRAM and deletes local files; re-download is required for future use."),
         ));
     }
     if let Some(name) = strip_surround(
@@ -2746,15 +2833,191 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         "确认卸载“",
         "”吗？模型文件与该模型包的设置会被删除。",
     ) {
+        let nt = sub_name(name);
         return Some(pick(
             locale,
-            format!("確認卸載「{name}」嗎？模型檔案與該模型套件的設定會被刪除。"),
-            format!("Uninstall \"{name}\"? Model files and pack settings will be removed."),
+            format!("確認卸載「{nt}」嗎？模型檔案與該模型套件的設定會被刪除。"),
+            format!("Uninstall \"{nt}\"? Model files and pack settings will be removed."),
         ));
+    }
+
+    // 用途页诊断、运行模式切换 Toast、插件扫描、字幕/目录迁移与上下文调试诊断
+    if let Some(name) = s.strip_suffix(" 还没有填写密钥。") {
+        let nt = sub_name(name);
+        return Some(pick(
+            locale,
+            format!("{nt} 還沒有填寫金鑰。"),
+            format!("{nt} is missing its API key."),
+        ));
+    }
+    if let Some(name) = s.strip_suffix(" 的该识别模型已隐藏或不可用。") {
+        let nt = sub_name(name);
+        return Some(pick(
+            locale,
+            format!("{nt} 的該辨識模型已隱藏或不可用。"),
+            format!("This recognition model for {nt} is hidden or unavailable."),
+        ));
+    }
+    if let Some(name) = s.strip_suffix(" 尚未就绪或未登录。") {
+        let nt = sub_name(name);
+        return Some(pick(
+            locale,
+            format!("{nt} 尚未就緒或未登入。"),
+            format!("{nt} is not connected or signed in yet."),
+        ));
+    }
+    if let Some(name) = s.strip_suffix("已关闭，请重新选择或") {
+        let nt = sub_name(name);
+        return Some(pick(
+            locale,
+            format!("{nt}已關閉，請重新選擇或"),
+            format!("{nt} is turned off. Select another or"),
+        ));
+    }
+    if let Some(missing) = strip_surround(s, "已切换至纯本地（缺少", "，可在「本地模型」安装）")
+    {
+        let mt = sub_name(missing);
+        return Some(pick(
+            locale,
+            format!("已切換至純本機（缺少{mt}，可在「本機模型」安裝）"),
+            format!("Switched to Local Only (missing {mt}; install under Local Models)"),
+        ));
+    }
+    if let Some(missing) = strip_surround(s, "已切换至纯云端（尚未配置", "密钥）") {
+        let mt = sub_name(missing);
+        return Some(pick(
+            locale,
+            format!("已切換至純雲端（尚未設定{mt}金鑰）"),
+            format!("Switched to Cloud Only (no {mt} key configured yet)"),
+        ));
+    }
+    if let Some((n, e)) = split_pattern(s, "已重新扫描插件（发现 ", " 个，", " 项存在问题）") {
+        return Some(pick(
+            locale,
+            format!("已重新掃描外掛（發現 {n} 個，{e} 項存在問題）"),
+            format!(
+                "Rescanned plugins ({n} found, {} with issues)",
+                en_unit(e, "item", "items")
+            ),
+        ));
+    }
+    if let Some(n) = strip_surround(s, "已重新扫描插件（共 ", " 个已安装）") {
+        return Some(pick(
+            locale,
+            format!("已重新掃描外掛（共 {n} 個已安裝）"),
+            format!("Rescanned plugins ({n} installed)"),
+        ));
+    }
+    if let Some((port, err)) = split_pattern(s, "本地字幕服务无法监听端口 ", "：", "") {
+        let et = sub(err);
+        return Some(pick(
+            locale,
+            format!("本機字幕服務無法監聽連接埠 {port}：{et}"),
+            format!("Local caption server failed to listen on port {port}: {et}"),
+        ));
+    }
+    if let Some(dir) = strip_surround(s, "目标目录 ", " 非空，请选择空目录或其他位置") {
+        return Some(pick(
+            locale,
+            format!("目標目錄 {dir} 非空，請選擇空目錄或其他位置"),
+            format!("Target directory {dir} is not empty. Choose an empty directory or another location."),
+        ));
+    }
+    for kind in ["UIA", "AX"] {
+        let prefix = format!("{kind} 读取耗时 ");
+        if let Some((ms, rest)) = split_pattern(s, &prefix, " ms（选区 ", " 字）")
+            && let Some((a, rest)) = rest.split_once(" 字 / 焦点 ")
+            && let Some((b, rest)) = rest.split_once(" 字 / 光标 ")
+            && let Some((c, d)) = rest.split_once(" 字 / 文档 ")
+        {
+            return Some(pick(
+                locale,
+                format!("{kind} 讀取耗時 {ms} ms（選區 {a} 字 / 焦點 {b} 字 / 游標 {c} 字 / 文件 {d} 字）"),
+                format!("{kind} read took {ms} ms (selection {a} / focus {b} / caret {c} / document {d} chars)"),
+            ));
+        }
+    }
+    if let Some((wh, rest)) = split_pattern(s, "窗口截图 ", "（长边上限 ", " ms")
+        && let Some((side, ms)) = rest.split_once("）耗时 ")
+    {
+        return Some(pick(
+            locale,
+            format!("視窗截圖 {wh}（長邊上限 {side}）耗時 {ms} ms"),
+            format!("Window capture {wh} (max side {side}) took {ms} ms"),
+        ));
+    }
+    if let Some((src, rest)) = split_pattern(s, "OCR 引擎「", "」耗时 ", " 字")
+        && let Some((ms, rest)) = rest.split_once(" ms，识别 ")
+        && let Some((blocks, chars)) = rest.split_once(" 块 / ")
+    {
+        let st = sub_name(src);
+        return Some(pick(
+            locale,
+            format!("OCR 引擎「{st}」耗時 {ms} ms，辨識 {blocks} 塊 / {chars} 字"),
+            format!(
+                "OCR engine \"{st}\" took {ms} ms ({} / {})",
+                en_unit(blocks, "block", "blocks"),
+                en_unit(chars, "char", "chars")
+            ),
+        ));
+    }
+    match s {
+        "敏感保护已拦截" => {
+            return Some(pick(
+                locale,
+                "敏感保護已攔截".into(),
+                "Blocked by privacy protection".into(),
+            ));
+        }
+        "敏感应用、密码框或隐私黑名单拦截" => {
+            return Some(pick(
+                locale,
+                "敏感應用、密碼框或隱私黑名單攔截".into(),
+                "Blocked by sensitive app, password field, or privacy blocklist".into(),
+            ));
+        }
+        "密码框保护已拦截" => {
+            return Some(pick(
+                locale,
+                "密碼框保護已攔截".into(),
+                "Blocked by password field protection".into(),
+            ));
+        }
+        "已切换至纯本地模式（数据不上传云端）" => {
+            return Some(pick(
+                locale,
+                "已切換至純本機模式（資料不上傳雲端）".into(),
+                "Switched to Local Only mode (no cloud uploads)".into(),
+            ));
+        }
+        "已切换至纯云端模式" => {
+            return Some(pick(
+                locale,
+                "已切換至純雲端模式".into(),
+                "Switched to Cloud Only mode".into(),
+            ));
+        }
+        "已切回自定义模式，原模型搭配已还原" => {
+            return Some(pick(
+                locale,
+                "已切回自訂模式，原模型搭配已還原".into(),
+                "Switched back to Custom mode; previous setup restored".into(),
+            ));
+        }
+        _ => {}
     }
 
     // 常见前缀错误 / 状态消息（"<中文前缀>：<详情>"）
     const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
+        ("macOS 系统音频采集已停止：", "macOS 系統音訊擷取已停止：", "macOS system audio capture stopped: "),
+        ("实时翻译配置无效：", "即時翻譯設定無效：", "Invalid live translation config: "),
+        ("单句翻译失败，后续将自动重试：", "單句翻譯失敗，後續將自動重試：", "Segment translation failed; will retry automatically: "),
+        ("目标目录不可写：", "目標目錄無法寫入：", "Target directory is not writable: "),
+        ("窗口截图失败：", "視窗截圖失敗：", "Window capture failed: "),
+        ("解码窗口截图失败：", "解碼視窗截圖失敗：", "Failed to decode window screenshot: "),
+        ("解码 macOS 窗口截图失败：", "解碼 macOS 視窗截圖失敗：", "Failed to decode macOS window screenshot: "),
+        ("编码窗口截图失败：", "編碼視窗截圖失敗：", "Failed to encode window screenshot: "),
+        ("文字识别失败：", "文字辨識失敗：", "OCR failed: "),
         ("同步失败：", "同步失敗：", "Sync failed: "),
         ("获取失败：", "取得失敗：", "Fetch failed: "),
         ("获取热词失败：", "取得熱詞失敗：", "Failed to fetch hotwords: "),
@@ -3124,6 +3387,105 @@ mod tests {
             "SayIt AI rerank currently uses dedicated model: Qwen3-1.7B."
         );
         assert_eq!(t_for(Locale::En, "听写失败"), "Dictation Failed");
+        // Batch 18D (D-18..D-22) 回归断言
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "首字最快的是 阿里云百炼 / qwen-plus（120 毫秒），生成最快的是 DeepSeek / deepseek-chat（45 token/秒）"
+            ),
+            "Fastest TTFT: Alibaba DashScope / qwen-plus (120 ms), fastest throughput: DeepSeek / deepseek-chat (45 tok/s)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "首字最快的是 阿里云百炼 / qwen-plus（120 毫秒）"),
+            "Fastest TTFT: Alibaba DashScope / qwen-plus (120 ms)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "阿里云百炼 还没有填写密钥。"),
+            "Alibaba DashScope is missing its API key."
+        );
+        assert_eq!(
+            t_for(Locale::En, "硅基流动 的该识别模型已隐藏或不可用。"),
+            "This recognition model for SiliconFlow is hidden or unavailable."
+        );
+        assert_eq!(
+            t_for(Locale::En, "Claude Code 尚未就绪或未登录。"),
+            "Claude Code is not connected or signed in yet."
+        );
+        assert_eq!(
+            t_for(Locale::En, "Qwen3.5-0.8B（轻量）已关闭，请重新选择或"),
+            "Qwen3.5-0.8B (Light) is turned off. Select another or"
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "已切换至纯本地（缺少本地语音识别、本地润色模型，可在「本地模型」安装）"
+            ),
+            "Switched to Local Only (missing Local ASR, Local Polish; install under Local Models)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "已切换至纯云端（尚未配置云端识别模型、默认大模型密钥）"),
+            "Switched to Cloud Only (no Cloud ASR Model, Default LLM key configured yet)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "已重新扫描插件（发现 3 个，1 项存在问题）"),
+            "Rescanned plugins (3 found, 1 item with issues)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "已重新扫描插件（共 2 个已安装）"),
+            "Rescanned plugins (2 installed)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "本地字幕服务无法监听端口 57322：地址已被占用"),
+            "Local caption server failed to listen on port 57322: 地址已被占用"
+        );
+        assert_eq!(
+            t_for(Locale::En, "目标目录 C:\\tmp 非空，请选择空目录或其他位置"),
+            "Target directory C:\\tmp is not empty. Choose an empty directory or another location."
+        );
+        assert_eq!(
+            t_for(Locale::En, "UIA 读取耗时 12 ms（选区 0 字 / 焦点 5 字 / 光标 10 字 / 文档 20 字）"),
+            "UIA read took 12 ms (selection 0 / focus 5 / caret 10 / document 20 chars)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "窗口截图 1280×720（长边上限 1600）耗时 18 ms"),
+            "Window capture 1280×720 (max side 1600) took 18 ms"
+        );
+        assert_eq!(
+            t_for(Locale::En, "OCR 引擎「UIA + PP-OCRv6 Tiny（内置）」耗时 25 ms，识别 1 块 / 12 字"),
+            "OCR engine \"UIA + PP-OCRv6 Tiny (Built-in)\" took 25 ms (1 block / 12 chars)"
+        );
+        assert_eq!(
+            t_for(Locale::En, "CT-Transformer 中英标点 INT8"),
+            "CT-Transformer ZH/EN Punctuation INT8"
+        );
+        assert_eq!(
+            t_for(Locale::En, "Paraformer Online 中英双语 INT8"),
+            "Paraformer Online ZH/EN Bilingual INT8"
+        );
+        assert_eq!(
+            t_for(Locale::En, "SenseVoice Small 多语种 INT8"),
+            "SenseVoice Small Multilingual INT8"
+        );
+        assert_eq!(
+            t_for(Locale::En, "发现软件 v2.3.0 及 1 个模型更新"),
+            "SayIt v2.3.0 and 1 model update available"
+        );
+        assert_eq!(
+            t_for(Locale::En, "Paraformer Online 中英双语 INT8 也有新版本可升级"),
+            "Paraformer Online ZH/EN Bilingual INT8 also has an update available"
+        );
+        assert_eq!(
+            t_for(Locale::En, "当前模型仅支持 wav 格式"),
+            "Current model only supports wav format"
+        );
+        assert_eq!(
+            t_for(Locale::En, "未生效：快捷键冲突"),
+            "Not active: Shortcut Conflict"
+        );
+        assert_eq!(
+            t_for(Locale::En, "读取官方模型列表失败：timeout"),
+            "Failed to fetch official model catalog: timeout"
+        );
         // 未知用户内容原样保留
         assert_eq!(
             t_for(Locale::En, "明天下午三点在会议室讨论"),

@@ -222,7 +222,7 @@ impl Editor {
                         .border_1()
                         .rounded(px(6.))
                         .border_color(rgb(t.edge))
-                        .bg(rgb(t.overlay))
+                        .bg(t.overlay_bg())
                         .children(Group::ALL.map(|g| {
                             let id = key.clone();
                             action(g.name(), move || self.assign(&id, g))

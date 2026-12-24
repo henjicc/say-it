@@ -1421,7 +1421,8 @@ fn provider_dropdown(s: Studio) -> View {
                 on_key_with(
                     key,
                     KeyOptions {
-                        when: nsh_core::keymap::When::Always,
+                        when: nsh_core::keymap::When::NotEditing,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| {
@@ -1442,7 +1443,8 @@ fn provider_dropdown(s: Studio) -> View {
             on_key_with(
                 "enter",
                 KeyOptions {
-                    when: nsh_core::keymap::When::Always,
+                    when: nsh_core::keymap::When::NotEditing,
+                    for_focus: true,
                     ..Default::default()
                 },
                 move |_| {
@@ -1478,7 +1480,7 @@ fn provider_dropdown(s: Studio) -> View {
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(t.edge))
-                        .bg(rgb(t.overlay))
+                        .bg(t.overlay_bg())
                         .shadow(menu_shadow())
                         .p(px(4.))
                         .children(providers.into_iter().enumerate().map(move |(idx, item)| {
@@ -1534,7 +1536,23 @@ fn clear_confirm_modal(s: Studio, open: Signal<bool>) -> View {
         if !open.get() || outgoing() {
             return view().into_element();
         }
+        let prev_focus = capture_focus_origin();
+        let modal_overlay_ref = element_ref();
+        restore_focus_on_unmount(modal_overlay_ref, prev_focus);
+        let start = if reduce_motion() { 1. } else { 0. };
+        let scrim = animated_value(start);
+        let phase = animated_value(start);
+        let scale = animated_value(0.975 + 0.025 * start);
+        let offset = animated_value((1. - start) * 8.);
+        if start < 1. {
+            let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+            let _ = scrim.timing(1., duration(160.), ease);
+            let _ = phase.timing(1., duration(180.), ease);
+            let _ = scale.timing(1., duration(180.), ease);
+            let _ = offset.timing(0., duration(180.), ease);
+        }
         overlay()
+            .element_ref(&modal_overlay_ref)
             .absolute()
             .inset(px(0.))
             .on_cancel(close)
@@ -1546,6 +1564,7 @@ fn clear_confirm_modal(s: Studio, open: Signal<bool>) -> View {
                     .absolute()
                     .inset(px(0.))
                     .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                    .bind_opacity(&scrim)
                     .on_press(close),
             )
             .child(
@@ -1555,8 +1574,13 @@ fn clear_confirm_modal(s: Studio, open: Signal<bool>) -> View {
                     .rounded(px(10.))
                     .border_1()
                     .border_color(rgb(t.edge))
-                    .bg(rgb(t.overlay))
+                    .bg(t.overlay_bg())
                     .shadow(menu_shadow())
+                    .role(AccessibilityRole::AlertDialog)
+                    .label(crate::i18n::t("清除云端词表").into_owned())
+                    .bind_opacity(&phase)
+                    .bind_scale(&scale)
+                    .bind_translate_y(&offset)
                     .child(
                         view()
                             .px(px(20.))
@@ -1598,10 +1622,12 @@ fn clear_confirm_modal(s: Studio, open: Signal<bool>) -> View {
                                         });
                                     },
                                 )
+                                .h(px(26.))
                                 .disabled(move || s.lexicon.busy.get()),
                             )
                             .child(
                                 cancel_primary_button("取消", !s.preview, close)
+                                    .h(px(26.))
                                     .disabled(move || s.lexicon.busy.get()),
                             ),
                     ),

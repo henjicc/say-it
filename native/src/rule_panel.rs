@@ -306,7 +306,7 @@ impl List{
         let title=if allow_bare{"批量文本编辑字幕过滤规则"}else{"批量文本编辑本地规则"};
         overlay().absolute().inset(px(0.)).items_center().justify_center().p(px(20.)).on_cancel(close)
         .child(view().absolute().inset(px(0.)).bg(rgba(if dark(){0x000000ad}else{0x0f172a4d})).bind_opacity(&phase).on_press(close))
-        .child(view().w_full().max_w(px(672.)).max_h(relative(1.)).bg(rgb(t.overlay)).rounded(px(10.)).border_1().border_color(rgb(t.edge)).shadow(menu_shadow())
+        .child(view().role(AccessibilityRole::Dialog).label(crate::i18n::t(title).into_owned()).w_full().max_w(px(672.)).max_h(relative(1.)).bg(t.overlay_bg()).rounded(px(10.)).border_1().border_color(rgb(t.edge)).shadow(menu_shadow())
             .bind_opacity(&phase).bind_scale(&phase.mul(0.025).add(0.975))
             .child(view().flex_row().items_center().px(px(20.)).h(px(54.)).border_b_1().border_color(rgb(t.line))
                 .child(line(title,15.,t.fg).font_weight(FontWeight::BOLD).flex_1()).child(tool("关闭",CLOSE,close)))

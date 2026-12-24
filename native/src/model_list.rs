@@ -954,8 +954,9 @@ fn model_modals_overlay(
                     }),
                 ),
             };
-            let cancel_ref = element_ref();
-            let focused = stored(false);
+            let prev_focus = capture_focus_origin();
+            let modal_overlay_ref = element_ref();
+            restore_focus_on_unmount(modal_overlay_ref, prev_focus);
             let start = if reduce_motion() { 1. } else { 0. };
             let scrim = animated_value(start);
             let phase = animated_value(start);
@@ -969,6 +970,7 @@ fn model_modals_overlay(
                 let _ = offset.timing(0., duration(180.), ease);
             }
             overlay()
+                .element_ref(&modal_overlay_ref)
                 .on_cancel(close)
                 .absolute()
                 .inset(px(0.))
@@ -986,10 +988,10 @@ fn model_modals_overlay(
                 )
                 .child(
                     view()
-                        .w(px(440.))
+                        .w(px(430.))
                         .max_w(relative(1.))
                         .rounded(px(10.))
-                        .bg(rgb(t.overlay))
+                        .bg(t.overlay_bg())
                         .border_1()
                         .border_color(rgb(t.edge))
                         .shadow(menu_shadow())
@@ -1028,34 +1030,32 @@ fn model_modals_overlay(
                             view()
                                 .flex_row()
                                 .justify_end()
+                                .items_center()
                                 .gap(px(8.))
                                 .px(px(20.))
                                 .py(px(12.))
                                 .border_t_1()
                                 .border_color(rgb(t.line))
                                 .child(
-                                    secondary("取消", close)
-                                        .h(px(26.))
-                                        .disabled(move || uninstalling.get())
-                                        .element_ref(&cancel_ref)
-                                        .when(!s.preview, |v| {
-                                            v.on_layout(move |_: &Bounds<Points>| {
-                                                if !focused.replace(true) {
-                                                    cancel_ref.focus();
-                                                }
-                                            })
-                                        }),
-                                )
-                                .child(dynamic(move || {
-                                    let busy = uninstalling.get();
-                                    let run = on_confirm.clone();
-                                    danger_button(
-                                        if busy { "正在卸载…" } else { "卸载" },
-                                        move || run(),
+                                    danger_hover_dynamic(
+                                        "卸载",
+                                        move || {
+                                            if uninstalling.get() {
+                                                "正在卸载…"
+                                            } else {
+                                                "卸载"
+                                            }
+                                        },
+                                        move || on_confirm(),
                                     )
                                     .h(px(26.))
-                                    .disabled(busy)
-                                })),
+                                    .disabled(move || uninstalling.get()),
+                                )
+                                .child(
+                                    cancel_primary_button("取消", !s.preview, close)
+                                        .h(px(26.))
+                                        .disabled(move || uninstalling.get()),
+                                ),
                         ),
                 )
                 .into_element()
@@ -1156,6 +1156,9 @@ fn model_modals_overlay(
             );
             let a1 = apply_fn.clone();
             let a2 = apply_fn;
+            let prev_focus = capture_focus_origin();
+            let unpin_overlay_ref = element_ref();
+            restore_focus_on_unmount(unpin_overlay_ref, prev_focus);
             let start = if reduce_motion() { 1. } else { 0. };
             let scrim = animated_value(start);
             let phase = animated_value(start);
@@ -1169,6 +1172,7 @@ fn model_modals_overlay(
                 let _ = offset.timing(0., duration(180.), ease);
             }
             overlay()
+                .element_ref(&unpin_overlay_ref)
                 .on_cancel(close)
                 .absolute()
                 .inset(px(0.))
@@ -1186,10 +1190,10 @@ fn model_modals_overlay(
                 )
                 .child(
                     view()
-                        .w(px(440.))
+                        .w(px(430.))
                         .max_w(relative(1.))
                         .rounded(px(10.))
-                        .bg(rgb(t.overlay))
+                        .bg(t.overlay_bg())
                         .border_1()
                         .border_color(rgb(t.edge))
                         .shadow(menu_shadow())
@@ -1303,12 +1307,7 @@ fn catalog_status_banner(s: Studio) -> View {
                 .gap(px(8.))
                 .pb(px(6.))
                 .child(
-                    raw_line(
-                        format!("{}：{err}", crate::i18n::t("读取官方模型列表失败")),
-                        12.,
-                        t.err,
-                    )
-                    .flex_1(),
+                    line(format!("读取官方模型列表失败：{err}"), 12., t.err).flex_1(),
                 )
                 .child(secondary("重试", move || s.downloads.refresh_online_catalog()).h(px(26.)))
                 .into_element();

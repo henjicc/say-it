@@ -550,7 +550,8 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                     on_key_with(
                         key,
                         KeyOptions {
-                            when: nsh_core::keymap::When::Always,
+                            when: nsh_core::keymap::When::NotEditing,
+                            for_focus: true,
                             ..Default::default()
                         },
                         move |_| {
@@ -571,7 +572,8 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                 on_key_with(
                     "enter",
                     KeyOptions {
-                        when: nsh_core::keymap::When::Always,
+                        when: nsh_core::keymap::When::NotEditing,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| {
@@ -615,7 +617,7 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                             .rounded(px(8.))
                             .border_1()
                             .border_color(rgb(t.edge))
-                            .bg(rgb(t.overlay))
+                            .bg(t.overlay_bg())
                             .shadow(menu_shadow())
                             .p(px(4.))
                             .children(AcpPermissionMode::ALL.into_iter().enumerate().map(move |(idx, mode)| {
@@ -775,14 +777,15 @@ pub fn acp_bypass_dialog(s: Studio) -> View {
     let t = theme();
     let close = move || s.modal.set(None);
     view()
-        .gap(px(16.))
         .child(
-            line(
-                "开启后，Agent 在智能助手问答中执行文件修改、终端命令或其他操作时将跳过所有确认提示。建议仅在受信任的工作目录中使用，或改用「保守」/「自动批准」模式。",
-                13.,
-                t.subtle,
-            )
-            .line_height(nsh_core::LineHeight::Multiple(1.6)),
+            view().px(px(20.)).py(px(16.)).child(
+                line(
+                    "开启后，Agent 在智能助手问答中执行文件修改、终端命令或其他操作时将跳过所有确认提示。建议仅在受信任的工作目录中使用，或改用「保守」/「自动批准」模式。",
+                    13.,
+                    t.subtle,
+                )
+                .line_height(nsh_core::LineHeight::Multiple(1.6)),
+            ),
         )
         .child(
             view()
@@ -790,16 +793,20 @@ pub fn acp_bypass_dialog(s: Studio) -> View {
                 .justify_end()
                 .items_center()
                 .gap(px(8.))
-                .pt(px(12.))
+                .px(px(20.))
+                .py(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .child(danger_hover_button("确认开启 Bypass", move || {
-                    s.modal.set(None);
-                    s.prefs.update(|p| {
-                        p.assistant.acp_permission_mode = AcpPermissionMode::Bypass
-                    });
-                }))
-                .child(cancel_primary_button("取消", !s.preview, close)),
+                .child(
+                    danger_hover_button("确认开启 Bypass", move || {
+                        s.modal.set(None);
+                        s.prefs.update(|p| {
+                            p.assistant.acp_permission_mode = AcpPermissionMode::Bypass
+                        });
+                    })
+                    .h(px(26.)),
+                )
+                .child(cancel_primary_button("取消", !s.preview, close).h(px(26.))),
         )
 }
 

@@ -2368,7 +2368,8 @@ fn trigger_mode_dropdown(
                 on_key_with(
                     key,
                     KeyOptions {
-                        when: nsh_core::keymap::When::Always,
+                        when: nsh_core::keymap::When::NotEditing,
+                        for_focus: true,
                         ..Default::default()
                     },
                     move |_| {
@@ -2386,7 +2387,8 @@ fn trigger_mode_dropdown(
             on_key_with(
                 "enter",
                 KeyOptions {
-                    when: nsh_core::keymap::When::Always,
+                    when: nsh_core::keymap::When::NotEditing,
+                    for_focus: true,
                     ..Default::default()
                 },
                 move |_| {
@@ -2426,7 +2428,7 @@ fn trigger_mode_dropdown(
                         .rounded(px(8.))
                         .border_1()
                         .border_color(rgb(t.edge))
-                        .bg(rgb(t.overlay))
+                        .bg(t.overlay_bg())
                         .shadow(menu_shadow())
                         .children([(false, "按一下"), (true, "按住")].into_iter().enumerate().map(|(idx, (hold_val, lbl))| {
                             let active = cur_hold == hold_val;
@@ -2519,7 +2521,7 @@ pub fn assistant_guide_recorder(
     index: usize,
     guide_presets: &'static [&'static str],
 ) -> View {
-    recorder_inner(s, Shortcuts::LIMIT + index, true, Some(guide_presets))
+    recorder_inner(s, Shortcuts::LIMIT + index, true, Some(guide_presets), None)
 }
 
 pub fn guide_key(key: &str) -> String {
@@ -2612,6 +2614,14 @@ pub fn guide(s: Studio, pending_caps: Signal<bool>) -> View {
                                     }
                                 });
                             })
+                            .accessibility_state(move || AccessibilityState {
+                                pressed: Some(if selected.get() {
+                                    nsh_core::Checked::True
+                                } else {
+                                    nsh_core::Checked::False
+                                }),
+                                ..Default::default()
+                            })
                             .h(px(28.))
                             .rounded(px(5.))
                             .px(px(12.))
@@ -2640,7 +2650,7 @@ pub fn guide(s: Studio, pending_caps: Signal<bool>) -> View {
                                     }),
                             )
                         }))
-                        .child(recorder(s, 0, true).flex_none()),
+                        .child(recorder_inner(s, 0, true, None, Some(pending_caps)).flex_none()),
                 ),
         )
         .child(when(
@@ -2672,12 +2682,12 @@ pub fn guide(s: Studio, pending_caps: Signal<bool>) -> View {
                 .items_center()
                 .justify_between()
                 .child(line("触发方式", 13., t.fg).font_weight(FontWeight::MEDIUM))
-                .child(mode(s, 0, true)),
+                .child(mode_with_pending(s, 0, true, Some(pending_caps))),
         )
 }
 
 fn recorder(s: Studio, i: usize, guide: bool) -> View {
-    recorder_inner(s, i, guide, None)
+    recorder_inner(s, i, guide, None, None)
 }
 
 fn recorder_inner(
@@ -2685,6 +2695,7 @@ fn recorder_inner(
     i: usize,
     guide: bool,
     assistant_presets: Option<&'static [&'static str]>,
+    pending_caps: Option<Signal<bool>>,
 ) -> View {
     let t = theme();
     let anchor = element_ref();
@@ -2779,6 +2790,19 @@ fn recorder_inner(
             s.message.set(String::new());
             cancel();
         } else {
+            if i == 0
+                && let Some(pc) = pending_caps
+            {
+                if cfg!(target_os = "macos")
+                    && is_capslock_shortcut(&key)
+                    && !crate::onboarding::mac_perm::input_monitoring_granted()
+                {
+                    pc.set(true);
+                    cancel();
+                    return;
+                }
+                pc.set(false);
+            }
             let _ = set_binding(s, i, |b| {
                 #[cfg(target_os = "macos")]
                 if is_capslock_shortcut(&key) {
@@ -3039,16 +3063,33 @@ fn recorder_inner(
 }
 
 fn mode(s: Studio, i: usize, guide: bool) -> View {
+    mode_with_pending(s, i, guide, None)
+}
+
+fn mode_with_pending(
+    s: Studio,
+    i: usize,
+    guide: bool,
+    pending_caps: Option<Signal<bool>>,
+) -> View {
     let t = theme();
     let labels = ["按一下", if guide { "按住说话" } else { "按住" }];
     let active_idx = computed(move || {
+        if pending_caps.is_some_and(|pc| pc.get()) {
+            return 0;
+        }
         s.prefs
             .with(|p| usize::from(p.shortcuts.0.get(i).is_some_and(|b| b.hold)))
     });
     let mac_caps = computed(move || {
         cfg!(target_os = "macos")
-            && s.prefs
-                .with(|p| p.shortcuts.0.get(i).is_some_and(|b| is_capslock_shortcut(&b.key)))
+            && (pending_caps.is_some_and(|pc| pc.get())
+                || s.prefs.with(|p| {
+                    p.shortcuts
+                        .0
+                        .get(i)
+                        .is_some_and(|b| is_capslock_shortcut(&b.key))
+                }))
     });
     view()
         .flex_row()
@@ -3236,13 +3277,9 @@ pub fn overview(s: Studio) -> View {
         dynamic(move || {
             let key = raw_key();
             if let Some(err) = reg_error_for(key) {
-                raw_line(
-                    format!("{}：{}", crate::i18n::t("未生效"), crate::i18n::t(&err)),
-                    11.5,
-                    t.err,
-                )
-                .pb(px(4.))
-                .into_element()
+                line(format!("未生效：{err}"), 11.5, t.err)
+                    .pb(px(4.))
+                    .into_element()
             } else {
                 view().into_element()
             }

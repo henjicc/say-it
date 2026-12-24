@@ -3019,7 +3019,8 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                     on_key_with(
                                         key,
                                         KeyOptions {
-                                            when: nsh_core::keymap::When::Always,
+                                            when: nsh_core::keymap::When::NotEditing,
+                                            for_focus: true,
                                             ..Default::default()
                                         },
                                         move |_| {
@@ -3040,7 +3041,8 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                 on_key_with(
                                     "enter",
                                     KeyOptions {
-                                        when: nsh_core::keymap::When::Always,
+                                        when: nsh_core::keymap::When::NotEditing,
+                                        for_focus: true,
                                         ..Default::default()
                                     },
                                     move |_| {
@@ -3084,7 +3086,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                             .rounded(px(8.))
                                             .border_1()
                                             .border_color(rgb(t.edge))
-                                            .bg(rgb(t.overlay))
+                                            .bg(t.overlay_bg())
                                             .shadow(menu_shadow())
                                             .p(px(4.))
                                             .child(

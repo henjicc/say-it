@@ -283,56 +283,93 @@ pub fn dialog(s: Studio) -> View {
         | PendingScreenNotice::AssistantTextSwitch { model_label, .. }
         | PendingScreenNotice::ProfileOnlineSwitch { model_label, .. } => model_label.clone(),
     };
-    let main = match &pending {
+    let ctx_name = if s.layout.get_untracked() == crate::application::Layout::Pro {
+        "软件上下文"
+    } else {
+        "看屏识词"
+    };
+    let (main_tpl, sub, disable_label): (&'static str, &'static str, &'static str) = match &pending {
         PendingScreenNotice::EnableDictationOnline
         | PendingScreenNotice::ProfileOnlineSwitch {
             target_context: Some(_),
             ..
-        } => format!(
-            "听写时会截取当前输入窗口，在本机识别文字并发送给 {model_name} 润色。截图不会保存或上传。"
+        } => (
+            "当前使用的是在线模型 {model}。开启后，听写时的窗口文字会随请求发送，让专有名词和指代更准确。",
+            "本机已自动跳过密码框与黑名单软件，并默认对常见敏感信息脱敏，可随时关闭。",
+            "",
         ),
-        PendingScreenNotice::UsageDefaultModelSwitch { both: true, .. } => format!(
-            "当前同时开启了「看屏识词」与「提问时允许看屏截图」。切换默认大模型为 {model_name} 后，听写时会发送本机识别的窗口文字，提问时会附带当前窗口截图。"
+        PendingScreenNotice::UsageDefaultModelSwitch { both: true, .. } => (
+            "当前听写「看屏识词」与智能助手「看屏截图」均跟随默认大模型。切换为 {model} 后，听写时的窗口文字与提问时的窗口截图会随请求发送。",
+            "本机已自动跳过密码框与黑名单软件，并默认对文字脱敏；也可直接切换并关闭两项看屏开关。",
+            "切换并关闭看屏",
         ),
         PendingScreenNotice::UsageDefaultModelSwitch {
             vision_only: true, ..
         }
-        | PendingScreenNotice::AssistantVisionSwitch { .. } => format!(
-            "当前已开启「提问时允许看屏截图」。切换至支持视觉的 {model_name} 后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。"
+        | PendingScreenNotice::AssistantVisionSwitch { .. } => (
+            "当前已开启「提问时允许看屏截图」。切换为支持视觉的 {model} 后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。",
+            "本机已自动跳过密码框与黑名单软件；如不希望发送截图，可选择下方「切换并关闭」。",
+            "切换并关闭截图",
         ),
-        PendingScreenNotice::AssistantVisionToggle { .. } => format!(
-            "当前智能助手使用的是支持视觉的在线模型 {model_name}。开启后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。"
+        PendingScreenNotice::AssistantVisionToggle { .. } => (
+            "当前智能助手使用的是支持视觉的在线模型 {model}。开启后，提问时会发送当前窗口截图，帮助助手直接看懂屏幕内容。",
+            "本机已自动跳过密码框与黑名单软件，可随时关闭。",
+            "",
         ),
-        PendingScreenNotice::AssistantTextSwitch { .. } => format!(
-            "当前已开启「软件上下文」。切换至 {model_name} 后，提问时会将本机识别的当前窗口文字发送给该在线模型（截图不会上传）。"
+        PendingScreenNotice::AssistantTextSwitch { .. } => (
+            "当前已开启「{ctxName}」。切换为 {model} 后，智能助手提问时会发送当前窗口文字帮助理解上下文。",
+            "本机已自动跳过密码框与黑名单软件，并默认脱敏；选择「切换并关闭看屏」将同时关闭全局看屏识词。",
+            "切换并关闭看屏",
         ),
-        _ => format!(
-            "当前已开启「软件上下文 / 看屏识词」。切换至 {model_name} 后，本机识别的当前窗口文字会发送给该在线模型（截图不会上传）。"
+        _ => (
+            "当前已开启「{ctxName}」。切换为 {model} 后，听写时的窗口文字会随请求一并发送，以提升专有名词识别准确度。",
+            "本机已自动跳过密码框与黑名单软件，并默认对常见敏感信息脱敏。",
+            "切换并关闭看屏",
         ),
     };
-    let disable_label = match &pending {
-        PendingScreenNotice::UsageDefaultModelSwitch {
-            vision_only: true, ..
-        }
-        | PendingScreenNotice::AssistantVisionSwitch { .. } => "切换并关闭截图",
-        _ => "切换并关闭看屏",
+    let ctx_display = crate::i18n::t(ctx_name).into_owned();
+    let translated_main = crate::i18n::t(main_tpl).replace("{ctxName}", &ctx_display);
+    let model_display = crate::i18n::t(&model_name).into_owned();
+    let main_para = if let Some((before, after)) = translated_main.split_once("{model}") {
+        text("")
+            .font_family(FONT)
+            .text_size(px(13.5))
+            .text_color(rgb(t.fg))
+            .line_height(nsh_core::LineHeight::Multiple(1.6))
+            .child(text(before.to_owned()))
+            .child(text(model_display).font_weight(FontWeight::SEMIBOLD))
+            .child(text(after.to_owned()))
+    } else {
+        text(translated_main)
+            .font_family(FONT)
+            .text_size(px(13.5))
+            .text_color(rgb(t.fg))
+            .line_height(nsh_core::LineHeight::Multiple(1.6))
     };
-    let sub = "自动跳过密码框和隐私黑名单软件，默认遮蔽常见 API 密钥与手机号，仍可能有遗漏。";
 
     let pending_disable = pending.clone();
     let pending_confirm = pending;
     view()
-        .gap(px(14.))
-        .child(line(main, 13.5, t.fg).line_height(nsh_core::LineHeight::Multiple(1.55)))
-        .child(line(sub, 12., t.muted).line_height(nsh_core::LineHeight::Multiple(1.5)))
+        .child(
+            view()
+                .px(px(20.))
+                .py(px(16.))
+                .gap(px(10.))
+                .child(main_para)
+                .child(
+                    line(sub, 12., t.subtle)
+                        .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                ),
+        )
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.))
-                .pt(px(8.))
+                .gap(px(12.))
+                .px(px(20.))
+                .py(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
                 .child(
@@ -352,7 +389,7 @@ pub fn dialog(s: Studio) -> View {
                             view()
                                 .cursor_pointer()
                                 .on_press(move || dont_remind.update(|v| *v = !*v))
-                                .child(line("不再提醒", 12., t.muted)),
+                                .child(line("不再提醒", 12., t.subtle)),
                         ),
                 )
                 .child(
@@ -360,7 +397,11 @@ pub fn dialog(s: Studio) -> View {
                         .flex_row()
                         .items_center()
                         .gap(px(8.))
-                        .child(secondary("取消", close))
+                        .child(if is_switch {
+                            button("取消", false, close).h(px(26.))
+                        } else {
+                            secondary("取消", close).h(px(26.))
+                        })
                         .when(is_switch, |v| {
                             let target = pending_disable.clone();
                             v.child(
@@ -372,13 +413,14 @@ pub fn dialog(s: Studio) -> View {
                                     apply_screen_notice_choice(s, target.clone(), false, remember);
                                     close();
                                 })
-                                .disabled(move || s.mode_locked()),
+                                .disabled(move || s.mode_locked())
+                                .h(px(26.)),
                             )
                         })
                         .child(
-                            button(
+                            cancel_primary_button(
                                 if is_switch { "确认切换" } else { "确认开启" },
-                                true,
+                                !s.preview,
                                 move || {
                                     if s.mode_locked() {
                                         return;
@@ -393,7 +435,8 @@ pub fn dialog(s: Studio) -> View {
                                     close();
                                 },
                             )
-                            .disabled(move || s.mode_locked()),
+                            .disabled(move || s.mode_locked())
+                            .h(px(26.)),
                         ),
                 ),
         )

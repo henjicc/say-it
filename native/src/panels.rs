@@ -515,8 +515,12 @@ fn provider_tab_for_key(p: &Preferences, key: &str) -> (usize, Option<String>) {
     if p.custom_providers.iter().any(|cp| cp.id == key) {
         return (crate::provider::CUSTOM_TAB, Some(key.to_owned()));
     }
-    if p.extensions.iter().any(|ext| format!("plugin:{}", ext.id) == key || ext.id == key) {
-        return (crate::plugins::TAB, None);
+    if let Some(ext) = p
+        .extensions
+        .iter()
+        .find(|ext| format!("plugin:{}", ext.id) == key || ext.id == key)
+    {
+        return (crate::plugins::TAB, Some(format!("plugin:{}", ext.id)));
     }
     (0, None)
 }
@@ -724,26 +728,135 @@ fn polish_usage_issue(p: &Preferences, installed: engine::Models) -> Option<Usag
         .and_then(|svc| service_usage_issue(p, svc))
 }
 
-fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> Option<UsageIssue> {
-    if p.execution == ExecutionMode::Local {
-        let local_m = p.local_model(Some(task));
-        let pack = crate::packs::Pack::Text(local_m);
-        if installed.local(local_m) == Model::Missing || pack.mode(p) == LocalModelMode::Off {
+fn local_polish_issue(
+    p: &Preferences,
+    installed: engine::Models,
+    task: Option<Task>,
+) -> Option<UsageIssue> {
+    if let Some(extra_id) = p.extra_local_polish_for(task)
+        && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+        && extra.kind() == crate::packs::ExtraPackKind::Polish
+    {
+        if extra.mode(p) == LocalModelMode::Off {
             return Some(UsageIssue {
-                text: "当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。".into(),
+                text: format!("{}已关闭，请重新选择或", extra.display_name()),
                 is_err: false,
-                action: Some(("前往安装", 1, None)),
+                action: Some(("前往启用", 1, None)),
             });
         }
         return None;
     }
-    if task == Task::Translate && p.dedicated_translation().is_some() {
-        return None;
+    let local_m = p.local_model(task);
+    let pack = crate::packs::Pack::Text(local_m);
+    if installed.local(local_m) == Model::Missing {
+        return Some(UsageIssue {
+            text: if p.execution == ExecutionMode::Local {
+                "当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。".into()
+            } else {
+                "所选本地模型已卸载或未启用，请重新选择或".into()
+            },
+            is_err: false,
+            action: Some((
+                if p.execution == ExecutionMode::Local {
+                    "前往安装"
+                } else {
+                    "管理本地模型"
+                },
+                1,
+                None,
+            )),
+        });
+    }
+    if pack.mode(p) == LocalModelMode::Off {
+        return Some(UsageIssue {
+            text: format!("{}已关闭，请重新选择或", local_m.label()),
+            is_err: false,
+            action: Some(("前往启用", 1, None)),
+        });
+    }
+    None
+}
+
+fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> Option<UsageIssue> {
+    if p.execution == ExecutionMode::Local {
+        return local_polish_issue(p, installed, Some(task));
+    }
+    let route = p.route(task);
+    if task == Task::Translate
+        && let Some(route_id) = route
+        && !route_id.is_empty()
+        && route_id != crate::services::FOLLOW
+    {
+        if let Some(m) = engine::cloud::translations().find(|m| m.id == route_id) {
+            let (tab, custom) = provider_tab_for_key(p, m.provider);
+            let name = provider_display_name(p, m.provider);
+            if !p.asr_keys.contains(m.provider) {
+                return Some(UsageIssue {
+                    text: format!("{name} 还没有填写密钥。"),
+                    is_err: true,
+                    action: Some(("去填写", tab, custom)),
+                });
+            }
+            if !p.asr_visibility.get(m.id).copied().unwrap_or(true) {
+                return Some(UsageIssue {
+                    text: format!("{name} 的该识别模型已隐藏或不可用。"),
+                    is_err: false,
+                    action: Some(("前往启用", tab, custom)),
+                });
+            }
+            return None;
+        }
+        if let Some((ext, m)) = p.extensions.iter().find_map(|ext| {
+            ext.models
+                .iter()
+                .find(|m| {
+                    m.category == "translation"
+                        && (m.id == route_id || format!("plugin:{}:{}", ext.id, m.id) == route_id)
+                })
+                .map(|m| (ext, m))
+        }) {
+            let key = ext
+                .credential_provider
+                .as_deref()
+                .unwrap_or(ext.id.as_str());
+            let (tab, custom) = provider_tab_for_key(p, key);
+            let name = provider_display_name(p, key);
+            if !ext.all_keys_saved(&p.asr_keys) {
+                return Some(UsageIssue {
+                    text: format!("{name} 还没有填写密钥。"),
+                    is_err: true,
+                    action: Some(("去填写", tab, custom)),
+                });
+            }
+            if !p.asr_visibility.get(&m.id).copied().unwrap_or(true) {
+                return Some(UsageIssue {
+                    text: format!("{name} 的该识别模型已隐藏或不可用。"),
+                    is_err: false,
+                    action: Some(("前往启用", tab, custom)),
+                });
+            }
+            return None;
+        }
     }
     if let Some(svc) = p.service(task) {
+        if svc.endpoint.starts_with("acp:") {
+            if task == Task::Translate {
+                return Some(UsageIssue {
+                    text: "实时字幕翻译不支持 Agent（ACP），请改选云端或本地模型。".into(),
+                    is_err: true,
+                    action: None,
+                });
+            }
+            if task == Task::Optimize {
+                return Some(UsageIssue {
+                    text: "字幕 AI 优化不支持 Agent（ACP），请改选云端或本地模型".into(),
+                    is_err: true,
+                    action: None,
+                });
+            }
+        }
         return service_usage_issue(p, svc);
     }
-    let route = p.selection.routes.get(task.usage()).map(String::as_str);
     if let Some(id) = route
         && !id.is_empty()
         && id != crate::services::FOLLOW
@@ -752,6 +865,72 @@ fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> O
             text: "这个模型已下线，请重新选择。".into(),
             is_err: true,
             action: None,
+        });
+    }
+    // 自定义模式下显式选择本地润色（route == None 且非纯云端）时校验本地模型是否已安装且启用。
+    if route.is_none()
+        && p.execution == ExecutionMode::Custom
+        && matches!(task, Task::Optimize | Task::Edit | Task::Translate)
+    {
+        return local_polish_issue(p, installed, Some(task));
+    }
+    None
+}
+
+fn live_interpret_usage_issue(p: &Preferences) -> Option<UsageIssue> {
+    if p.execution == ExecutionMode::Local {
+        return Some(UsageIssue {
+            text: "当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。".into(),
+            is_err: false,
+            action: Some(("前往安装", 1, None)),
+        });
+    }
+    let sel = p.interpret.model.trim();
+    let target = if sel.is_empty() {
+        p.extensions.iter().find_map(|ext| {
+            ext.models
+                .iter()
+                .find(|m| m.category == "liveInterpret")
+                .map(|m| (ext, m))
+        })
+    } else {
+        let found = p.extensions.iter().find_map(|ext| {
+            ext.models
+                .iter()
+                .find(|m| {
+                    m.category == "liveInterpret"
+                        && (m.id == sel || format!("plugin:{}:{}", ext.id, m.id) == sel)
+                })
+                .map(|m| (ext, m))
+        });
+        if found.is_none() {
+            return Some(UsageIssue {
+                text: "这个模型已下线，请重新选择。".into(),
+                is_err: true,
+                action: None,
+            });
+        }
+        found
+    };
+    let (ext, m) = target?;
+    let key = ext
+        .credential_provider
+        .as_deref()
+        .unwrap_or(ext.id.as_str());
+    let (tab, custom) = provider_tab_for_key(p, key);
+    let name = provider_display_name(p, key);
+    if !ext.all_keys_saved(&p.asr_keys) {
+        return Some(UsageIssue {
+            text: format!("{name} 还没有填写密钥。"),
+            is_err: true,
+            action: Some(("去填写", tab, custom)),
+        });
+    }
+    if !p.asr_visibility.get(&m.id).copied().unwrap_or(true) {
+        return Some(UsageIssue {
+            text: format!("{name} 的该识别模型已隐藏或不可用。"),
+            is_err: false,
+            action: Some(("前往启用", tab, custom)),
         });
     }
     None
@@ -773,9 +952,7 @@ fn render_usage_issue(s: Studio, issue: Option<UsageIssue>) -> AnyElement {
         .child(line(issue.text, 12., color))
         .when_some(issue.action, |v, (label, tab, custom)| {
             v.child(link_button(label, move || {
-                if let Some(ref cid) = custom {
-                    s.active_custom_provider.set(Some(cid.clone()));
-                }
+                s.active_custom_provider.set(custom.clone());
                 s.tab.set(tab);
             }))
         })
@@ -783,18 +960,31 @@ fn render_usage_issue(s: Studio, issue: Option<UsageIssue>) -> AnyElement {
 }
 
 fn uses(s: Studio, pro: bool) -> View {
+    let remote_ocr = computed(move || {
+        s.prefs.with(|p| {
+            p.execution != ExecutionMode::Local
+                && !p.ocr_model.is_empty()
+                && p.ocr_plugins().any(|c| c.id == p.ocr_model)
+        })
+    });
     view()
         .child(execution_mode(s))
         .child(group("识别"))
         .children(
             [
-                Recognition::Dictation,
-                Recognition::Captions,
-                Recognition::File,
+                (
+                    Recognition::Dictation,
+                    Some("边说边识别，说完很快出字，准确优先。"),
+                ),
+                (Recognition::Captions, Some("边说边出字，要求速度快。")),
+                (Recognition::File, None),
             ]
-            .map(move |usage| {
+            .map(move |(usage, hint)| {
                 view()
-                    .child(dropdown(s, Picker::Asr(usage)))
+                    .child(
+                        dropdown(s, Picker::Asr(usage))
+                            .when_some(hint, |v, h| v.tooltip(line(h, 12., theme().fg))),
+                    )
                     .child(dynamic(move || {
                         let installed = s.installed.get();
                         let issue = s.prefs.with(|p| asr_usage_issue(p, installed, usage));
@@ -803,18 +993,25 @@ fn uses(s: Studio, pro: bool) -> View {
             }),
         )
         .when(pro, |v| {
-            v.child(dropdown(s, Picker::ScreenText).tooltip(line(
-                if cfg!(windows) {
-                    "使用内置 PP-OCRv6 Tiny 本地模型，模型仅在识别期间加载。"
-                } else {
-                    "使用系统内置 Apple Vision 文字识别，模型仅在识别期间加载。"
-                },
-                12.,
-                theme().fg,
-            )))
+            v.child(
+                dropdown(s, Picker::ScreenText).tooltip(dynamic(move || {
+                    let hint = if remote_ocr.get() {
+                        "场景感知截图会发送给该第三方 OCR 供应商；首次选择需要确认。"
+                    } else if cfg!(windows) {
+                        "使用内置 PP-OCRv6 Tiny 本地模型，模型仅在识别期间加载。"
+                    } else {
+                        "使用系统自带的文字识别，不会向第三方发送截图。"
+                    };
+                    line(hint, 12., theme().fg)
+                })),
+            )
         })
         .child(group("文本处理"))
-        .child(dropdown(s, Picker::DefaultModel))
+        .child(dropdown(s, Picker::DefaultModel).tooltip(line(
+            "没有单独选择模型的功能会使用它，例如选了「跟随默认大模型」的语音输入整理和助手。",
+            12.,
+            theme().fg,
+        )))
         .child(dynamic(move || {
             let issue = s.prefs.with(|p| {
                 if p.execution == ExecutionMode::Local {
@@ -859,7 +1056,11 @@ fn uses(s: Studio, pro: bool) -> View {
                     }))
             }))
         })
-        .child(dropdown(s, Picker::Usage(Task::Translate)))
+        .child(dropdown(s, Picker::Usage(Task::Translate)).tooltip(line(
+            "字幕翻译和助手的翻译输入共用。可以选专用翻译模型，也可以选大模型。",
+            12.,
+            theme().fg,
+        )))
         .child(dynamic(move || {
             let installed = s.installed.get();
             let issue = s.prefs.with(|p| task_usage_issue(p, installed, Task::Translate));
@@ -870,22 +1071,17 @@ fn uses(s: Studio, pro: bool) -> View {
             move || {
                 view()
                     .child(group("同声传译"))
-                    .child(dropdown(
-                        s,
-                        Picker::Interpret(crate::interpret::Field::Model),
-                    ))
+                    .child(
+                        dropdown(s, Picker::Interpret(crate::interpret::Field::Model)).tooltip(
+                            line(
+                                "声音克隆实时语音翻译模型；由已安装的同声传译插件提供。",
+                                12.,
+                                theme().fg,
+                            ),
+                        ),
+                    )
                     .child(dynamic(move || {
-                        let issue = s.prefs.with(|p| {
-                            if p.execution == ExecutionMode::Local {
-                                Some(UsageIssue {
-                                    text: "当前为纯本地模式，尚未安装对应本地模型（已暂停，不会回落在线）。".into(),
-                                    is_err: false,
-                                    action: Some(("前往安装", 1, None)),
-                                })
-                            } else {
-                                None
-                            }
-                        });
+                        let issue = s.prefs.with(live_interpret_usage_issue);
                         render_usage_issue(s, issue)
                     }))
             },
@@ -3337,7 +3533,7 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
                 .rounded(px(9.))
                 .border_1()
                 .border_color(rgb(t.edge))
-                .bg(rgb(t.overlay))
+                .bg(t.overlay_bg())
                 .shadow(menu_shadow())
                 .p(px(14.))
                 .child(

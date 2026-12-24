@@ -100,6 +100,20 @@ pub fn locale_label(code: &str) -> &'static str {
         .map_or("跟随系统", |(_, l)| *l)
 }
 
+/// 「跟随系统」固定按操作系统语言显示（对齐 ui/src/components/ui/LanguageSelect.tsx），防止误切陌生语言后找不到切回入口。
+pub fn system_locale_label() -> String {
+    crate::i18n::t_for(crate::i18n::detect_system_locale(), "跟随系统").into_owned()
+}
+
+pub fn locale_display_label(code: &str) -> String {
+    match code {
+        "zh-Hans" => "简体中文".into(),
+        "zh-Hant" => "繁體中文".into(),
+        "en" => "English".into(),
+        _ => system_locale_label(),
+    }
+}
+
 pub(crate) use crate::engine::cloud::wire::{
     NSH_PRODUCT_ID as NSH_UPDATER_PRODUCT_ID, NSH_UPDATER_ASSET_PREFIXES, NSH_UPDATER_CHANNEL,
     NSH_UPDATER_DISABLED_REASON, NSH_UPDATER_INSTALL_SUPPORTED,
@@ -3050,40 +3064,44 @@ pub fn data_dir_dialog(
     };
 
     view()
-        .gap(px(14.))
-        .child(
-            text(crate::i18n::t(&format!(
-                "支持直接选择或输入路径（如 {sample_root}），将自动在该目录下创建独立的 {CUSTOM_ROOT_SUBDIR} 文件夹，与正式版数据完全隔离。"
-            )).into_owned())
-            .font_family(FONT)
-            .text_size(px(12.5))
-            .line_height(nsh_core::LineHeight::Multiple(1.55))
-            .text_color(rgb(t.muted)),
-        )
         .child(
             view()
-                .gap(px(8.))
+                .px(px(20.))
+                .py(px(16.))
+                .gap(px(14.))
+                .child(
+                    text(crate::i18n::t(&format!(
+                        "支持直接选择或输入路径（如 {sample_root}），将自动在该目录下创建独立的 {CUSTOM_ROOT_SUBDIR} 文件夹，与正式版数据完全隔离。"
+                    )).into_owned())
+                    .font_family(FONT)
+                    .text_size(px(12.5))
+                    .line_height(nsh_core::LineHeight::Multiple(1.55))
+                    .text_color(rgb(t.muted)),
+                )
                 .child(
                     view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(line("目录路径", 12.5, t.muted).font_weight(FontWeight::MEDIUM))
+                        .gap(px(8.))
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(8.))
-                                .child(when(
-                                    move || status.with(|st| st.is_custom),
-                                    move || {
-                                        action("恢复默认", move || {
-                                            if busy.get_untracked() {
-                                                return;
-                                            }
-                                            let def = status.with_untracked(|st| {
-                                                st.default_root.to_string_lossy().into_owned()
-                                            });
+                                .justify_between()
+                                .child(line("目录路径", 12.5, t.muted).font_weight(FontWeight::MEDIUM))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(when(
+                                            move || status.with(|st| st.is_custom),
+                                            move || {
+                                                action("恢复默认", move || {
+                                                    if busy.get_untracked() {
+                                                        return;
+                                                    }
+                                                    let def = status.with_untracked(|st| {
+                                                        st.default_root.to_string_lossy().into_owned()
+                                                    });
                                             draft.set(def);
                                             error.set(String::new());
                                         })
@@ -3145,22 +3163,24 @@ pub fn data_dir_dialog(
                         .text_color(rgb(t.fg))
                 })),
         )
-        .child(when(
-            move || !error.with(String::is_empty),
-            move || {
-                text(move || crate::i18n::t(&error.get()).into_owned())
-                    .font_family(FONT)
-                    .text_size(px(12.))
-                    .text_color(rgb(RED))
-            },
-        ))
+                .child(when(
+                    move || !error.with(String::is_empty),
+                    move || {
+                        text(move || crate::i18n::t(&error.get()).into_owned())
+                            .font_family(FONT)
+                            .text_size(px(12.))
+                            .text_color(rgb(RED))
+                    },
+                )),
+        )
         .child(
             view()
                 .flex_row()
                 .justify_end()
                 .items_center()
                 .gap(px(8.))
-                .pt(px(12.))
+                .px(px(20.))
+                .py(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
                 .child(dynamic(move || {
@@ -3173,12 +3193,14 @@ pub fn data_dir_dialog(
                                 flag.store(true, Ordering::Release);
                             }
                         })
+                        .h(px(26.))
                     } else {
                         secondary("取消", move || {
                             if !busy.get_untracked() {
                                 close();
                             }
                         })
+                        .h(px(26.))
                     }
                 }))
                 .child(
@@ -3279,7 +3301,8 @@ pub fn data_dir_dialog(
                             || s.migrating_data_root.get()
                             || s.resetting.get()
                             || draft.with(|v| v.trim().is_empty())
-                    }),
+                    })
+                    .h(px(26.)),
                 ),
         )
 }
@@ -5840,10 +5863,11 @@ pub fn content_diag_dialog(s: Studio) -> View {
     let t = theme();
     let close = move || s.modal.set(None);
     view()
-        .gap(px(16.))
         .child(
-            line("临时正文日志会记录输入文本，可能包含隐私内容。确定开启 30 分钟吗？", 13.5, t.subtle)
-                .line_height(nsh_core::LineHeight::Multiple(1.6)),
+            view().px(px(20.)).py(px(16.)).child(
+                line("临时正文日志会记录输入文本，可能包含隐私内容。确定开启 30 分钟吗？", 13.5, t.subtle)
+                    .line_height(nsh_core::LineHeight::Multiple(1.6)),
+            ),
         )
         .child(
             view()
@@ -5851,15 +5875,19 @@ pub fn content_diag_dialog(s: Studio) -> View {
                 .justify_end()
                 .items_center()
                 .gap(px(8.))
-                .pt(px(12.))
+                .px(px(20.))
+                .py(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .child(button("开启 30 分钟", true, move || {
-                    s.content_diag_until
-                        .set(Some(Instant::now() + CONTENT_DIAG_DURATION));
-                    close();
-                }))
-                .child(cancel_primary_button("取消", true, close)),
+                .child(
+                    button("开启 30 分钟", true, move || {
+                        s.content_diag_until
+                            .set(Some(Instant::now() + CONTENT_DIAG_DURATION));
+                        close();
+                    })
+                    .h(px(26.)),
+                )
+                .child(cancel_primary_button("取消", !s.preview, close).h(px(26.))),
         )
 }
 
@@ -5867,10 +5895,11 @@ pub fn clear_logs_dialog(s: Studio) -> View {
     let t = theme();
     let close = move || s.modal.set(None);
     view()
-        .gap(px(16.))
         .child(
-            line("将清空测试版全部诊断日志，包括正文日志。此操作不可撤销。", 13.5, t.subtle)
-                .line_height(nsh_core::LineHeight::Multiple(1.6)),
+            view().px(px(20.)).py(px(16.)).child(
+                line("将清空测试版全部诊断日志，包括正文日志。此操作不可撤销。", 13.5, t.subtle)
+                    .line_height(nsh_core::LineHeight::Multiple(1.6)),
+            ),
         )
         .child(
             view()
@@ -5878,26 +5907,30 @@ pub fn clear_logs_dialog(s: Studio) -> View {
                 .justify_end()
                 .items_center()
                 .gap(px(8.))
-                .pt(px(12.))
+                .px(px(20.))
+                .py(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .child(danger_hover_button("清空日志", move || {
-                    close();
-                    if s.preview {
-                        return;
-                    }
-                    if let Some(root) = effective_data_dir() {
-                        match clear_diagnostic_logs(&root) {
-                            Ok(_) => {
-                                s.diag_include_content.set(false);
-                                s.diag_log.set(Vec::new());
-                                s.message.set("诊断日志已清空".into());
-                            }
-                            Err(err) => s.message.set(err),
+                .child(
+                    danger_hover_button("清空日志", move || {
+                        close();
+                        if s.preview {
+                            return;
                         }
-                    }
-                }))
-                .child(cancel_primary_button("取消", !s.preview, close)),
+                        if let Some(root) = effective_data_dir() {
+                            match clear_diagnostic_logs(&root) {
+                                Ok(_) => {
+                                    s.diag_include_content.set(false);
+                                    s.diag_log.set(Vec::new());
+                                    s.message.set("诊断日志已清空".into());
+                                }
+                                Err(err) => s.message.set(err),
+                            }
+                        }
+                    })
+                    .h(px(26.)),
+                )
+                .child(cancel_primary_button("取消", !s.preview, close).h(px(26.))),
         )
 }
 
@@ -5910,27 +5943,33 @@ pub fn reset_data_dialog(s: Studio) -> View {
         }
     };
     view()
-        .gap(px(16.))
         .child(
-            line("将清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。此操作不可撤销。", 13.5, t.subtle)
-                .line_height(nsh_core::LineHeight::Multiple(1.6)),
+            view()
+                .px(px(20.))
+                .py(px(16.))
+                .gap(px(10.))
+                .child(
+                    line("将清空测试版设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据与正式版数据不受影响。此操作不可撤销。", 13.5, t.subtle)
+                        .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                )
+                .child(when(
+                    move || !err_msg.with(String::is_empty),
+                    move || {
+                        text(move || crate::i18n::t(&err_msg.get()).into_owned())
+                            .font_family(FONT)
+                            .text_size(px(13.))
+                            .text_color(rgb(RED))
+                    },
+                )),
         )
-        .child(when(
-            move || !err_msg.with(String::is_empty),
-            move || {
-                text(move || crate::i18n::t(&err_msg.get()).into_owned())
-                    .font_family(FONT)
-                    .text_size(px(13.))
-                    .text_color(rgb(RED))
-            },
-        ))
         .child(
             view()
                 .flex_row()
                 .justify_end()
                 .items_center()
                 .gap(px(8.))
-                .pt(px(12.))
+                .px(px(20.))
+                .py(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
                 .child(
@@ -6033,10 +6072,12 @@ pub fn reset_data_dialog(s: Studio) -> View {
                             });
                         },
                     )
+                    .h(px(26.))
                     .disabled(move || s.resetting.get()),
                 )
                 .child(
                     cancel_primary_button("取消", !s.preview, close)
+                        .h(px(26.))
                         .disabled(move || s.resetting.get()),
                 ),
         )
