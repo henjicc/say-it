@@ -541,6 +541,7 @@ pub struct Assistant {
     /// 旧版本全局免提醒字段，仅保留反序列化兼容，不再作为跨服务/跨模型的看屏授权依据。
     pub screen_vision_notice_dismissed: bool,
     pub vision_consented_scopes: Vec<VisionConsentScope>,
+    pub ask_text_consented_scopes: Vec<VisionConsentScope>,
     pub auto_speak_enabled: bool,
     pub auto_speak: Option<String>,
     pub reasoning: crate::services::Thinking,
@@ -562,6 +563,7 @@ impl Default for Assistant {
             screen_vision_enabled: true,
             screen_vision_notice_dismissed: false,
             vision_consented_scopes: Vec::new(),
+            ask_text_consented_scopes: Vec::new(),
             auto_speak_enabled: false,
             auto_speak: None,
             reasoning: crate::services::Thinking::Low,
@@ -598,16 +600,21 @@ impl Assistant {
         if self.auto_speak.is_some() {
             self.auto_speak_enabled = true;
         }
-        let mut deduped = Vec::new();
-        for scope in std::mem::take(&mut self.vision_consented_scopes) {
-            if scope.endpoint.trim().is_empty() || scope.model.trim().is_empty() {
-                continue;
+        let dedup_scopes = |list: Vec<VisionConsentScope>| {
+            let mut deduped = Vec::new();
+            for scope in list {
+                if scope.endpoint.trim().is_empty() || scope.model.trim().is_empty() {
+                    continue;
+                }
+                if !deduped.contains(&scope) && deduped.len() < 32 {
+                    deduped.push(scope);
+                }
             }
-            if !deduped.contains(&scope) && deduped.len() < 32 {
-                deduped.push(scope);
-            }
-        }
-        self.vision_consented_scopes = deduped;
+            deduped
+        };
+        self.vision_consented_scopes = dedup_scopes(std::mem::take(&mut self.vision_consented_scopes));
+        self.ask_text_consented_scopes =
+            dedup_scopes(std::mem::take(&mut self.ask_text_consented_scopes));
         let trimmed = self.acp_workspace_dir.trim();
         if trimmed.len() != self.acp_workspace_dir.len() || trimmed.chars().count() > 1024 {
             self.acp_workspace_dir = trimmed.chars().take(1024).collect();

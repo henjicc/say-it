@@ -717,6 +717,10 @@ impl CaptionBuffer {
                 <= std::time::Duration::from_millis(REPLACE_CONTINUE_GAP_MS)
         })
     }
+    fn reset_partial_utterance(&mut self, next_utt: u64) {
+        self.partial_clauses.clear();
+        self.current_utterance_id = next_utt;
+    }
     fn push_final(&mut self, at: u64, end: u64, text: String, replace_mode: bool) {
         self.push_final_at_wall(at, end, text, replace_mode, std::time::Instant::now());
     }
@@ -3850,6 +3854,15 @@ impl Studio {
                 }
             }
             Update::DevSmartEvent(..) | Update::FileEvent(..) => {}
+            Update::ResetCaptionUtterance(next_utt) => {
+                if page == Page::Captions {
+                    self.show_caption(|buffer| buffer.reset_partial_utterance(next_utt));
+                }
+            }
+            Update::FileWaveform(peaks, duration) => {
+                self.waveform.replace(peaks);
+                self.elapsed.set(duration);
+            }
             Update::TracePhase(label) => {
                 self.tools.phase(label);
             }
@@ -4479,6 +4492,10 @@ impl Studio {
             }
             Update::Status(label) => self.file_status.set(label.into()),
             Update::Processing(stage) => self.file_status.set(stage.status().into()),
+            Update::FileWaveform(peaks, duration) => {
+                self.file_waveform.replace(peaks);
+                self.file_elapsed.set(duration);
+            }
             Update::Level(peak, time) => {
                 self.file_waveform.with(|v| v.push(peak));
                 self.file_elapsed.set(time);
@@ -6345,5 +6362,50 @@ mod tests {
             t2 + std::time::Duration::from_millis(500),
         );
         assert!(capped.chars().count() <= 1800);
+    }
+
+    #[test]
+    fn caption_buffer_reset_partial_utterance_keeps_subsequent_clauses_aligned() {
+        let mut buf = CaptionBuffer::default();
+        let filter = crate::application::local_rules_schema::SubtitleFilterConfig::default();
+        // 第一句 partial 发出旧从句后前缀被流式 ASR 回改：引擎递增 utterance_id 并同步通知 CaptionBuffer。
+        buf.push_translation(
+            1,
+            "stale clause".into(),
+            crate::engine::CaptionTranslationKind::Clause(0, 1),
+            false,
+        );
+        buf.reset_partial_utterance(1);
+        buf.push_translation(
+            1,
+            "revised first clause,".into(),
+            crate::engine::CaptionTranslationKind::Clause(1, 1),
+            false,
+        );
+        buf.push_final(100, 900, "改写后第一句，尾句".into(), false);
+        buf.push_translation(
+            100,
+            "tail one.".into(),
+            crate::engine::CaptionTranslationKind::FinalTail(1),
+            false,
+        );
+        // 下一句（utterance_id == 2）的多从句译文必须正常命中 current_utterance_id，不再永久错位丢失。
+        buf.push_translation(
+            1,
+            "second sentence clause,".into(),
+            crate::engine::CaptionTranslationKind::Clause(2, 1),
+            false,
+        );
+        buf.push_final(1200, 2000, "第二句从句，第二句尾巴".into(), false);
+        buf.push_translation(
+            1200,
+            "tail two.".into(),
+            crate::engine::CaptionTranslationKind::FinalTail(2),
+            false,
+        );
+        let (_, tr) = buf.visible(4, false, false, &filter);
+        assert!(tr.contains("revised first clause, tail one."), "tr={tr}");
+        assert!(!tr.contains("stale clause"), "tr={tr}");
+        assert!(tr.contains("second sentence clause, tail two."), "tr={tr}");
     }
 }

@@ -451,6 +451,8 @@ pub enum Event {
     BenchComplete(u64, Result<String, String>, bool),
     DevSmartEvent(u64, Box<Event>),
     FileEvent(u64, Page, Box<Event>),
+    ResetCaptionUtterance(u64),
+    FileWaveform(Vec<f32>, u64),
     TracePhase(&'static str),
     CompareDuration(u64),
     Compared(String, Compared),
@@ -1156,6 +1158,10 @@ const TRANSCRIPTION_CACHE_MAX_ENTRIES: usize = 50;
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedFileTranscription {
     finals: Vec<(Cue, Vec<Cue>)>,
+    #[serde(default)]
+    peaks: Vec<f32>,
+    #[serde(default)]
+    duration_ms: u64,
 }
 
 fn file_transcription_cache_key(
@@ -1232,7 +1238,12 @@ fn load_file_transcription_cache(key: &str) -> Option<CachedFileTranscription> {
     Some(cached)
 }
 
-fn store_file_transcription_cache(key: &str, finals: &[(Cue, Vec<Cue>)]) {
+fn store_file_transcription_cache(
+    key: &str,
+    finals: &[(Cue, Vec<Cue>)],
+    peaks: &[f32],
+    duration_ms: u64,
+) {
     if finals.is_empty() || finals.iter().all(|(c, _)| c.text.trim().is_empty()) {
         return;
     }
@@ -1247,6 +1258,8 @@ fn store_file_transcription_cache(key: &str, finals: &[(Cue, Vec<Cue>)]) {
     }
     let payload = CachedFileTranscription {
         finals: finals.to_vec(),
+        peaks: peaks.to_vec(),
+        duration_ms,
     };
     let Ok(bytes) = serde_json::to_vec(&payload) else {
         return;
@@ -1735,7 +1748,6 @@ impl Job {
             }
             for (cue, words) in out.finals {
                 let this_utt = utterance_id;
-                utterance_id = utterance_id.wrapping_add(1);
                 let prev_prefix = std::mem::take(&mut partial_committed_prefix);
                 partial_clause_offset = 0;
                 partial_clause_seq = 0;
@@ -1760,6 +1772,7 @@ impl Job {
                 } else {
                     vec![(cue, words)]
                 };
+                utterance_id = utterance_id.wrapping_add(rendered.len().max(1) as u64);
                 for (row_idx, (cue, words)) in rendered.into_iter().enumerate() {
                     let start = cue.start;
                     let text = cue.text.clone();
@@ -1854,6 +1867,7 @@ impl Job {
                         partial_clause_offset = 0;
                         partial_clause_seq = 0;
                         partial_committed_prefix.clear();
+                        let _ = self.send(Event::ResetCaptionUtterance(utterance_id));
                     }
                     let mut tail = &s[partial_clause_offset..];
                     while let Some(cut) = caption_clause_cut(tail) {
@@ -1888,6 +1902,19 @@ impl Job {
         {
             self.send(Event::Status("已复用缓存的识别结果"))?;
             let raw_copy = cached.finals.clone();
+            let mut peaks = cached.peaks;
+            let mut duration_ms = cached.duration_ms;
+            if peaks.is_empty()
+                && let Source::File(path, _) = &self.source
+                && let Ok((decoded_peaks, decoded_ms)) = waveform(path)
+            {
+                peaks = decoded_peaks;
+                duration_ms = decoded_ms;
+                store_file_transcription_cache(key, &raw_copy, &peaks, duration_ms);
+            }
+            if !peaks.is_empty() {
+                let _ = self.send(Event::FileWaveform(peaks, duration_ms));
+            }
             let added = receive(
                 recognition::Output {
                     finals: cached.finals,
@@ -2145,10 +2172,21 @@ impl Job {
         if save_audio && !history_pcm.is_empty() {
             let _ = self.send(Event::DictationAudio(std::mem::take(&mut history_pcm)));
         }
-        if let Some(key) = cache_key.as_deref()
+        if let Source::File(path, _) = &self.source
+            && collect_raw_finals
             && !raw_finals_for_cache.is_empty()
         {
-            store_file_transcription_cache(key, &raw_finals_for_cache);
+            let (peaks, duration_ms) = waveform(path).unwrap_or_default();
+            if !peaks.is_empty() {
+                let _ = self.send(Event::FileWaveform(peaks.clone(), duration_ms));
+            }
+            if let Some(key) = cache_key.as_deref() {
+                store_file_transcription_cache(key, &raw_finals_for_cache, &peaks, duration_ms);
+            }
+        } else if let Some(key) = cache_key.as_deref()
+            && !raw_finals_for_cache.is_empty()
+        {
+            store_file_transcription_cache(key, &raw_finals_for_cache, &[], 0);
         }
         if collect_raw_finals && !raw_finals_for_cache.is_empty() {
             let _ = self.send(Event::RawFileFinals(raw_finals_for_cache));

@@ -510,8 +510,30 @@ impl Record {
             if manual_confirm {
                 self.final_text_source = "manual".into();
                 self.final_text_confidence = "confirmed".into();
-                if allow_learning && !self.pairs.is_empty() {
-                    self.learning = Learning::Active;
+                if allow_learning
+                    && self.is_learnable_kind()
+                    && self.original.len().max(self.text.len()) <= 4096
+                {
+                    let result = classify_correction(&self.original, &self.text);
+                    self.correction_kind = result.kind.to_owned();
+                    if result.kind == "lexical" {
+                        self.pairs = result
+                            .candidates
+                            .into_iter()
+                            .map(|c| (c.before, c.after))
+                            .collect();
+                        self.learning = if !self.pairs.is_empty() {
+                            Learning::Active
+                        } else {
+                            Learning::Pending
+                        };
+                    } else if matches!(
+                        result.kind,
+                        "punctuation" | "format" | "style" | "rewrite"
+                    ) {
+                        self.pairs.clear();
+                        self.learning = Learning::Active;
+                    }
                 }
             }
             return;
@@ -3278,5 +3300,27 @@ mod tests {
         assert!(rules.is_empty());
         assert_eq!(rem_one[0].learning, Learning::Candidate);
         assert_eq!(downgraded_2, vec![rem_one[0].id]);
+    }
+
+    #[test]
+    fn manual_confirm_activates_non_lexical_and_reclassifies_previously_unlearned_edits() {
+        // 1. 中置信度非词汇类修改（标点/改写等）点击「确认并学习」后应激活为 Learning::Active。
+        let mut r_punct = Record::new("语音输入", "已完成", "今天天气真好".into());
+        r_punct.edit_observed("今天天气真好！".into(), "click", "medium", true);
+        assert_eq!(r_punct.learning, Learning::Pending);
+        assert!(r_punct.pairs.is_empty());
+        r_punct.apply_edit_inner("今天天气真好！".into(), "manual", "confirmed", true, true);
+        assert_eq!(r_punct.learning, Learning::Active);
+        assert_eq!(r_punct.final_text_source, "manual");
+        assert_eq!(r_punct.final_text_confidence, "confirmed");
+
+        // 2. 在学习关闭期间捕获的中置信度修改，开启学习后点击「确认并学习」应补分类并激活。
+        let mut r_unlearned = Record::new("语音输入", "已完成", "请发给侧试组".into());
+        r_unlearned.edit_observed("请发给测试组".into(), "click", "medium", false);
+        assert_eq!(r_unlearned.learning, Learning::None);
+        assert!(r_unlearned.pairs.is_empty());
+        r_unlearned.apply_edit_inner("请发给测试组".into(), "manual", "confirmed", true, true);
+        assert_eq!(r_unlearned.learning, Learning::Active);
+        assert!(!r_unlearned.pairs.is_empty());
     }
 }

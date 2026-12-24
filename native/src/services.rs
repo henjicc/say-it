@@ -610,6 +610,20 @@ impl Preferences {
             self.assistant.vision_consented_scopes.push(scope);
         }
     }
+    pub(crate) fn has_ask_text_consent_for(&self, service: &Service) -> bool {
+        let scope = self.vision_consent_scope(service);
+        self.assistant.ask_text_consented_scopes.contains(&scope)
+    }
+    pub(crate) fn grant_ask_text_consent(&mut self, service: &Service) {
+        self.session_ask_text_consent = Some(service.clone());
+        let scope = self.vision_consent_scope(service);
+        if !self.assistant.ask_text_consented_scopes.contains(&scope) {
+            if self.assistant.ask_text_consented_scopes.len() >= 32 {
+                self.assistant.ask_text_consented_scopes.remove(0);
+            }
+            self.assistant.ask_text_consented_scopes.push(scope);
+        }
+    }
     pub(crate) fn revoke_vision_consent_for_account(&mut self, account_key: &str) {
         let plugin_endpoint = account_key
             .strip_prefix("credential:v1:plugin:")
@@ -637,6 +651,9 @@ impl Preferences {
         self.assistant
             .vision_consented_scopes
             .retain(|s| !matches_scope(s));
+        self.assistant
+            .ask_text_consented_scopes
+            .retain(|s| !matches_scope(s));
         self.revoke_ocr_approval_for_account(account_key);
         self.sync_vision_enabled_state();
     }
@@ -650,6 +667,9 @@ impl Preferences {
         }
         self.assistant
             .vision_consented_scopes
+            .retain(|s| s.provider_id != provider_id);
+        self.assistant
+            .ask_text_consented_scopes
             .retain(|s| s.provider_id != provider_id);
         self.revoke_ocr_approval_for_provider(provider_id);
         self.sync_vision_enabled_state();

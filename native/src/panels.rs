@@ -518,6 +518,16 @@ pub(crate) struct UsageIssue {
     pub(crate) action: Option<(&'static str, usize, Option<String>)>,
 }
 
+fn matches_plugin_model_id(
+    ext: &crate::engine::cloud::wire::Extension,
+    model_id: &str,
+    selected: &str,
+) -> bool {
+    selected == model_id
+        || selected == format!("plugin:{}:{}", ext.id, model_id)
+        || selected == format!("plugin:{}:{}:{}", ext.id, ext.digest, model_id)
+}
+
 fn provider_tab_for_key(p: &Preferences, key: &str) -> (usize, Option<String>) {
     if let Some(idx) = engine::cloud::PROVIDERS
         .iter()
@@ -680,7 +690,7 @@ pub(crate) fn asr_usage_issue(
             if let Some((ext, m)) = p.extensions.iter().find_map(|ext| {
                 ext.models
                     .iter()
-                    .find(|m| format!("plugin:{}:{}", ext.id, m.id) == sel_id || m.id == sel_id)
+                    .find(|m| matches_plugin_model_id(ext, &m.id, &sel_id))
                     .map(|m| (ext, m))
             }) {
                 let key = ext
@@ -970,8 +980,7 @@ fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> O
             ext.models
                 .iter()
                 .find(|m| {
-                    m.category == "translation"
-                        && (m.id == route_id || format!("plugin:{}:{}", ext.id, m.id) == route_id)
+                    m.category == "translation" && matches_plugin_model_id(ext, &m.id, route_id)
                 })
                 .map(|m| (ext, m))
         }) {
@@ -1049,8 +1058,7 @@ fn live_interpret_usage_issue(p: &Preferences) -> Option<UsageIssue> {
             ext.models
                 .iter()
                 .find(|m| {
-                    m.category == "liveInterpret"
-                        && (m.id == sel || format!("plugin:{}:{}", ext.id, m.id) == sel)
+                    m.category == "liveInterpret" && matches_plugin_model_id(ext, &m.id, sel)
                 })
                 .map(|m| (ext, m))
         });

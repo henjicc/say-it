@@ -496,7 +496,7 @@ fn apply_screen_notice_choice(
                         && let Some(ask_svc) = p.service(crate::engine::Task::Ask).cloned()
                         && p.ask_capabilities_for(&ask_svc).vision
                     {
-                        p.grant_vision_consent(&ask_svc, remember);
+                        p.grant_vision_consent(&ask_svc, true);
                         p.assistant.screen_vision_enabled = true;
                     }
                 } else {
@@ -528,7 +528,7 @@ fn apply_screen_notice_choice(
                 p.selection.routes.insert(route_key, route_value);
                 if keep_screen_context {
                     if let Some(ask_svc) = p.service(crate::engine::Task::Ask).cloned() {
-                        p.grant_vision_consent(&ask_svc, remember);
+                        p.grant_vision_consent(&ask_svc, true);
                         p.assistant.screen_vision_enabled = true;
                     }
                 } else {
@@ -543,7 +543,7 @@ fn apply_screen_notice_choice(
                     p.assistant.screen_vision_notice_dismissed = true;
                 }
                 if let Some(ask_svc) = p.service(crate::engine::Task::Ask).cloned() {
-                    p.grant_vision_consent(&ask_svc, remember);
+                    p.grant_vision_consent(&ask_svc, true);
                     p.assistant.screen_vision_enabled = true;
                 }
             });
@@ -587,7 +587,7 @@ fn apply_screen_notice_choice(
                 p.selection.routes.insert(route_key, route_value);
                 if keep_screen_context {
                     if let Some(svc) = p.service(crate::engine::Task::Ask).cloned() {
-                        p.session_ask_text_consent = Some(svc);
+                        p.grant_ask_text_consent(&svc);
                     }
                 } else {
                     p.clear_context_access();

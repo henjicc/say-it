@@ -147,6 +147,7 @@ impl Preferences {
         self.read_context = Permission::Off;
         self.allow_unredacted = false;
         self.session_ask_text_consent = None;
+        self.assistant.ask_text_consented_scopes.clear();
     }
 
     /// 校验当前智能助手问答服务是否已获权限接收脱敏后的屏幕文字上下文（绝不越过本地限定或未授权在线边界）。
@@ -168,6 +169,7 @@ impl Preferences {
                 .session_ask_text_consent
                 .as_ref()
                 .is_some_and(|s| s.same_target(service))
+            || self.has_ask_text_consent_for(service)
             || self.screen_vision_authorized(service)
     }
     pub fn clear_polish_access(&mut self) {
