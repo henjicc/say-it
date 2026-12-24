@@ -764,10 +764,12 @@ fn llm_model(p: &Preferences, model: Polish) -> Result<(PathBuf, Model), String>
 }
 
 fn llm_model_for_task(p: &Preferences, task: Option<Task>) -> Result<(PathBuf, Model), String> {
-    if let Some(extra_id) = p.extra_local_polish_for(task)
-        && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
-        && extra.kind() == crate::packs::ExtraPackKind::Polish
-    {
+    if let Some(extra_id) = p.extra_local_polish_for(task) {
+        let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+            .filter(|e| e.kind() == crate::packs::ExtraPackKind::Polish)
+        else {
+            return Err("已选择的扩展本地整理模型未安装或不可用，请在本地模型页重新选择".into());
+        };
         extra.ensure_enabled(p)?;
         let file = extra.model_file()?;
         let kind = if extra.is_legacy_polish() {
@@ -781,10 +783,12 @@ fn llm_model_for_task(p: &Preferences, task: Option<Task>) -> Result<(PathBuf, M
 }
 
 fn llm_model_for_subtitle(p: &Preferences) -> Result<(PathBuf, Model), String> {
-    if let Some(extra_id) = p.selection.extra_local_polish_for("字幕翻译")
-        && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
-        && extra.kind() == crate::packs::ExtraPackKind::Polish
-    {
+    if let Some(extra_id) = p.selection.extra_local_polish_for("字幕翻译") {
+        let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+            .filter(|e| e.kind() == crate::packs::ExtraPackKind::Polish)
+        else {
+            return Err("已选择的扩展本地整理模型未安装或不可用，请在本地模型页重新选择".into());
+        };
         extra.ensure_enabled(p)?;
         let file = extra.model_file()?;
         let kind = if extra.is_legacy_polish() {

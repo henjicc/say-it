@@ -1441,10 +1441,12 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
     let has_asr = cloud::models().any(|m| m.provider_id == id);
     let has_translation = cloud::translations().any(|m| m.provider == id);
     let has_llm = services::official_llm_endpoint(adapter).is_some();
-    let has_live_interpret = s.prefs.with_untracked(|p| {
-        p.extensions.iter().any(|ext| {
-            ext.credential_provider.as_deref() == Some(id)
-                && ext.models.iter().any(|m| m.category == "liveInterpret")
+    let has_live_interpret = computed(move || {
+        s.prefs.with(|p| {
+            p.extensions.iter().any(|ext| {
+                ext.credential_provider.as_deref() == Some(id)
+                    && ext.models.iter().any(|m| m.category == "liveInterpret")
+            })
         })
     });
 
@@ -1488,29 +1490,8 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
         view().children(list.into_iter().map(move |m| model_row(s, m, allow_undo)))
     };
 
-    let mut cat_kinds: Vec<&'static str> = Vec::new();
-    if has_asr {
-        cat_kinds.push("asr");
-    }
-    if has_translation {
-        cat_kinds.push("translation");
-    }
-    if has_llm {
-        cat_kinds.push("llm");
-    }
-    if has_live_interpret {
-        cat_kinds.push("liveInterpret");
-    }
-    let show_cat_tabs = !all && cat_kinds.len() > 1;
-    let show_kind = move |target: &'static str| -> bool {
-        if all || !show_cat_tabs {
-            return true;
-        }
-        let idx = category.get();
-        if idx == 0 {
-            return true;
-        }
-        let mut list = Vec::new();
+    let cat_kinds = computed(move || {
+        let mut list: Vec<&'static str> = Vec::new();
         if has_asr {
             list.push("asr");
         }
@@ -1520,10 +1501,27 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
         if has_llm {
             list.push("llm");
         }
-        if has_live_interpret {
+        if has_live_interpret.get() {
             list.push("liveInterpret");
         }
-        list.get(idx - 1).copied() == Some(target)
+        list
+    });
+    let show_cat_tabs = computed(move || !all && cat_kinds.with(|v| v.len() > 1));
+    effect(move || {
+        let len = cat_kinds.with(Vec::len);
+        if category.get_untracked() > len {
+            category.set(0);
+        }
+    });
+    let show_kind = move |target: &'static str| -> bool {
+        if all || !show_cat_tabs.get() {
+            return true;
+        }
+        let idx = category.get();
+        if idx == 0 {
+            return true;
+        }
+        cat_kinds.with(|list| list.get(idx - 1).copied() == Some(target))
     };
 
     view()
@@ -1566,59 +1564,72 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                 .gap(px(10.))
                 .items_center()
                 .mt(px(if all { 0. } else { 24. }))
-                .when(show_cat_tabs, |v| {
-                    v.child(dynamic(move || {
-                        let asr_n = s.prefs.with(|p| {
-                            cloud::models()
-                                .filter(|m| m.provider_id == id && p.visible_asr(m))
-                                .count()
-                        });
-                        let mt_n = s.prefs.with(|p| {
-                            cloud::translations()
-                                .filter(|m| {
-                                    m.provider == id
-                                        && p.asr_visibility.get(m.id).copied().unwrap_or(true)
-                                })
-                                .count()
-                        });
-                        let llm_n = s.prefs.with(|p| {
-                            provider_llm_entries(p, id, adapter, false)
-                                .iter()
-                                .filter(|e| is_llm_shown(p, id, e))
-                                .count()
-                        });
-                        let mut labels = vec!["全部".to_owned()];
-                        if has_asr {
-                            labels.push(format!("识别 {asr_n}"));
-                        }
-                        if has_translation {
-                            labels.push(format!("翻译 {mt_n}"));
-                        }
-                        if has_llm {
-                            labels.push(format!("大模型 {llm_n}"));
-                        }
-                        if has_live_interpret {
-                            let li_n = s.prefs.with(|p| {
-                                p.extensions
-                                    .iter()
-                                    .filter(|ext| ext.credential_provider.as_deref() == Some(id))
-                                    .flat_map(|ext| ext.models.iter())
-                                    .filter(|m| {
-                                        m.category == "liveInterpret"
-                                            && p.asr_visibility.get(&m.id).copied().unwrap_or(true)
-                                    })
-                                    .count()
-                            });
-                            labels.push(format!("同声传译 {li_n}"));
-                        }
-                        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                        let width = (refs.len() as f32 * 68. + 12.).min(360.);
-                        view().w(px(width)).max_w(relative(1.)).child(segments(
-                            &refs,
-                            move || category.get(),
-                            move |i| category.set(i),
-                        ))
-                    }))
+                .when(!all, |v| {
+                    v.child(when(
+                        move || show_cat_tabs.get(),
+                        move || {
+                            dynamic(move || {
+                                let asr_n = s.prefs.with(|p| {
+                                    cloud::models()
+                                        .filter(|m| m.provider_id == id && p.visible_asr(m))
+                                        .count()
+                                });
+                                let mt_n = s.prefs.with(|p| {
+                                    cloud::translations()
+                                        .filter(|m| {
+                                            m.provider == id
+                                                && p.asr_visibility
+                                                    .get(m.id)
+                                                    .copied()
+                                                    .unwrap_or(true)
+                                        })
+                                        .count()
+                                });
+                                let llm_n = s.prefs.with(|p| {
+                                    provider_llm_entries(p, id, adapter, false)
+                                        .iter()
+                                        .filter(|e| is_llm_shown(p, id, e))
+                                        .count()
+                                });
+                                let mut labels = vec!["全部".to_owned()];
+                                if has_asr {
+                                    labels.push(format!("识别 {asr_n}"));
+                                }
+                                if has_translation {
+                                    labels.push(format!("翻译 {mt_n}"));
+                                }
+                                if has_llm {
+                                    labels.push(format!("大模型 {llm_n}"));
+                                }
+                                if has_live_interpret.get() {
+                                    let li_n = s.prefs.with(|p| {
+                                        p.extensions
+                                            .iter()
+                                            .filter(|ext| {
+                                                ext.credential_provider.as_deref() == Some(id)
+                                            })
+                                            .flat_map(|ext| ext.models.iter())
+                                            .filter(|m| {
+                                                m.category == "liveInterpret"
+                                                    && p.asr_visibility
+                                                        .get(&m.id)
+                                                        .copied()
+                                                        .unwrap_or(true)
+                                            })
+                                            .count()
+                                    });
+                                    labels.push(format!("同声传译 {li_n}"));
+                                }
+                                let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                                let width = (refs.len() as f32 * 68. + 12.).min(360.);
+                                view().w(px(width)).max_w(relative(1.)).child(segments(
+                                    &refs,
+                                    move || category.get(),
+                                    move |i| category.set(i),
+                                ))
+                            })
+                        },
+                    ))
                 })
                 .when(all, |v| {
                     v.child(dynamic(move || {
@@ -1817,9 +1828,9 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                 move || llm_group(s, id.to_owned(), adapter.to_owned(), false, query),
             ))
         })
-        .when(!all && has_live_interpret, |v| {
+        .when(!all, |v| {
             v.child(when(
-                move || show_kind("liveInterpret"),
+                move || has_live_interpret.get() && show_kind("liveInterpret"),
                 move || {
                     view()
                         .child(group("同声传译模型").pt(px(28.)).pb(px(4.)))

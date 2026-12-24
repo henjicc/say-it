@@ -95,6 +95,29 @@ struct Download {
     url: String,
 }
 
+fn dir_bytes_no_symlink(dir: &Path) -> u64 {
+    let mut sum = 0u64;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_dir() {
+                sum = sum.saturating_add(dir_bytes_no_symlink(&p));
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                sum = sum.saturating_add(meta.len());
+            }
+        }
+    }
+    sum
+}
+
 impl Pack {
     pub fn mode(self, p: &Preferences) -> LocalModelMode {
         p.local_model_modes
@@ -387,6 +410,30 @@ impl ExtraPack {
         })
     }
 
+    pub fn is_file_asr(&self, usage: Option<crate::application::Recognition>) -> bool {
+        if !self.manifest.models.is_empty() {
+            let matching: Vec<_> = self
+                .manifest
+                .models
+                .iter()
+                .filter(|m| {
+                    usage.is_none_or(|u| {
+                        m.scenes.is_empty() || crate::engine::cloud::scene_matches(&m.scenes, u)
+                    })
+                })
+                .collect();
+            if !matching.is_empty() {
+                return !matching.iter().any(|m| m.category == "realtime");
+            }
+            return !self
+                .manifest
+                .models
+                .iter()
+                .any(|m| m.category == "realtime");
+        }
+        usage.is_some_and(crate::application::Recognition::uses_file_audio)
+    }
+
     pub fn model_file(&self) -> Result<PathBuf, String> {
         let rel = self.manifest.data.params["model"]
             .as_str()
@@ -589,6 +636,19 @@ impl Pack {
     pub fn partial_bytes(self, p: &Preferences) -> u64 {
         self.partial_bytes_for(&self.manifest_for(p))
     }
+    /// 统计指定目标版本暂存目录 `.part-<source>-<version>` 中已下载的断点字节数（用于内置模型在线更新暂停态）。
+    pub fn partial_bytes_for_version(self, version: &str) -> u64 {
+        if !is_safe_pack_segment(version) {
+            return 0;
+        }
+        let Some(stage) = self.stage_dir_for(version) else {
+            return 0;
+        };
+        if !stage.is_dir() {
+            return 0;
+        }
+        dir_bytes_no_symlink(&stage)
+    }
     pub fn clear_partial(self, p: &Preferences) {
         let Some(root) = model_packs_root() else {
             return;
@@ -731,10 +791,10 @@ impl Pack {
         }
     }
 
-    /// 卸载本地模型包：先同步释放常驻句柄与进程，再安全移除本地权重目录及 OTA 清单。
+    /// 卸载本地模型包：全程挂起该包的驻留调度并同步释放常驻句柄与进程，再安全移除本地权重目录及 OTA 清单。
     pub fn uninstall(self, p: &Preferences) -> Result<(), String> {
         let _write_guard = crate::settings_ext::try_enter_data_write()?;
-        crate::engine::residency::release_pack_blocking(self);
+        let _suspend = crate::engine::residency::suspend_pack_blocking(&self.manifest().id);
         let mut removed = false;
         let packs_root = model_packs_root();
         let allowed_roots: Vec<PathBuf> = [
@@ -1422,29 +1482,25 @@ impl Manager {
             let _ = self.extra_manifests.try_set(scan_extra_manifests());
         }
     }
-    pub fn extra_partial_bytes(self, id: &str) -> u64 {
-        fn dir_bytes(dir: &Path) -> u64 {
-            let mut sum = 0u64;
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if ft.is_symlink() {
-                        continue;
-                    }
-                    let p = entry.path();
-                    if ft.is_dir() {
-                        sum = sum.saturating_add(dir_bytes(&p));
-                    } else if ft.is_file()
-                        && let Ok(meta) = entry.metadata()
-                    {
-                        sum = sum.saturating_add(meta.len());
-                    }
-                }
-            }
-            sum
+    pub fn has_installed_extra_display_name(self, name: &str) -> bool {
+        let installed = self.extra_installed.get();
+        if installed.is_empty() {
+            return false;
         }
+        self.extra_manifests.with(|map| {
+            installed.keys().any(|id| {
+                map.get(id).is_some_and(|upd| {
+                    let label = if upd.name.trim().is_empty() {
+                        upd.id.as_str()
+                    } else {
+                        upd.name.trim()
+                    };
+                    label == name
+                })
+            })
+        })
+    }
+    pub fn extra_partial_bytes(self, id: &str) -> u64 {
         if !is_safe_pack_segment(id) {
             return 0;
         }
@@ -1462,7 +1518,7 @@ impl Manager {
                         .to_str()
                         .is_some_and(|n| pack_dir_matches(&path, n, &part_prefix, id))
                 {
-                    total = total.saturating_add(dir_bytes(&path));
+                    total = total.saturating_add(dir_bytes_no_symlink(&path));
                 }
             }
         }
@@ -2004,29 +2060,7 @@ impl Manager {
         let initial_bytes = if let Some((ref m, _)) = job.verified {
             pack.partial_bytes_for(m)
         } else if let Some(ref upd) = job.update {
-            model_packs_root()
-                .map(|root| root.join(format!(".part-{}-{}", pack.source().0, upd.version)))
-                .filter(|d| d.is_dir())
-                .map(|dir| {
-                    let mut sum = 0u64;
-                    let mut stack = vec![dir];
-                    while let Some(cur) = stack.pop() {
-                        if let Ok(rd) = fs::read_dir(cur) {
-                            for e in rd.flatten() {
-                                let p = e.path();
-                                if p.is_dir() {
-                                    stack.push(p);
-                                } else if p.is_file()
-                                    && let Ok(meta) = e.metadata()
-                                {
-                                    sum = sum.saturating_add(meta.len());
-                                }
-                            }
-                        }
-                    }
-                    sum
-                })
-                .unwrap_or(0)
+            pack.partial_bytes_for_version(&upd.version)
         } else {
             let prefs = self.prefs.get_untracked();
             pack.partial_bytes(&prefs)
@@ -2123,20 +2157,25 @@ fn install(
     let pack = job.pack;
     let _write_guard = crate::settings_ext::try_enter_data_write()?;
     let root = model_packs_root().ok_or("无法定位测试版数据目录")?;
+    let mut _suspend = None;
     let (manifest, raw_manifest_json): (Manifest, Option<String>) = if let Some((m, raw)) =
         job.verified
     {
         let existing_dest = pack.installed_with(&m, &root);
         validate_manifest_entries(&m, Some(&existing_dest))?;
-        crate::engine::residency::release_pack_blocking(pack);
+        _suspend = Some(crate::engine::residency::suspend_pack_blocking(
+            &pack.manifest().id,
+        ));
         (m, raw)
     } else if let Some(upd) = job.update {
         let raw = crate::plugins::fetch_official_model_manifest(&upd.id, &upd.version, None)?;
         let parsed: Manifest =
             serde_json::from_str(&raw).map_err(|e| format!("解析官方模型清单失败：{e}"))?;
         validate_remote_manifest(pack, &parsed, &upd.version)?;
-        // 更新前同步释放旧模型常驻句柄，防止替换权重目录时文件被占用。
-        crate::engine::residency::release_pack_blocking(pack);
+        // 更新全程挂起该模型驻留调度并同步释放旧模型句柄，防止下载/切换权重目录期间被重新加载占用。
+        _suspend = Some(crate::engine::residency::suspend_pack_blocking(
+            &pack.manifest().id,
+        ));
         (parsed, Some(raw))
     } else {
         (pack.manifest().clone(), None)

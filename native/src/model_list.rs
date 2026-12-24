@@ -210,10 +210,20 @@ fn item_with_modals(
     let present = computed(move || {
         status.get() != Model::Current && s.prefs.with_untracked(|p| pack.directory_present(p))
     });
+    let online_update = computed(move || {
+        let installed = s.installed.get();
+        s.prefs
+            .with(|p| manager.visible_update_for(pack, p, installed))
+    });
     let partial_bytes = computed(move || {
         let _ = manager.partial_rev.get();
-        if status.get() == Model::Current || active.get().is_some() {
+        if active.get().is_some() {
             0
+        } else if status.get() == Model::Current {
+            online_update
+                .get()
+                .map(|u| pack.partial_bytes_for_version(&u.version))
+                .unwrap_or(0)
         } else {
             s.prefs.with_untracked(|p| pack.partial_bytes(p))
         }
@@ -228,11 +238,6 @@ fn item_with_modals(
         let _ = s.installed.get();
         let _ = manager.partial_rev.get();
         s.prefs.with(|p| pack.size_for(p))
-    });
-    let online_update = computed(move || {
-        let installed = s.installed.get();
-        s.prefs
-            .with(|p| manager.visible_update_for(pack, p, installed))
     });
     let name_for_cur = pack_name.clone();
     let name_for_pre = pack_name;
@@ -351,15 +356,29 @@ fn item_with_modals(
                         let missing =
                             matches!(pack, Pack::Text(_)) && !s.installed.get().text_engine;
                         let upd = online_update.get();
+                        let paused_upd = partial_bytes.get() > 0;
                         let nm = name_for_cur.clone();
                         return view()
                             .flex_row()
                             .items_center()
                             .gap(px(6.))
                             .when_some(upd, |v, upd_btn| {
-                                v.child(button("更新", false, move || {
-                                    manager.update_pack(pack, upd_btn.clone())
-                                }))
+                                if paused_upd {
+                                    v.child(
+                                        action("继续下载", move || {
+                                            manager.update_pack(pack, upd_btn.clone())
+                                        })
+                                        .child(glyph(DOWNLOAD, t.accent, 14.))
+                                        .child(line("继续下载", 12., t.accent)),
+                                    )
+                                    .child(button("取消", false, move || {
+                                        manager.cancel_pack(pack)
+                                    }))
+                                } else {
+                                    v.child(button("更新", false, move || {
+                                        manager.update_pack(pack, upd_btn.clone())
+                                    }))
+                                }
                             })
                             .child(if missing {
                                 view().child(line("缺少整理引擎", 12., RED))
@@ -449,6 +468,12 @@ fn item_with_modals(
                         .get()
                         .map(|p| p.total)
                         .filter(|&v| v > 0)
+                        .or_else(|| {
+                            (status.get() == Model::Current)
+                                .then(|| online_update.get().map(|u| u.size_bytes))
+                                .flatten()
+                                .filter(|&v| v > 0)
+                        })
                         .unwrap_or_else(|| cur_size.get().max(size))
                 };
                 entrance(
@@ -598,15 +623,19 @@ fn extra_item(
     let id_status = id.clone();
     let extra_name = upd.name.clone();
     let extra_name_un = upd.name.clone();
+    let ver_partial = ver.clone();
     let partial_bytes = computed(move || {
         let _ = manager.partial_rev.get();
-        if manager.extra_installed.with(|m| m.contains_key(&id_partial))
-            || manager.extra_progress.with(|m| m.contains_key(&id_partial))
-        {
-            0
-        } else {
-            manager.extra_partial_bytes(&id_partial)
+        if manager.extra_progress.with(|m| m.contains_key(&id_partial)) {
+            return 0;
         }
+        let installed_ver = manager.extra_installed.with(|m| m.get(&id_partial).cloned());
+        if let Some(cur) = installed_ver
+            && !crate::packs::is_version_newer(&ver_partial, &cur)
+        {
+            return 0;
+        }
+        manager.extra_partial_bytes(&id_partial)
     });
     view()
         .flex_col()
@@ -695,8 +724,10 @@ fn extra_item(
                         .with(|m| m.get(&id_act).cloned());
                     if let Some(cur) = installed_ver {
                         let need_upd = crate::packs::is_version_newer(&ver_act, &cur);
+                        let paused_upd = partial_bytes.get() > 0;
                         let id_dl = id_act.clone();
                         let ver_dl = ver_act.clone();
+                        let id_cancel = id_act.clone();
                         let id_rm = id_act.clone();
                         let nm_rm = extra_name_un.clone();
                         return view()
@@ -704,9 +735,24 @@ fn extra_item(
                             .items_center()
                             .gap(px(6.))
                             .when(need_upd, |v| {
-                                v.child(button("更新", false, move || {
-                                    manager.download_extra_catalog(id_dl.clone(), ver_dl.clone())
-                                }))
+                                if paused_upd {
+                                    v.child(
+                                        action("继续下载", move || {
+                                            manager
+                                                .download_extra_catalog(id_dl.clone(), ver_dl.clone())
+                                        })
+                                        .child(glyph(DOWNLOAD, t.accent, 14.))
+                                        .child(line("继续下载", 12., t.accent)),
+                                    )
+                                    .child(button("取消", false, move || {
+                                        manager.cancel_extra(&id_cancel)
+                                    }))
+                                } else {
+                                    v.child(button("更新", false, move || {
+                                        manager
+                                            .download_extra_catalog(id_dl.clone(), ver_dl.clone())
+                                    }))
+                                }
                             })
                             .child(extra_mode_control(
                                 s,
@@ -826,8 +872,9 @@ fn extra_item(
                         )
                     });
             }
+            let _ = &id_partial_bar;
             let partial = partial_bytes.get();
-            if partial > 0 && !manager.extra_installed.with(|m| m.contains_key(&id_partial_bar)) {
+            if partial > 0 {
                 let text_lbl = if size > 0 {
                     format!(
                         "{} · {} / {}",
@@ -944,6 +991,13 @@ fn model_modals_overlay(
                                     s.downloads.finish_uninstall_extra_pack();
                                     s.prefs.update(|p| {
                                         p.local_model_modes.remove(&id_done);
+                                        p.selection.extra_local_asr.retain(|_, v| v != &id_done);
+                                        p.selection.extra_local_polish.retain(|_, v| v != &id_done);
+                                        for slot in &mut p.comparison.slots {
+                                            if slot.as_deref() == Some(id_done.as_str()) {
+                                                *slot = None;
+                                            }
+                                        }
                                     });
                                     let _ = s.message.try_set(format!("已卸载 {name_done}"));
                                 }

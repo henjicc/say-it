@@ -1280,11 +1280,11 @@ impl Studio {
                 .get(&usage)
                 .map(String::as_str)
                 .filter(|s| !s.trim().is_empty())
-                && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
-                && extra.kind() == crate::packs::ExtraPackKind::Asr
-                && extra.mode(p) != crate::application::LocalModelMode::Off
             {
-                return true;
+                return crate::packs::find_installed_extra_pack(extra_id).is_some_and(|extra| {
+                    extra.kind() == crate::packs::ExtraPackKind::Asr
+                        && extra.mode(p) != crate::application::LocalModelMode::Off
+                });
             }
             self.available().has(p.speech_model(usage))
         })
@@ -1306,17 +1306,16 @@ impl Studio {
             return crate::engine::Model::Missing;
         }
         let _extra_rev = self.downloads.extra_installed.with(|m| m.len());
-        let usage = task.map_or(crate::services::DICTATION_POLISH, Task::usage);
-        if let Some(kind) = self.prefs.with(|p| {
-            let extra_id = p.selection.extra_local_polish_for(usage)?;
-            let extra = crate::packs::find_installed_extra_pack(extra_id)?;
+        if let Some(status) = self.prefs.with(|p| {
+            let extra_id = p.extra_local_polish_for(task)?;
+            let Some(extra) = crate::packs::find_installed_extra_pack(extra_id) else {
+                return Some(crate::engine::Model::Missing);
+            };
             if extra.kind() != crate::packs::ExtraPackKind::Polish
                 || extra.mode(p) == crate::application::LocalModelMode::Off
+                || !self.available().text_engine
             {
-                return None;
-            }
-            if !self.available().text_engine {
-                return None;
+                return Some(crate::engine::Model::Missing);
             }
             Some(if extra.is_legacy_polish() {
                 crate::engine::Model::Legacy
@@ -1324,7 +1323,7 @@ impl Studio {
                 crate::engine::Model::Current
             })
         }) {
-            return kind;
+            return status;
         }
         self.available()
             .local(self.prefs.with(|p| p.local_model(task)))

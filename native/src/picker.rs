@@ -371,47 +371,52 @@ impl Picker {
                     key.to_owned()
                 })
             }
-            Self::Asr(usage) => s.prefs.with(|p| p.asr_label(usage)),
+            Self::Asr(usage) => {
+                let _ = s.downloads.extra_installed.get();
+                s.prefs.with(|p| p.asr_label(usage))
+            }
             Self::DefaultModel => s.prefs.with(|p| {
                 p.default_service()
                     .map(application::Service::title)
                     .or_else(|| p.pending_default().map(|(_, label)| label.to_owned()))
                     .unwrap_or_default()
             }),
-            Self::Usage(task) => s
-                .prefs
-                .with(|p| {
-                    if p.route(task) == Some(services::FOLLOW) {
-                        Some(services::FOLLOW.to_string())
-                    } else {
-                        p.online_label(task)
-                    }
-                })
-                .unwrap_or_else(|| {
-                    if s.prefs.with(|p| p.uses_service(task)) {
-                        return String::new();
-                    }
-                    let selected = s.prefs.with(|p| {
-                        let t_opt = (task != engine::Task::Polish).then_some(task);
-                        if let Some(eid) = p.extra_local_polish_for(t_opt)
-                            && let Some(extra) = packs::find_installed_extra_pack(eid)
-                        {
-                            return extra.display_name();
+            Self::Usage(task) => {
+                let _ = s.downloads.extra_installed.get();
+                s.prefs
+                    .with(|p| {
+                        if p.route(task) == Some(services::FOLLOW) {
+                            Some(services::FOLLOW.to_string())
+                        } else {
+                            p.online_label(task)
                         }
-                        p.local_model(Some(task)).label().to_owned()
-                    });
-                    local_options(s, task)
-                        .into_iter()
-                        .find(|name| name == &selected)
-                        .unwrap_or_else(|| {
-                            if s.prefs.with(|p| p.execution != ExecutionMode::Local) {
-                                services::FOLLOW.to_string()
-                            } else {
-                                String::new()
+                    })
+                    .unwrap_or_else(|| {
+                        if s.prefs.with(|p| p.uses_service(task)) {
+                            return String::new();
+                        }
+                        let selected = s.prefs.with(|p| {
+                            if let Some(eid) = p.extra_local_polish_for(Some(task))
+                                && let Some(extra) = packs::find_installed_extra_pack(eid)
+                            {
+                                return extra.display_name();
                             }
-                        })
-                }),
+                            p.local_model(Some(task)).label().to_owned()
+                        });
+                        local_options(s, task)
+                            .into_iter()
+                            .find(|name| name == &selected)
+                            .unwrap_or_else(|| {
+                                if s.prefs.with(|p| p.execution != ExecutionMode::Local) {
+                                    services::FOLLOW.to_string()
+                                } else {
+                                    String::new()
+                                }
+                            })
+                    })
+            }
             Self::SubtitleModel => {
+                let _ = s.downloads.extra_installed.get();
                 if s.prefs.with(|p| p.cloud_captions()) {
                     return s.prefs.with(|p| {
                         if let Some(choice) = p.dedicated_translation_for(true) {
@@ -432,14 +437,27 @@ impl Picker {
                 if s.cloud_only() {
                     return services::FOLLOW.into();
                 }
-                if let Some(extra_label) = s.prefs.with(|p| {
-                    p.selection
-                        .extra_local_polish_for("字幕翻译")
-                        .and_then(packs::find_installed_extra_pack)
-                        .filter(|e| e.kind() == packs::ExtraPackKind::Polish)
+                let text_engine_ready = s.available().text_engine;
+                if let Some(extra_result) = s.prefs.with(|p| {
+                    let eid = p.selection.extra_local_polish_for("字幕翻译")?;
+                    let label = packs::find_installed_extra_pack(eid)
+                        .filter(|e| {
+                            e.kind() == packs::ExtraPackKind::Polish
+                                && !e.is_legacy_polish()
+                                && e.mode(p) != application::LocalModelMode::Off
+                                && text_engine_ready
+                        })
                         .map(|e| e.display_name())
+                        .unwrap_or_else(|| {
+                            if p.execution != ExecutionMode::Local {
+                                services::FOLLOW.into()
+                            } else {
+                                String::new()
+                            }
+                        });
+                    Some(label)
                 }) {
-                    return extra_label;
+                    return extra_result;
                 }
                 let model = s.prefs.with(|p| p.subtitle_model());
                 if s.available().local(model) == engine::Model::Current {
@@ -450,33 +468,45 @@ impl Picker {
                     model.label().into()
                 }
             }
-            Self::Polish => s.prefs.with(|p| {
-                if let Some(route) = p.dictation_route() {
-                    if route == services::FOLLOW {
-                        return services::FOLLOW.into();
+            Self::Polish => {
+                let _ = s.downloads.extra_installed.get();
+                let text_engine_ready = s.available().text_engine;
+                s.prefs.with(|p| {
+                    if let Some(route) = p.dictation_route() {
+                        if route == services::FOLLOW {
+                            return services::FOLLOW.into();
+                        }
+                        return p
+                            .dictation_service()
+                            .map(application::Service::title)
+                            .unwrap_or_default();
                     }
-                    return p
-                        .dictation_service()
-                        .map(application::Service::title)
-                        .unwrap_or_default();
-                }
-                if !s.cloud_only()
-                    && let Some(extra_id) =
-                        p.selection.extra_local_polish_for(services::DICTATION_POLISH)
-                    && let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
-                    && extra.kind() == crate::packs::ExtraPackKind::Polish
-                    && extra.mode(p) != application::LocalModelMode::Off
-                {
-                    return extra.display_name();
-                }
-                if s.local_status(None) != engine::Model::Missing {
-                    p.selection.local_polish.label().into()
-                } else if p.execution != ExecutionMode::Local {
-                    services::FOLLOW.into()
-                } else {
-                    String::new()
-                }
-            }),
+                    if !s.cloud_only()
+                        && let Some(extra_id) =
+                            p.selection.extra_local_polish_for(services::DICTATION_POLISH)
+                    {
+                        if let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+                            && extra.kind() == crate::packs::ExtraPackKind::Polish
+                            && extra.mode(p) != application::LocalModelMode::Off
+                            && text_engine_ready
+                        {
+                            return extra.display_name();
+                        }
+                        return if p.execution != ExecutionMode::Local {
+                            services::FOLLOW.into()
+                        } else {
+                            String::new()
+                        };
+                    }
+                    if s.local_status(None) != engine::Model::Missing {
+                        p.selection.local_polish.label().into()
+                    } else if p.execution != ExecutionMode::Local {
+                        services::FOLLOW.into()
+                    } else {
+                        String::new()
+                    }
+                })
+            }
         }
     }
     fn options(self, s: Studio) -> Result<Vec<String>, String> {
@@ -1345,6 +1375,8 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             _ => None,
         })
     };
+    // 每次打开菜单时一次性缓存已安装扩展模型包元数据（(display_name, id, kind, is_file_asr)），避免悬浮/按键/筛选在 UI 线程重复扫盘。
+    let extra_packs_cache = stored(Vec::<(String, String, packs::ExtraPackKind, bool)>::new());
     let category = move |v: &str| {
         if let Picker::Asr(usage) = kind {
             if let Some(m) = engine::cloud::by_label(v) {
@@ -1352,6 +1384,13 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             }
             if let Some(category) = plugin_category(v) {
                 return if category == "file" { 2 } else { 1 };
+            }
+            if let Some(is_file) = extra_packs_cache.with(|list| {
+                list.iter()
+                    .find(|(name, _, k, _)| *k == packs::ExtraPackKind::Asr && name == v)
+                    .map(|(_, _, _, f)| *f)
+            }) {
+                return if is_file { 2 } else { 1 };
             }
             if usage.uses_file_audio() && v != SpeechModel::Paraformer.title(usage) {
                 return 2;
@@ -1365,6 +1404,13 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             }
             if let Some(category) = plugin_category(v) {
                 return if category == "file" { 2 } else { 1 };
+            }
+            if let Some(is_file) = extra_packs_cache.with(|list| {
+                list.iter()
+                    .find(|(name, _, k, _)| *k == packs::ExtraPackKind::Asr && name == v)
+                    .map(|(_, _, _, f)| *f)
+            }) {
+                return if is_file { 2 } else { 1 };
             }
         }
         1
@@ -1521,6 +1567,20 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         filter.set(0);
         provider.set(0);
         if model {
+            let asr_usage = match kind {
+                Picker::Asr(u) => Some(u),
+                Picker::Compare(_) => Some(s.prefs.with_untracked(|p| p.comparison.usage())),
+                _ => None,
+            };
+            let cached_extras: Vec<(String, String, packs::ExtraPackKind, bool)> =
+                packs::installed_extra_packs()
+                    .into_iter()
+                    .map(|e| {
+                        let k = e.kind();
+                        let is_file = e.is_file_asr(asr_usage);
+                        (e.display_name(), e.manifest.id, k, is_file)
+                    })
+                    .collect();
             let (rows, ids, raw_ids) = s.prefs.with_untracked(|p| {
                 let rows = crate::model_sources::picker_sources(p);
                 let index = |tab| rows.iter().rposition(|src| src.tab == tab).unwrap_or(0);
@@ -1633,6 +1693,12 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                 }) || matches!(pk, crate::packs::Pack::Text(m) if m.label() == v)
                             })
                             .map(|pk| pk.manifest().id.clone())
+                            .or_else(|| {
+                                cached_extras
+                                    .iter()
+                                    .find(|(name, _, _, _)| name == v)
+                                    .map(|(_, id, _, _)| id.clone())
+                            })
                             .unwrap_or_default();
                         (index(1), local_id)
                     })
@@ -1640,6 +1706,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 let (ids, raw_ids): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
                 (rows, ids, raw_ids)
             });
+            extra_packs_cache.replace(cached_extras);
             sources.replace(rows);
             source_ids.replace(ids);
             entry_model_ids.replace(raw_ids);
@@ -2084,6 +2151,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         .into_iter()
                         .any(|m| name == m.title(Recognition::Dictation) || name == m.title(Recognition::File))
                         || Polish::ALL.into_iter().any(|m| name == m.label())
+                        || s.downloads.has_installed_extra_display_name(name)
                     {
                         return Some("local".to_owned());
                     }
@@ -2302,18 +2370,28 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 if s.prefs.with(|p| p.cloud_captions()) || s.cloud_only() {
                     return view();
                 }
-                let extra_ok = s.prefs.with(|p| {
+                let _ = s.downloads.extra_installed.get();
+                let text_engine_ready = s.available().text_engine;
+                let extra_selected = s.prefs.with(|p| {
                     p.selection
                         .extra_local_polish_for("字幕翻译")
-                        .and_then(packs::find_installed_extra_pack)
-                        .is_some_and(|e| {
-                            e.kind() == packs::ExtraPackKind::Polish
-                                && !e.is_legacy_polish()
-                                && e.mode(p) != crate::application::LocalModelMode::Off
+                        .map(|eid| {
+                            packs::find_installed_extra_pack(eid).is_some_and(|e| {
+                                e.kind() == packs::ExtraPackKind::Polish
+                                    && !e.is_legacy_polish()
+                                    && e.mode(p) != crate::application::LocalModelMode::Off
+                                    && text_engine_ready
+                            })
                         })
                 });
-                if extra_ok {
-                    return view();
+                if let Some(ok) = extra_selected {
+                    return if ok {
+                        view()
+                    } else {
+                        view()
+                            .pb(px(4.))
+                            .child(line("这个模型未安装或不可用，请重新选择。", 12., t.err))
+                    };
                 }
                 let model = s.prefs.with(|p| p.subtitle_model());
                 if s.available().local(model) != engine::Model::Current {
@@ -2481,6 +2559,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                 } else if SpeechModel::ALL.into_iter().any(|m| {
                                     item_name == m.title(Recognition::Dictation)
                                         || item_name == m.title(Recognition::File)
+                                }) || extra_packs_cache.with(|list| {
+                                    list.iter().any(|(name, _, k, _)| {
+                                        *k == packs::ExtraPackKind::Asr && name == item_name
+                                    })
                                 }) {
                                     (Some("免费"), false)
                                 } else {

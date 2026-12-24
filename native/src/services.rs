@@ -1032,6 +1032,8 @@ impl Preferences {
                             usage,
                             crate::engine::cloud::APPLE_SPEECH_MODEL_ID.to_owned(),
                         );
+                    } else {
+                        self.selection.extra_local_asr.remove(&usage);
                     }
                 }
                 let current = Polish::ALL
@@ -1090,6 +1092,8 @@ impl Preferences {
                         self.selection
                             .extra_local_polish
                             .insert(DICTATION_POLISH.into(), extra_id);
+                    } else {
+                        self.selection.extra_local_polish.remove(DICTATION_POLISH);
                     }
                 }
                 self.selection.caption_route = None;
@@ -1104,6 +1108,8 @@ impl Preferences {
                         self.selection
                             .extra_local_polish
                             .insert("字幕翻译".into(), extra_id);
+                    } else {
+                        self.selection.extra_local_polish.remove("字幕翻译");
                     }
                 }
                 for task in [
@@ -1141,6 +1147,8 @@ impl Preferences {
                         self.selection
                             .extra_local_polish
                             .insert(task.usage().into(), extra_id);
+                    } else {
+                        self.selection.extra_local_polish.remove(task.usage());
                     }
                 }
             }

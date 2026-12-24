@@ -301,22 +301,6 @@ pub(crate) fn mode_changed(pack: Package, next: LocalModelMode, release: bool) {
     WAKE.notify_one();
 }
 
-/// 同步释放单个本地模型包的常驻句柄与进程，避免卸载或更新替换权重时在 Windows 上触发文件占用失败。
-pub(crate) fn release_pack_blocking(pack: Package) {
-    match pack {
-        Package::Text(_) => TEXT.select(None),
-        _ => recognition::release_one(pack),
-    }
-    let id = pack.manifest().id.as_str();
-    if let Ok(mut ready) = READY.lock() {
-        ready.retain(|entry| entry != id);
-    }
-    if let Ok(mut queue) = RELEASE.lock() {
-        queue.push(pack);
-    }
-    WAKE.notify_one();
-}
-
 pub(crate) fn studio_opened() {
     STUDIO_OPEN.store(true, Ordering::Release);
     nsh_core::prelude::cleanup(|| STUDIO_OPEN.store(false, Ordering::Release));
@@ -1070,7 +1054,8 @@ pub(crate) fn watch(s: Studio) {
             }
             let pending_release = !plan.releases.is_empty()
                 || !RELEASE.lock().expect("释放队列锁").is_empty()
-                || !EXTRA_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                || !EXTRA_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                || !RELEASE_ACKS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             let busy = s.busy.try_get().flatten().is_some()
                 || s.downloads.try_any_active()
                 || s.plugins.busy.try_get() == Some(true);
@@ -1080,18 +1065,20 @@ pub(crate) fn watch(s: Studio) {
             let Some(installed) = s.installed.try_get() else {
                 break;
             };
+            // 先排空本次待释放队列与 ACK，再读取偏好和挂起表计算目标集合，消除 stale-ACK 竞态。
+            let ack_batch = std::mem::take(
+                &mut *RELEASE_ACKS.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            let builtin_releases = std::mem::take(&mut *RELEASE.lock().expect("释放队列锁"));
+            let extra_releases = std::mem::take(
+                &mut *EXTRA_RELEASE.lock().unwrap_or_else(|e| e.into_inner()),
+            );
             // 主窗口隐藏到托盘不驱逐 auto 驻留模型（对齐主分支 model_residency.rs）。
             let auto = true;
             let (prefs, mut wanted) = s
                 .prefs
                 .with_untracked(|p| (p.clone(), targets(p, installed, auto)));
             wanted.retain(|w| !is_pack_suspended(&w.manifest().id));
-            let ack_batch = std::mem::take(
-                &mut *RELEASE_ACKS.lock().unwrap_or_else(|e| e.into_inner()),
-            );
-            let extra_releases = std::mem::take(
-                &mut *EXTRA_RELEASE.lock().unwrap_or_else(|e| e.into_inner()),
-            );
             let mut extras = active_extra_packs(&prefs);
             extras.retain(|e| !is_pack_suspended(&e.manifest.id));
             let has_extra_polish = extras
@@ -1100,16 +1087,15 @@ pub(crate) fn watch(s: Studio) {
             let has_extra = !extras.is_empty()
                 || !extra_releases.is_empty()
                 || !extra_status_snapshot().is_empty();
+            plan.releases.extend(builtin_releases);
             if wanted.is_empty() && plan.selected.is_empty() && !has_extra {
-                RELEASE.lock().expect("释放队列锁").clear();
+                plan.releases.clear();
                 for tx in ack_batch {
                     let _ = tx.try_send(());
                 }
                 continue;
             }
             let prewarm = true;
-            plan.releases
-                .append(&mut RELEASE.lock().expect("释放队列锁"));
             let (status_tx, mut status_rx) =
                 tokio::sync::mpsc::unbounded_channel::<Vec<(Package, Status)>>();
             let work = nsh_core::element::blocking(move || {

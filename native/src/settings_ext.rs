@@ -2094,6 +2094,9 @@ pub(crate) fn format_diagnostic_summary(
     asr_stat: Option<&crate::engine::LocalAsrLoadStat>,
 ) -> String {
     let asr_route = match prefs.online_asr(application::Recognition::Dictation) {
+        Ok(Some(m)) if crate::engine::cloud::is_apple_speech_id(&m.id) => {
+            format!("{} (local)", m.id)
+        }
         Ok(Some(m)) => format!("{} (cloud)", m.id),
         Ok(None) => {
             if let Some(extra_id) = prefs
@@ -4250,11 +4253,38 @@ pub fn update_dialog_title(s: Studio) -> String {
     }
 }
 
+fn close_update_dialog_if_empty(s: Studio) {
+    let snap = s.update_check.get_untracked();
+    let installed = s.installed.get_untracked();
+    let has_any = s.prefs.with_untracked(|p| {
+        let has_app = snap.available.as_ref().is_some_and(|r| {
+            p.updater.ignored_app_version != r.version
+                || snap.downloading
+                || snap.ready_path.is_some()
+        });
+        let has_models = !s.downloads.visible_updates(p, installed).is_empty()
+            || !s.downloads.visible_extra_updates(p).is_empty();
+        let has_plugins = !s.plugins.available_updates(p).is_empty();
+        has_app || has_models || has_plugins
+    });
+    if !has_any && s.modal.get_untracked() == Some(UPDATE_DIALOG) {
+        s.modal.set(None);
+    } else {
+        // 忽略部分条目后弹窗仍保留时，同步将剩余更新组合签名标为已阅，防止关窗后浮卡立刻再弹。
+        dismiss_current_update_signature(s);
+    }
+}
+
 pub fn update_dialog(s: Studio) -> View {
     let t = theme();
     let version = app_version();
     let close = move || s.modal.set(None);
-    dismiss_current_update_signature(s);
+    effect(move || {
+        let _ = s.update_check.get();
+        let _ = s.installed.get();
+        let _ = s.downloads.extra_installed.get();
+        dismiss_current_update_signature(s);
+    });
     view().child(dynamic(move || {
         let snap = s.update_check.get();
         let installed = s.installed.get();
@@ -4455,6 +4485,7 @@ pub fn update_dialog(s: Studio) -> View {
                     v.child(secondary("忽略此版本", move || {
                         let ver = ver_ignore.clone();
                         s.prefs.update(|p| p.updater.ignored_app_version = ver);
+                        close_update_dialog_if_empty(s);
                     }))
                 })
                 .when_some(
@@ -4647,10 +4678,7 @@ pub fn update_dialog(s: Studio) -> View {
                                     .child(secondary("取消", move || {
                                         s.downloads.cancel_queued(pack)
                                     }))
-                            } else if {
-                                let partial = s.prefs.with_untracked(|p| pack.partial_bytes(p));
-                                partial > 0
-                            } {
+                            } else if pack.partial_bytes_for_version(&next_ver) > 0 {
                                 view()
                                     .flex_row()
                                     .items_center()
@@ -4672,6 +4700,7 @@ pub fn update_dialog(s: Studio) -> View {
                                         s.prefs.update(|p| {
                                             p.ignored_model_updates.insert(id, v);
                                         });
+                                        close_update_dialog_if_empty(s);
                                     }))
                                     .child(button("更新", true, move || {
                                         s.downloads.update_pack(pack, upd_for_btn.clone())
@@ -4707,7 +4736,7 @@ pub fn update_dialog(s: Studio) -> View {
                             .text_color(rgb(t.muted)),
                         );
                 } else {
-                    let partial = s.prefs.with_untracked(|p| pack.partial_bytes(p));
+                    let partial = pack.partial_bytes_for_version(&next_ver);
                     if partial > 0 {
                         let denom = size_bytes.max(pack.size());
                         let paused_txt = if denom > 0 {
@@ -4823,6 +4852,7 @@ pub fn update_dialog(s: Studio) -> View {
                                         s.prefs.update(|p| {
                                             p.ignored_model_updates.insert(id, v);
                                         });
+                                        close_update_dialog_if_empty(s);
                                     }))
                                     .child(button("更新", true, move || {
                                         s.downloads
@@ -4994,6 +5024,7 @@ pub fn update_dialog(s: Studio) -> View {
                                             s.prefs.update(|p| {
                                                 p.ignored_plugin_updates.insert(id, v);
                                             });
+                                            close_update_dialog_if_empty(s);
                                         }))
                                         .child(
                                             button("更新", true, move || {
