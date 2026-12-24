@@ -257,7 +257,7 @@ fn report_view(data: &pointer_probe::ProbeReport) -> View {
             view()
                 .max_w(relative(0.72))
                 .child(line(value.clone(), 13., t.fg).truncate())
-                .tooltip(line(value, 12., t.fg)),
+                .tooltip(tip(value)),
         )
     };
     let mut body = view().flex_col().child(line(
@@ -651,11 +651,7 @@ pub fn page(s: Studio) -> View {
                     }
                 }),
             )
-            .tooltip(line(
-                "开始后有 3 秒切换软件。测试期间读取鼠标指向的控件，并在本机识别控件附近的文字。切换页面也会在后台继续采集，结束后写入 dev-traces。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("开始后有 3 秒切换软件。测试期间读取鼠标指向的控件，并在本机识别控件附近的文字。切换页面也会在后台继续采集，结束后写入 dev-traces。")),
         )
         .child(dynamic(move || {
             let _ = rev.get();

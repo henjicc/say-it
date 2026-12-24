@@ -3589,11 +3589,7 @@ pub fn data_root_section(s: Studio) -> View {
                                 },
                             )),
                     )
-                    .tooltip(line(
-                        "测试版模型包、历史记录、插件包、提示音、录音、日志与 MCP 配置保存在独立文件夹中，与正式版完全隔离；本地偏好设置与加密凭据留在测试版默认私有目录。",
-                        12.,
-                        t.fg,
-                    )),
+                    .tooltip(tip("测试版模型包、历史记录、插件包、提示音、录音、日志与 MCP 配置保存在独立文件夹中，与正式版完全隔离；本地偏好设置与加密凭据留在测试版默认私有目录。")),
                 )
                 .child(dynamic(move || {
                     let st = status.get();
@@ -3699,11 +3695,7 @@ pub fn glass_section(s: Studio) -> View {
                 move || s.prefs.with(|p| p.orb.glass_enabled),
                 move || s.prefs.update(|p| p.orb.glass_enabled = !p.orb.glass_enabled),
             )
-            .tooltip(line(
-                "开启后，主窗口与原生悬浮窗将应用系统级毛玻璃材质与边框强度参数。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("开启后，主窗口与原生悬浮窗将应用系统级毛玻璃材质与边框强度参数。")),
         )
         .child(when(
             move || s.prefs.with(|p| p.orb.glass_enabled),
@@ -3859,11 +3851,7 @@ pub fn mcp_section(s: Studio) -> View {
                         || s.resetting.get()
                 }),
             )
-            .tooltip(line(
-                "在测试版隔离数据目录中写入 MCP 开关配置与客户端连接片段，供外部 AI 通过本地 stdio 提交「个性设定」提案，不访问正式版数据。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("在测试版隔离数据目录中写入 MCP 开关配置与客户端连接片段，供外部 AI 通过本地 stdio 提交「个性设定」提案，不访问正式版数据。")),
         )
         .child(dynamic(move || {
             let st = status.get();
@@ -3915,11 +3903,7 @@ pub fn mcp_section(s: Studio) -> View {
                                 ))
                                 .child(line("复制配置 JSON", 12.5, t.fg)),
                             )
-                            .tooltip(line(
-                                "复制到 Claude Desktop、Cursor、Antigravity 或 Claude Code 的 mcpServers 配置中即可连接。",
-                                12.,
-                                t.fg,
-                            )),
+                            .tooltip(tip("复制到 Claude Desktop、Cursor、Antigravity 或 Claude Code 的 mcpServers 配置中即可连接。")),
                         )
                         .child(
                             row(
@@ -3945,11 +3929,7 @@ pub fn mcp_section(s: Studio) -> View {
                                 .child(glyph(icon_path(Page::Assistant), t.muted, 13.))
                                 .child(line("复制提示词", 12.5, t.fg)),
                             )
-                            .tooltip(line(
-                                "连上后把这段提示词发给外部 AI，它会自动分析你的历史听写并生成个性设定建议。",
-                                12.,
-                                t.fg,
-                            )),
+                            .tooltip(tip("连上后把这段提示词发给外部 AI，它会自动分析你的历史听写并生成个性设定建议。")),
                         ),
                     -4.,
                     true,
@@ -4150,15 +4130,11 @@ pub fn update_section(s: Studio) -> View {
                         || s.update_check.with(|u| u.checking || u.downloading)
                 }),
             )
-            .tooltip(line(
-                if NSH_UPDATER_INSTALL_SUPPORTED {
+            .tooltip(tip(if NSH_UPDATER_INSTALL_SUPPORTED {
                     "选择稳定版或测试版更新通道；原生测试版独立校验资产归属，绝不会误装正式版安装包。"
                 } else {
                     "原生测试版当前锁定测试通道（软件本体独立通道筹备中，绝不会误拉或覆盖正式版）。"
-                },
-                12.,
-                t.fg,
-            )),
+                })),
         )
         .child(
             row(
@@ -4172,11 +4148,7 @@ pub fn update_section(s: Studio) -> View {
                     },
                 ),
             )
-            .tooltip(line(
-                "启动后自动检查本地模型、官方插件及可用更新。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("启动后自动检查本地模型、官方插件及可用更新。")),
         )
 }
 
@@ -5118,17 +5090,12 @@ fn level_bar_row(level: Signal<f32>) -> View {
 }
 
 pub fn silence_section(s: Studio, level: Signal<f32>, subtitle_level: Signal<f32>) -> View {
-    let t = theme();
     view()
         .child(
             group("静音断流")
                 .pt(px(26.))
                 .pb(px(4.))
-                .tooltip(line(
-                    "开启后，有声音时才向云端流式识别上传音频；持续安静达到设定时间后会暂停上传，再次有声音时自动恢复。本地识别模型不断开。",
-                    12.,
-                    t.fg,
-                )),
+                .tooltip(tip("开启后，有声音时才向云端流式识别上传音频；持续安静达到设定时间后会暂停上传，再次有声音时自动恢复。本地识别模型不断开。")),
         )
         .child(toggle(
             "语音输入",
@@ -5287,11 +5254,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                     },
                                 ),
                             )
-                            .tooltip(line(
-                                "默认关闭；开启后记录输入文本，30 分钟后自动关闭，重启不会恢复。",
-                                12.,
-                                t.fg,
-                            )),
+                            .tooltip(tip("默认关闭；开启后记录输入文本，30 分钟后自动关闭，重启不会恢复。")),
                         )
                         .child(dynamic(move || {
                             if let Some(secs) = remaining_secs() {
@@ -5349,11 +5312,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                             copy_diagnostic_summary(s, None);
                         }),
                     )
-                    .tooltip(line(
-                        "复制不含隐私的软硬件配置与本地模型耗时摘要，适合直接粘贴到 GitHub Issue 或邮件。",
-                        12.,
-                        t.fg,
-                    )),
+                    .tooltip(tip("复制不含隐私的软硬件配置与本地模型耗时摘要，适合直接粘贴到 GitHub Issue 或邮件。")),
                 )
                 .child(
                     view()
@@ -5384,11 +5343,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                         );
                                     })),
                             )
-                            .tooltip(line(
-                                "默认仅包含版本、平台、不含隐私的设置和运行日志，不包含历史记录、密钥、音频或截图。",
-                                12.,
-                                t.fg,
-                            )),
+                            .tooltip(tip("默认仅包含版本、平台、不含隐私的设置和运行日志，不包含历史记录、密钥、音频或截图。")),
                         )
                         .child(when(
                             move || include_content.get(),
@@ -5417,11 +5372,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                 s.ctx_debug_open.set(true);
                             }),
                         )
-                        .tooltip(line(
-                            "打开独立置顶的当前软件上下文调试窗，实时抓拍前台软件的 UIA / OCR 识别结果。",
-                            12.,
-                            t.fg,
-                        )),
+                        .tooltip(tip("打开独立置顶的当前软件上下文调试窗，实时抓拍前台软件的 UIA / OCR 识别结果。")),
                     )
                     .child(dynamic(move || {
                         let busy = s.busy.get();
@@ -5917,12 +5868,13 @@ pub(crate) fn context_debug_window(s: Studio) -> AnyElement {
                                                                 .border_1()
                                                                 .border_color(rgb(wt.accent))
                                                         })
-                                                        .tooltip(
+                                                        .tooltip(tooltip_box(
                                                             text(tip_str)
                                                                 .font_family(MONO_FONT)
                                                                 .text_size(px(11.5))
+                                                                .line_height(nsh_core::LineHeight::Multiple(1.45))
                                                                 .text_color(rgb(wt.fg)),
-                                                        )
+                                                        ))
                                                 },
                                             )),
                                     );

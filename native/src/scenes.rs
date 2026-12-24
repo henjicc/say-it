@@ -20,7 +20,7 @@ pub fn levels(s: Studio) -> View {
     let t = theme();
     view().pt(px(17.)).child(view().flex_row().items_center().justify_between()
         .child(line("整理程度",12.,t.muted).font_weight(FontWeight::MEDIUM)
-            .tooltip(line("按前台软件自动匹配场景。轻：保留原话，只加标点和去语气词。中：去掉口头禅和改口。高：重组语序，多件事分点。",12.,t.fg)))
+            .tooltip(tip("按前台软件自动匹配场景。轻：保留原话，只加标点和去语气词。中：去掉口头禅和改口。高：重组语序，多件事分点。")))
         .child(button("编辑软件名单",false,move||s.modal.set(Some(DIALOG)))))
     .children(Group::ALL.map(|group|level_row(s,group.name(),Some(group))))
 }
@@ -56,11 +56,7 @@ fn level_row(s: Studio, label: &str, group: Option<Group>) -> View {
         .w(px(188.))
         .max_w(relative(0.72)),
     )
-    .tooltip(line(
-        "轻度去语气词、加标点，中度去口头禅和改口，高度重组语序、分点。",
-        12.,
-        theme().fg,
-    ))
+    .tooltip(tip("轻度去语气词、加标点，中度去口头禅和改口，高度重组语序、分点。"))
 }
 
 #[derive(Clone, Copy)]
@@ -223,6 +219,7 @@ impl Editor {
                         .rounded(px(6.))
                         .border_color(rgb(t.edge))
                         .bg(t.overlay_bg())
+                        .when(t.glass, |v| v.backdrop_blur(px(12.)))
                         .children(Group::ALL.map(|g| {
                             let id = key.clone();
                             action(g.name(), move || self.assign(&id, g))
@@ -263,7 +260,7 @@ impl Editor {
             .border_1()
             .border_color(rgb(t.line))
             .bg(t.surface_bg())
-            .tooltip(line(&key, 12., t.fg))
+            .tooltip(tip(&key))
             .transition_colors()
             .duration(duration(140.))
             .hover(move |v| v.border_color(rgb(t.edge)))

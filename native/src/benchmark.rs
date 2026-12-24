@@ -623,18 +623,10 @@ impl Panel {
                         282.,
                         self.effort,
                     )
-                    .tooltip(line(
-                        "仅用于本次测速，所选模型须支持相应的思考程度。",
-                        12.,
-                        theme().fg,
-                    )),
+                    .tooltip(tip("仅用于本次测速，所选模型须支持相应的思考程度。")),
                 )
                 .child(
-                    options("轮数", &["1", "3", "5"], 186., self.rounds).tooltip(line(
-                        "每个模型重复测几次，结果取中位数。",
-                        12.,
-                        theme().fg,
-                    )),
+                    options("轮数", &["1", "3", "5"], 186., self.rounds).tooltip(tip("每个模型重复测几次，结果取中位数。")),
                 );
         }
         form = form.child(settings);

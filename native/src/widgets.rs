@@ -350,6 +350,26 @@ pub fn line(label: impl Into<String>, font: f32, color: u32) -> Text {
     let translated = crate::i18n::t(&raw).into_owned();
     raw_line(translated, font, color)
 }
+/// 统一悬停提示卡片（对齐主分支 `.ui-tooltip`：不透明浮层底、1px 边框、投影、12×10 内边距与 360px 宽限）。
+pub fn tooltip_box(content: impl IntoElement) -> View {
+    let t = theme();
+    view()
+        .max_w(px(360.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(t.edge))
+        .bg(rgb(t.overlay))
+        .shadow(menu_shadow())
+        .child(content)
+}
+pub fn tip(label: impl Into<String>) -> View {
+    tooltip_box(line(label, 12., theme().fg).font_weight(FontWeight::NORMAL))
+}
+pub fn tip_raw(label: impl Into<String>) -> View {
+    tooltip_box(raw_line(label, 12., theme().fg).font_weight(FontWeight::NORMAL))
+}
 pub fn heading(label: &str) -> Text {
     line(label, 18., theme().fg).font_weight(FontWeight::SEMIBOLD)
 }
@@ -607,7 +627,7 @@ pub fn danger_icon_button(
     let active_bg = blend(t.bg, REC, 22);
     let hovered = signal(false);
     action(label, f)
-        .tooltip(line(label, 12., t.fg))
+        .tooltip(tip(label))
         .px(px(0.))
         .w(px(30.))
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
@@ -746,6 +766,7 @@ pub fn confirm_modal_overlay(
                 .border_1()
                 .border_color(rgb(t.edge))
                 .bg(t.overlay_bg())
+                .when(t.glass, |v| v.backdrop_blur(px(12.)))
                 .shadow(menu_shadow())
                 .role(AccessibilityRole::AlertDialog)
                 .label(crate::i18n::t(title).into_owned())
@@ -776,7 +797,7 @@ pub fn confirm_modal_overlay(
 
 pub fn tool(label: &str, path: &str, f: impl Fn() + 'static) -> View {
     action(label, f)
-        .tooltip(line(label, 12., theme().fg))
+        .tooltip(tip(label))
         .px(px(0.))
         .w(px(30.))
         .child(glyph(path, theme().muted, 16.))
@@ -834,7 +855,7 @@ fn copy_action(
                 )
             }));
     }
-    face.tooltip(line("复制", 12., t.fg))
+    face.tooltip(tip("复制"))
         .px(px(0.))
         .w(px(if is_desktop() { 30. } else { 44. }))
         .child(dynamic(move || {
@@ -874,7 +895,7 @@ pub fn value(label: &str, chevron: &str, f: impl Fn() + 'static) -> View {
         .mr(px(-6.))
         .gap(px(6.))
         .max_w(relative(0.68))
-        .tooltip(line(label, 12., t.fg))
+        .tooltip(tip(label))
         .hover(move |v| v.bg(t.surface_bg()))
         .child(line(label, 13., t.muted).min_w(px(0.)).truncate())
         .child(glyph(chevron, t.muted, 14.))
@@ -1119,7 +1140,7 @@ fn segment_strip(
                     let keyboard = set.clone();
                     action(name, move || change(i))
                         .when_some(mode_hints.map(|h| h[i]), |v, hint| {
-                            v.tooltip(line(hint, 12., t.fg))
+                            v.tooltip(tip(hint))
                         })
                         .element_ref(&refs[i])
                         .focusable(move || selected.get() == i)

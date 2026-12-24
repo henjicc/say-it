@@ -54,7 +54,7 @@ pub fn menu(s:Studio, shown:Signal<bool>, trigger:View, above:bool, width:f32, b
             if shown.get(){let _=phase.timing(1.,duration(150.),Easing::Bezier(0.22,1.,0.36,1.));}
             else {let _=phase.timing(0.,duration(125.),Easing::Bezier(0.4,0.,1.,1.));}
         });
-        let panel=view().p(px(4.)).bg(t.overlay_bg()).border_1().border_color(rgb(t.edge)).rounded(px(8.)).shadow(menu_shadow())
+        let panel=view().p(px(4.)).bg(t.overlay_bg()).when(t.glass, |v| v.backdrop_blur(px(12.))).border_1().border_color(rgb(t.edge)).rounded(px(8.)).shadow(menu_shadow())
             .bind_opacity(&phase).child(body());
         overlay().anchor(&anchor).align(Align::End).placement(if above{Placement::Top}else{Placement::Bottom})
             .offset(px(6.)).margin(px(8.)).w(px(width)).closing(move||!shown.get())
@@ -155,7 +155,7 @@ impl Timeline {
                 .border_color(rgb(t.line))
                 .px(px(8.))
                 .py(px(4.))
-                .tooltip(line(hint, 12., t.fg))
+                .tooltip(tip(hint))
                 .child(
                     nsh_core::prelude::text(move || {
                         format!(
@@ -243,11 +243,7 @@ impl Timeline {
                     .border_color(rgb(t.line))
                     .px(px(8.))
                     .py(px(4.))
-                    .tooltip(line(
-                        "把短暂的字幕空白接起来：前一句延长到后一句开始，避免字幕忽隐忽现。",
-                        12.,
-                        t.fg,
-                    ))
+                    .tooltip(tip("把短暂的字幕空白接起来：前一句延长到后一句开始，避免字幕忽隐忽现。"))
                     .child(line("间隙 ≤", 11., t.subtle))
                     .child(
                         editor(
@@ -1002,11 +998,7 @@ impl Timeline {
                                     .bg(rgb(blend(t.bg, t.warn, 14)))
                                     .px(px(5.))
                                     .py(px(1.))
-                                    .tooltip(line(
-                                        "该句音频匹配度较低或来自插值估算，请核对时间轴与文稿",
-                                        12.,
-                                        t.fg,
-                                    ))
+                                    .tooltip(tip("该句音频匹配度较低或来自插值估算，请核对时间轴与文稿"))
                                     .child(line(lbl, 10.5, t.warn)),
                             )
                         })
@@ -1018,11 +1010,7 @@ impl Timeline {
                                     .bg(rgb(t.soft))
                                     .px(px(5.))
                                     .py(px(1.))
-                                    .tooltip(line(
-                                        "该句未在文稿中匹配到，已按语音识别结果补入",
-                                        12.,
-                                        t.fg,
-                                    ))
+                                    .tooltip(tip("该句未在文稿中匹配到，已按语音识别结果补入"))
                                     .child(line("识别", 10.5, t.accent)),
                             )
                         }),
@@ -1274,11 +1262,7 @@ impl Timeline {
                                                     .h(px(22.))
                                                     .bg(rgb(t.well))
                                                     .rounded(px(4.))
-                                                    .tooltip(line(
-                                                        "点击调整起止时间或跳转到播放位置",
-                                                        12.,
-                                                        t.fg,
-                                                    ))
+                                                    .tooltip(tip("点击调整起止时间或跳转到播放位置"))
                                                     .child(line(
                                                         format!(
                                                             "{} – {}",
@@ -1411,11 +1395,7 @@ impl Timeline {
                                                                     )))
                                                                     .px(px(5.))
                                                                     .py(px(1.))
-                                                                    .tooltip(line(
-                                                                        "该句音频匹配度较低或来自插值估算，请核对时间轴与文稿",
-                                                                        12.,
-                                                                        t.fg,
-                                                                    ))
+                                                                    .tooltip(tip("该句音频匹配度较低或来自插值估算，请核对时间轴与文稿"))
                                                                     .child(line(lbl, 10.5, t.warn)),
                                                             )
                                                         })
@@ -1427,11 +1407,7 @@ impl Timeline {
                                                                     .bg(rgb(t.soft))
                                                                     .px(px(5.))
                                                                     .py(px(1.))
-                                                                    .tooltip(line(
-                                                                        "该句未在文稿中匹配到，已按语音识别结果补入",
-                                                                        12.,
-                                                                        t.fg,
-                                                                    ))
+                                                                    .tooltip(tip("该句未在文稿中匹配到，已按语音识别结果补入"))
                                                                     .child(line(
                                                                         "识别",
                                                                         10.5,

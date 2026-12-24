@@ -99,7 +99,7 @@ pub fn panel(s: Studio, pro: bool) -> View {
                     },
                 ),
             )
-            .tooltip(line("登录系统后自动运行本程序。", 12., t.fg)),
+            .tooltip(tip("登录系统后自动运行本程序。")),
         )
         .child(dynamic(move || {
             let on = enabled.get();
@@ -116,11 +116,7 @@ pub fn panel(s: Studio, pro: bool) -> View {
                 .disabled(!on),
             )
             .opacity(if on { 1_f32 } else { 0.6 })
-            .tooltip(line(
-                "仅开机自启时生效：启动后不弹出窗口，直接驻留托盘。",
-                12.,
-                t.fg,
-            ))
+            .tooltip(tip("仅开机自启时生效：启动后不弹出窗口，直接驻留托盘。"))
         }))
         .child(dynamic(move || {
             if error.get().is_empty() {

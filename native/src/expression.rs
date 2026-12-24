@@ -311,11 +311,7 @@ pub(super) fn panel(s: Studio) -> View {
                         profile.draft.set(String::new());
                     }
                 })
-                .tooltip(line(
-                    "确认后将作为表达偏好注入智能润色，清空历史或学习记忆时会一并清除。",
-                    12.,
-                    t.fg,
-                )),
+                .tooltip(tip("确认后将作为表达偏好注入智能润色，清空历史或学习记忆时会一并清除。")),
             )
     });
     let generate = dynamic(move || {

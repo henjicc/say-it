@@ -526,7 +526,7 @@ pub fn panel(s: Studio, pro: bool) -> View {
         .child(group(if pro {"麦克风"} else {"输入设备"}).pt(px(if pro {4.} else {26.})).pb(px(10.)))
         .child(dropdown(s,Picker::Microphone))
         .child(input_meter(s, Some(rms)))
-        .child(dropdown(s,Picker::MicHold).tooltip(line("语音输入结束后保持麦克风待命并保留短暂预录缓冲，避免下次按下快捷键开头吞字。",12.,theme().fg)))
+        .child(dropdown(s,Picker::MicHold).tooltip(tip("语音输入结束后保持麦克风待命并保留短暂预录缓冲，避免下次按下快捷键开头吞字。")))
         .child(dynamic(move|| {
             if s.prefs.with(|p|p.mic_hold==MicHold::Always){view().child(line("一直保持时，系统会持续显示麦克风使用状态；使用蓝牙耳机时可能停留在通话模式并降低播放音质。",12.,theme().muted))}else{view()}
         }))
@@ -599,11 +599,7 @@ pub fn sound(s: Studio, pro: bool) -> View {
             if !pro && s.width.get() < 470. {
                 view().child(line("当前音色", 13.5, t.fg)).child(buttons)
             } else if pro {
-                row("提示音", buttons).tooltip(line(
-                    "开始和结束听写时播放轻提示音。",
-                    12.,
-                    t.fg,
-                ))
+                row("提示音", buttons).tooltip(tip("开始和结束听写时播放轻提示音。"))
             } else {
                 row("当前音色", buttons)
             }
@@ -615,11 +611,7 @@ pub fn sound(s: Studio, pro: bool) -> View {
                     move || hold.get(),
                     move || s.prefs.update(|p| p.cues.hold = !p.cues.hold),
                 )
-                .tooltip(line(
-                    "保持音频设备活跃，减少蓝牙或 USB 耳机首次发声延迟或吞字。",
-                    12.,
-                    t.fg,
-                )),
+                .tooltip(tip("保持音频设备活跃，减少蓝牙或 USB 耳机首次发声延迟或吞字。")),
             )
             .child(
                 dropdown(s, Picker::CueHold)
@@ -667,7 +659,7 @@ pub fn picker(s: Studio) -> View {
                     view().flex_1().min_w(px(0.)).px(px(8.)).child(
                         line(name, 13., t.fg)
                             .truncate()
-                            .tooltip(line(name, 12., t.fg)),
+                            .tooltip(tip(name)),
                     ),
                 )
                 .children([0, 1].map(move |slot| {

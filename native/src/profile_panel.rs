@@ -644,6 +644,7 @@ fn dual_column_model_select(
                         .border_1()
                         .border_color(rgb(t.edge))
                         .bg(t.overlay_bg())
+                        .when(t.glass, |v| v.backdrop_blur(px(12.)))
                         .shadow(menu_shadow())
                         .flex_col()
                         .on_layout(move |_: &Bounds<Points>| {
@@ -1010,7 +1011,7 @@ fn dual_column_model_select(
                                                         selected: is_sel,
                                                         ..Default::default()
                                                     })
-                                                    .tooltip(line(&item_label, 12., t.fg))
+                                                    .tooltip(tip(&item_label))
                                                     .h(px(34.))
                                                     .w_full()
                                                     .px(px(12.))
@@ -1318,6 +1319,7 @@ pub(crate) fn popup_select(
                         .border_1()
                         .border_color(rgb(t.edge))
                         .bg(t.overlay_bg())
+                        .when(t.glass, |v| v.backdrop_blur(px(12.)))
                         .shadow(menu_shadow())
                         .p(px(4.))
                         .child(
@@ -1585,6 +1587,7 @@ pub fn header_actions(s: Studio) -> View {
                                 .border_1()
                                 .border_color(rgb(t.edge))
                                 .bg(t.overlay_bg())
+                                .when(t.glass, |v| v.backdrop_blur(px(12.)))
                                 .shadow(menu_shadow())
                                 .p(px(4.))
                                 .children(PRESETS.into_iter().enumerate().map(move |(idx, preset)| {
@@ -2139,11 +2142,7 @@ fn profile_item(
                                             .gap(px(6.))
                                             .child(
                                                 line("按前台软件自动生效", 13., t.fg)
-                                                    .tooltip(line(
-                                                        "可添加多个进程名（大小写不敏感）；列表自上而下匹配第一条启用的方案。",
-                                                        12.,
-                                                        t.fg,
-                                                    )),
+                                                    .tooltip(tip("可添加多个进程名（大小写不敏感）；列表自上而下匹配第一条启用的方案。")),
                                             )
                                             .child(
                                                 view()
@@ -2452,11 +2451,7 @@ fn profile_item(
                                                             },
                                                         )),
                                                 )
-                                                .tooltip(line(
-                                                    "绑定后按该快捷键会直接触发本方案，优先级高于前台软件匹配。可与软件匹配同时启用。",
-                                                    12.,
-                                                    t.fg,
-                                                )),
+                                                .tooltip(tip("绑定后按该快捷键会直接触发本方案，优先级高于前台软件匹配。可与软件匹配同时启用。")),
                                             )
                                             .child(when(
                                                 move || {
@@ -2947,11 +2942,7 @@ fn profile_item(
                                                 },
                                             ),
                                         )
-                                        .tooltip(line(
-                                            "私密场景建议设为关闭；本地润色时可按方案开启读屏，在线润色仍遵守全局在线读屏授权与敏感密码框保护。",
-                                            12.,
-                                            t.fg,
-                                        )),
+                                        .tooltip(tip("私密场景建议设为关闭；本地润色时可按方案开启读屏，在线润色仍遵守全局在线读屏授权与敏感密码框保护。")),
                                     )
                                     .child(when(
                                         move || {
@@ -2980,13 +2971,9 @@ fn profile_item(
                                             .py(px(6.))
                                             .child(
                                                 line("补充背景与术语说明", 13., t.fg).tooltip(
-                                                    line(
-                                                        format!(
-                                                            "可选短文本（最多 {MAX_PROFILE_CONTEXT_NOTE_CHARS} 字），自动拼入本次上下文供模型参考。"
-                                                        ),
-                                                        12.,
-                                                        t.fg,
-                                                    ),
+                                                    tip(format!(
+                                                        "可选短文本（最多 {MAX_PROFILE_CONTEXT_NOTE_CHARS} 字），自动拼入本次上下文供模型参考。"
+                                                    )),
                                                 ),
                                             )
                                             .child(

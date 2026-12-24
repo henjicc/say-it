@@ -2745,7 +2745,7 @@ fn collect(s: Studio) -> View {
                 },
             )
             .disabled(move || s.busy.get().is_some())
-            .tooltip(line(hint, 12., t.fg).max_w(px(280.))),
+            .tooltip(tip(hint).max_w(px(280.))),
         );
     }
     let dir_display = if s.preview {

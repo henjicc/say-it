@@ -441,7 +441,7 @@ fn model_row(
                 .child(
                     line(&m.label, 13.5, t.fg)
                         .truncate()
-                        .tooltip(line(&m.label, 13., t.fg)),
+                        .tooltip(tip(&m.label)),
                 )
                 .when(m.label != m.id, |v| {
                     v.child(
@@ -811,6 +811,7 @@ pub(crate) fn thinking_picker(
                         .border_1()
                         .border_color(rgb(t.edge))
                         .bg(t.overlay_bg())
+                        .when(t.glass, |v| v.backdrop_blur(px(12.)))
                         .shadow(menu_shadow())
                         .p(px(4.))
                         .children(list.into_iter().enumerate().map(move |(idx, (val, lbl))| {
@@ -1275,7 +1276,7 @@ fn llm_group(
                             .child(
                                 line(&label_title, 13.5, t.fg)
                                     .truncate()
-                                    .tooltip(line(&entry.id, 12., t.fg)),
+                                    .tooltip(tip(&entry.id)),
                             )
                             .when(user_added, |v| v.child(line("手动", 11.5, t.faint)))
                             .when(
@@ -2220,7 +2221,7 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                                 line(&runtime_summary, 12., t.muted)
                                     .max_w(px(240.))
                                     .truncate()
-                                    .tooltip(line(&runtime_summary, 12., t.fg)),
+                                    .tooltip(tip(&runtime_summary)),
                             )
                             .when(snap.supports_image, |v| {
                                 v.child(
@@ -2261,11 +2262,7 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                         })
                         .disabled(move || s.mode_locked()),
                     )
-                    .tooltip(line(
-                        "开启后保持 Agent 进程热驻留以降低首次响应延迟；关闭则在空闲后自动退出释放内存。",
-                        12.,
-                        t.fg,
-                    )),
+                    .tooltip(tip("开启后保持 Agent 进程热驻留以降低首次响应延迟；关闭则在空闲后自动退出释放内存。")),
                 )
                 .when(!simple, |v| {
                     v.child(
@@ -2309,11 +2306,7 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                                                 .on_blur(persist_advanced)
                                                 .on_submit(move |_: &str| persist_advanced()),
                                             )
-                                            .tooltip(line(
-                                                "留空则自动探测官方 CLI / 适配器；仅在需要指定路径时填写。",
-                                                12.,
-                                                t.fg,
-                                            )),
+                                            .tooltip(tip("留空则自动探测官方 CLI / 适配器；仅在需要指定路径时填写。")),
                                         )
                                         .child(row(
                                             "启动参数",
@@ -2645,7 +2638,7 @@ pub fn custom_panel(s: Studio, simple: bool) -> View {
                                             .child(
                                                 line(&m.label, 13.5, t.fg)
                                                     .truncate()
-                                                    .tooltip(line(&m.label, 13., t.fg)),
+                                                    .tooltip(tip(&m.label)),
                                             )
                                             .when(m.label != m.id, |v| {
                                                 v.child(
@@ -3305,11 +3298,7 @@ fn advanced(s: Studio) -> View {
                                     ),
                                 ),
                             )
-                            .tooltip(line(
-                                "勾选主要使用的语种可提升识别准确度；不选则自动检测。",
-                                12.,
-                                t.fg,
-                            )),
+                            .tooltip(tip("勾选主要使用的语种可提升识别准确度；不选则自动检测。")),
                         )
                         .child(
                             toggle("语义断句", semantic, move || {
@@ -3318,11 +3307,7 @@ fn advanced(s: Studio) -> View {
                                         !p.bailian.semantic_punctuation_enabled
                                 })
                             })
-                            .tooltip(line(
-                                "开启后由语义模型判断断句，更自然但会略增延迟；关闭则按静音时长切句。",
-                                12.,
-                                t.fg,
-                            )),
+                            .tooltip(tip("开启后由语义模型判断断句，更自然但会略增延迟；关闭则按静音时长切句。")),
                         )
                         .child(
                             panels::slider(
@@ -3342,11 +3327,7 @@ fn advanced(s: Studio) -> View {
                                 1,
                                 |v| format!("{v} ms"),
                             )
-                            .tooltip(line(
-                                "静音超过此时长后自动断句（200～6000 ms，默认 1300 ms）。",
-                                12.,
-                                t.fg,
-                            )),
+                            .tooltip(tip("静音超过此时长后自动断句（200～6000 ms，默认 1300 ms）。")),
                         )
                         .child(
                             row(
@@ -3365,11 +3346,7 @@ fn advanced(s: Studio) -> View {
                                 )
                                 .disabled(semantic),
                             )
-                            .tooltip(line(
-                                "防止静音判停过早切断长句；仅关闭语义断句时生效。",
-                                12.,
-                                t.fg,
-                            ))
+                            .tooltip(tip("防止静音判停过早切断长句；仅关闭语义断句时生效。"))
                             .opacity(move || if semantic() { 0.5_f32 } else { 1. }),
                         )
                         .child(
@@ -3381,11 +3358,7 @@ fn advanced(s: Studio) -> View {
                                         .update(|p| p.bailian.heartbeat = !p.bailian.heartbeat)
                                 },
                             )
-                            .tooltip(line(
-                                "长时间无声时保持连接不断开，避免重复重连（可能持续计费）。",
-                                12.,
-                                t.fg,
-                            )),
+                            .tooltip(tip("长时间无声时保持连接不断开，避免重复重连（可能持续计费）。")),
                         )
                         .child(
                             row(
@@ -3400,11 +3373,7 @@ fn advanced(s: Studio) -> View {
                                 .w(px(128.))
                                 .on_blur(apply),
                             )
-                            .tooltip(line(
-                                "范围 -1.0 至 1.0，数值越高越容易将低声判为静音；留空使用默认值。",
-                                12.,
-                                t.fg,
-                            )),
+                            .tooltip(tip("范围 -1.0 至 1.0，数值越高越容易将低声判为静音；留空使用默认值。")),
                         ),
                     -6.,
                     true,

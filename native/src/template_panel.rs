@@ -90,11 +90,7 @@ impl Trial {
                 ))
         };
         view()
-            .child(group("试运行").tooltip(line(
-                "只在这里显示结果，不会输入到其他软件，也不保存到历史。",
-                12.,
-                t.fg,
-            )))
+            .child(group("试运行").tooltip(tip("只在这里显示结果，不会输入到其他软件，也不保存到历史。")))
             .when(tab != 0, |v| {
                 v.child(field(
                     if tab == 1 {
@@ -348,11 +344,7 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
             view()
                 .mt(px(12.))
                 .gap(px(8.))
-                .child(line("任务提示词", 13., t.fg).tooltip(line(
-                    "写下你希望如何处理文字，例如语气、语言和篇幅。",
-                    12.,
-                    t.fg,
-                )))
+                .child(line("任务提示词", 13., t.fg).tooltip(tip("写下你希望如何处理文字，例如语气、语言和篇幅。")))
                 .child(
                     editor(
                         "任务提示词",
@@ -436,7 +428,7 @@ fn capabilities(s: Studio) -> View {
             .focusable(true)
             .focus_visible(move |v| v.outline(px(1.5)).outline_color(rgb(t.accent)))
             .label(hint.clone())
-            .tooltip(line(hint, 12., t.fg))
+            .tooltip(tip(hint))
             .transition_colors()
             .duration(duration(FAST))
             .bg(rgb(if active { t.soft } else { t.well }))
@@ -506,7 +498,7 @@ fn capabilities(s: Studio) -> View {
                 "语音播报：已自动启用（回答卡片可一键朗读）".into(),
             ));
         }
-        row("自动启用能力", icons).tooltip(line(row_hint, 12., t.fg))
+        row("自动启用能力", icons).tooltip(tip(row_hint))
     }))
 }
 
@@ -673,6 +665,7 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                             .border_1()
                             .border_color(rgb(t.edge))
                             .bg(t.overlay_bg())
+                            .when(t.glass, |v| v.backdrop_blur(px(12.)))
                             .shadow(menu_shadow())
                             .p(px(4.))
                             .children(AcpPermissionMode::ALL.into_iter().enumerate().map(move |(idx, mode)| {
@@ -705,7 +698,7 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                                     } else if cursor.get() == Some(idx) {
                                         t.hover_bg()
                                     } else {
-                                        t.overlay_bg()
+                                        rgba(0)
                                     }
                                 })
                                 .hover(move |v| v.bg(t.hover_bg()))
@@ -724,11 +717,7 @@ fn acp_controls(s: Studio, pro: bool) -> View {
             })),
     );
     let perm_row = if pro {
-        perm_row.tooltip(line(
-            "控制 Agent 在问答中可调用的工具范围；听写润色、选区编辑与翻译输入始终禁用工具。",
-            12.,
-            t.fg,
-        ))
+        perm_row.tooltip(tip("控制 Agent 在问答中可调用的工具范围；听写润色、选区编辑与翻译输入始终禁用工具。"))
     } else {
         perm_row
     };
@@ -807,11 +796,7 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                 )),
         );
         if pro {
-            r.tooltip(line(
-                "Agent 仅在此目录内读写或执行命令；留空则自动使用内置隔离空沙箱。",
-                12.,
-                t.fg,
-            ))
+            r.tooltip(tip("Agent 仅在此目录内读写或执行命令；留空则自动使用内置隔离空沙箱。"))
         } else {
             r
         }
@@ -884,11 +869,7 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                     move || {
                         let d = dropdown(s, Picker::Reasoning);
                         if pro {
-                            d.tooltip(line(
-                                "与 SDK 思考档位一致，各模型会自动映射到最接近的支持档位；关则最快直接回复。",
-                                12.,
-                                theme().fg,
-                            ))
+                            d.tooltip(tip("与 SDK 思考档位一致，各模型会自动映射到最接近的支持档位；关则最快直接回复。"))
                         } else {
                             d
                         }
@@ -908,11 +889,7 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                 &mut p.assistant.auto_fold
             });
             if pro {
-                row_view.tooltip(line(
-                    "移开焦点后自动收起为屏幕右侧气泡，后台继续思考与检索。",
-                    12.,
-                    theme().fg,
-                ))
+                row_view.tooltip(tip("移开焦点后自动收起为屏幕右侧气泡，后台继续思考与检索。"))
             } else {
                 row_view
             }
@@ -928,11 +905,7 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                         &mut p.assistant.web_search_enabled
                     });
                     if pro {
-                        row_view.tooltip(line(
-                            "提问时自动联网检索并读取附带链接正文；翻译与选区编辑不受影响。",
-                            12.,
-                            theme().fg,
-                        ))
+                        row_view.tooltip(tip("提问时自动联网检索并读取附带链接正文；翻译与选区编辑不受影响。"))
                     } else {
                         row_view
                     }
@@ -995,11 +968,7 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                         },
                     );
                     if pro {
-                        row_view.tooltip(line(
-                            "捕获前台窗口画面辅助理解；自动避开密码框与隐私黑名单应用。",
-                            12.,
-                            theme().fg,
-                        ))
+                        row_view.tooltip(tip("捕获前台窗口画面辅助理解；自动避开密码框与隐私黑名单应用。"))
                     } else {
                         row_view
                     }
@@ -1009,7 +978,6 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
             .child(when(
                 move || s.prefs.with(|p| p.voice().is_some()),
                 move || {
-                    let t = theme();
                     let row_view = toggle(
                         "回答完成后自动语音播报",
                         move || s.prefs.with(|p| p.auto_speak()),
@@ -1023,11 +991,7 @@ pub fn controls(s: Studio, tab: usize, pro: bool) -> View {
                         },
                     );
                     view().child(if pro {
-                        row_view.tooltip(line(
-                            "所选模型配套支持语音合成时，回答生成完毕自动朗读。",
-                            12.,
-                            t.fg,
-                        ))
+                        row_view.tooltip(tip("所选模型配套支持语音合成时，回答生成完毕自动朗读。"))
                     } else {
                         row_view
                     })

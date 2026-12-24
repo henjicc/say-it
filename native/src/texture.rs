@@ -109,12 +109,8 @@ pub fn panel(s: Studio) -> View {
                 }),
             )
             .tooltip(
-                line(
-                    "若 OBS 捕获黑屏，请在系统显示设置中将两个程序指定到同一块 GPU。",
-                    12.,
-                    t.fg,
-                )
-                .max_w(px(280.)),
+                tip("若 OBS 捕获黑屏，请在系统显示设置中将两个程序指定到同一块 GPU。")
+                    .max_w(px(280.)),
             ),
         )
         .child(

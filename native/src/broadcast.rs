@@ -825,7 +825,7 @@ pub(super) fn group_header(label: &str, hint: &str, action: View) -> View {
         .child(
             line(label, 12., theme().muted)
                 .font_weight(FontWeight::MEDIUM)
-                .tooltip(line(hint, 12., theme().fg).max_w(px(320.))),
+                .tooltip(tip(hint).max_w(px(320.))),
         )
         .child(action)
 }
@@ -947,10 +947,8 @@ fn browser(s: Studio, audio: bool) -> View {
         .when(audio,|v|v.child(line("通过 OBS WebSocket 在目标场景中自动创建 1×1 透明浏览器源并勾选「通过 OBS 控制音频」，无需安装虚拟声卡。",12.5,theme().muted).line_height(nsh_core::LineHeight::Multiple(1.625)).mb(px(10.))))
         .when(!audio,|v|v.child(
             group("本地字幕服务").pt(px(30.)).pb(px(9.)).tooltip(
-                line(
+                tip(
                     "添加浏览器来源后，选择 OBS 输出即可显示字幕。字体、颜色和背景跟随字幕样式。",
-                    12.,
-                    theme().fg,
                 )
                 .max_w(px(330.)),
             ),
@@ -1040,7 +1038,7 @@ pub fn panel(s: Studio) -> View {
         &["桌面", "OBS"][..]
     };
     view().child(row("显示在",segments(names,move||mode.get(),move|i|s.prefs.update(|p|p.broadcast.mode=i)).w(px(if cfg!(windows){274.}else{116.})))
-        .tooltip(line(if cfg!(windows){"桌面显示悬浮字幕。OBS 浏览器源断连时回到桌面。Spout2 共享透明纹理，桌面始终隐藏。"}else{"选择 OBS 时通过本地网页输出，断连后回到桌面。"},12.,theme().fg).max_w(px(320.))))
+        .tooltip(tip(if cfg!(windows){"桌面显示悬浮字幕。OBS 浏览器源断连时回到桌面。Spout2 共享透明纹理，桌面始终隐藏。"}else{"选择 OBS 时通过本地网页输出，断连后回到桌面。"}).max_w(px(320.))))
         .child(dynamic(move||{
             #[cfg(windows)]
             if mode.get()==2{return crate::texture::panel(s)}

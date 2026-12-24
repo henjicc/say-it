@@ -229,7 +229,7 @@ pub fn panel(s: Studio) -> View {
             2,
             p.format,
         )
-        .tooltip(line(p.hint, 12., t.fg))
+        .tooltip(tip(p.hint))
     };
     view()
         .child(
@@ -239,11 +239,7 @@ pub fn panel(s: Studio) -> View {
                 .items_center()
                 .pt(px(26.))
                 .pb(px(8.))
-                .child(group("响度归一化").pt(px(0.)).tooltip(line(
-                    "自动将人声音量拉齐到合适水平，设置会自动用于之后的语音输入。",
-                    12.,
-                    t.fg,
-                )))
+                .child(group("响度归一化").pt(px(0.)).tooltip(tip("自动将人声音量拉齐到合适水平，设置会自动用于之后的语音输入。")))
                 .child(button("恢复默认", false, move || {
                     s.prefs.update(|p| p.dsp = Default::default())
                 })),
@@ -255,11 +251,7 @@ pub fn panel(s: Studio) -> View {
             group("录音试听与波形")
                 .pt(px(32.))
                 .pb(px(10.))
-                .tooltip(line(
-                    "先录一段话，再调整参数，分别播放原始和处理后的声音进行比较。",
-                    12.,
-                    t.fg,
-                )),
+                .tooltip(tip("先录一段话，再调整参数，分别播放原始和处理后的声音进行比较。")),
         )
         .child(row(
             "试听",

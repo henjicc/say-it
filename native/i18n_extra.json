@@ -5726,5 +5726,37 @@
   "未找到已校验的原生测试版安装包": [
     "找不到已驗證的原生測試版安裝套件",
     "Verified native beta installer not found"
+  ],
+  "新对话": [
+    "新對話",
+    "New Chat"
+  ],
+  "改写": [
+    "改寫",
+    "Rewrite"
+  ],
+  "查词": [
+    "查詞",
+    "Define"
+  ],
+  "已取消": [
+    "已取消",
+    "Cancelled"
+  ],
+  "智能助手": [
+    "智慧助手",
+    "Voice Assistant"
+  ],
+  "音频调校": [
+    "音訊調校",
+    "Audio Tuning"
+  ],
+  "缺少必选占位符 {{text}}": [
+    "缺少必選佔位符 {{text}}",
+    "Missing required placeholder {{text}}"
+  ],
+  "数据目录不存在或无法访问": [
+    "資料目錄不存在或無法存取",
+    "Data directory does not exist or cannot be accessed"
   ]
 }

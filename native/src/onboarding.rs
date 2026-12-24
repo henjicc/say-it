@@ -155,7 +155,7 @@ fn secret_editor(
                     ..Default::default()
                 }
             })
-            .tooltip(line(toggle_label, 12., theme().fg))
+            .tooltip(tip(toggle_label))
             .px(px(0.))
             .w(px(28.))
             .h(px((height - 4.).max(24.)))
@@ -1560,7 +1560,7 @@ impl Guide {
                                     }
                                 })
                                 .disabled(move || stopping)
-                                .tooltip(line("暂停下载（保留已下载进度）", 12., t.fg))
+                                .tooltip(tip("暂停下载（保留已下载进度）"))
                                 .w(px(26.))
                                 .h(px(26.)),
                             )
@@ -1576,7 +1576,7 @@ impl Guide {
                                     },
                                 )
                                 .disabled(move || stopping)
-                                .tooltip(line("取消下载并清理未完成文件", 12., t.fg))
+                                .tooltip(tip("取消下载并清理未完成文件"))
                                 .w(px(26.))
                                 .h(px(26.)),
                             )
@@ -2362,7 +2362,7 @@ impl Guide {
                             })
                             .disabled(move || local_polish_blocked)
                             .when(local_polish_blocked, |v| {
-                                v.tooltip(line(local_polish_vram_hint(rec), 12., t.fg))
+                                v.tooltip(tip(local_polish_vram_hint(rec)))
                             })
                             .child(
                                 text(crate::i18n::t("在线识别 + 本地润色").into_owned())
@@ -3695,7 +3695,8 @@ impl Guide {
                 return Err(format!("请先填写 {lbl2}"));
             }
         }
-        next.execution = ExecutionMode::Cloud;
+        let prev_exec = next.execution;
+        next.switch_execution(ExecutionMode::Cloud, untracked(|| s.available()));
         if !spec.asr_model.is_empty() {
             next.selection
                 .online_asr
@@ -3712,6 +3713,9 @@ impl Guide {
         }
         next.polish = true;
         s.prefs.set(next);
+        if prev_exec == ExecutionMode::Local {
+            crate::lexicon_panel::invalidate_binding(s, false);
+        }
         self.clear_secret_drafts();
         Ok(())
     }
@@ -3752,7 +3756,8 @@ impl Guide {
             services::save_credential(s, next.clone(), &acc, &key)?;
             next = s.prefs.get_untracked();
         }
-        next.execution = ExecutionMode::Custom;
+        let prev_exec = next.execution;
+        next.switch_execution(ExecutionMode::Custom, untracked(|| s.available()));
         if online_asr {
             if !spec.asr_model.is_empty() {
                 next.selection
@@ -3777,6 +3782,9 @@ impl Guide {
             next.polish = true;
         }
         s.prefs.set(next);
+        if prev_exec == ExecutionMode::Local {
+            crate::lexicon_panel::invalidate_binding(s, false);
+        }
         self.clear_secret_drafts();
         Ok(())
     }
@@ -4048,14 +4056,14 @@ impl Guide {
                             return;
                         }
                         p = s.prefs.get_untracked();
-                        if p.execution == ExecutionMode::Local {
-                            p.execution = ExecutionMode::Custom;
-                        }
                     } else if !p.asr_keys.contains(spec.provider_id) && !s.preview {
                         self.step_error.set(format!("请先填写 {}", spec.key_label));
                         return;
                     }
                     if !s.preview {
+                        if p.execution == ExecutionMode::Local {
+                            p.execution = ExecutionMode::Custom;
+                        }
                         match ensure_provider_llm_service_model(
                             &mut p,
                             spec.provider_id,
@@ -4113,38 +4121,45 @@ impl Guide {
                     s.message.set("请先结束当前任务".into());
                     return;
                 }
-                let exec = match self.mode.get_untracked() {
-                    GuideMode::Local => ExecutionMode::Local,
-                    GuideMode::Cloud => ExecutionMode::Cloud,
-                    GuideMode::Hybrid => ExecutionMode::Custom,
-                };
-                s.switch_execution(exec);
                 let p = s.prefs.get_untracked();
                 self.polish.set(p.selection.local_polish);
             }
             3 => {
+                if s.mode_locked() {
+                    s.message.set("请先结束当前任务".into());
+                    return;
+                }
                 match self.mode.get_untracked() {
-                    GuideMode::Local => s.prefs.update(|p| {
-                        let chosen_speech = if self.full.get_untracked() {
-                            if self.asr_tier_17b.get_untracked() {
-                                SpeechModel::Qwen17
+                    GuideMode::Local => {
+                        let prev_exec = s.prefs.with_untracked(|p| p.execution);
+                        let models = untracked(|| s.available());
+                        s.prefs.update(|p| {
+                            p.switch_execution(ExecutionMode::Local, models);
+                            let chosen_speech = if self.full.get_untracked() {
+                                if self.asr_tier_17b.get_untracked() {
+                                    SpeechModel::Qwen17
+                                } else {
+                                    SpeechModel::Qwen06
+                                }
                             } else {
-                                SpeechModel::Qwen06
+                                SpeechModel::FunAsr
+                            };
+                            p.select_local_asr(Recognition::Dictation, chosen_speech);
+                            p.selection.routes.remove(services::DICTATION_POLISH);
+                            p.clear_polish_access();
+                            p.polish = self.full.get_untracked();
+                            if p.polish {
+                                p.selection.local_polish = self.polish.get_untracked();
+                                sanitize_local_polish_template(p);
+                            } else {
+                                p.disable_punctuation = false;
+                                p.rules = true;
                             }
-                        } else {
-                            SpeechModel::FunAsr
-                        };
-                        p.select_local_asr(Recognition::Dictation, chosen_speech);
-                        p.selection.routes.remove(services::DICTATION_POLISH);
-                        p.clear_polish_access();
-                        p.polish = self.full.get_untracked();
-                        if p.polish {
-                            p.selection.local_polish = self.polish.get_untracked();
-                            sanitize_local_polish_template(p);
-                        } else {
-                            p.disable_punctuation = false;
+                        });
+                        if prev_exec != ExecutionMode::Local {
+                            crate::lexicon_panel::invalidate_binding(s, false);
                         }
-                    }),
+                    }
                     GuideMode::Cloud => {
                         if let Err(err) = self.save_cloud_plan() {
                             self.step_error.set(err);
@@ -4280,7 +4295,7 @@ impl Guide {
                     .h(px(20.))
                     .disabled(move || i > step.get())
                     .disabled_style(|v| v.opacity(1.))
-                    .tooltip(line(label, 12., t.fg))
+                    .tooltip(tip(label))
                     .child(
                         view()
                             .h(px(6.))
@@ -4457,11 +4472,7 @@ impl Guide {
                                 })
                                 .px(px(8.))
                                 .h(px(28.))
-                                .tooltip(line(
-                                    "复制脱敏的软硬件配置与性能摘要（不含输入内容或密钥），方便反馈问题",
-                                    12.,
-                                    t.fg,
-                                ))
+                                .tooltip(tip("复制脱敏的软硬件配置与性能摘要（不含输入内容或密钥），方便反馈问题"))
                                 .child(line("诊断信息", 12., t.subtle)),
                             ),
                     )
@@ -4952,6 +4963,7 @@ pub fn show(s: Studio) -> AnyElement {
                             .border_1()
                             .border_color(rgb(t.edge))
                             .bg(t.overlay_bg())
+                            .when(t.glass, |v| v.backdrop_blur(px(12.)))
                             .shadow(menu_shadow())
                             .bind_opacity(&dir_phase)
                             .bind_scale(&dir_scale)

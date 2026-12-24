@@ -463,7 +463,6 @@ pub(crate) fn resume_detection() {}
 
 pub fn controls(s: Studio, pro: bool) -> View {
     use picker::{Picker, dropdown};
-    let tip = |hint: &str| line(hint, 12., theme().fg);
     let err_banner = move |want_rapid: bool| {
         dynamic(move || {
             let Some((on_rapid, err)) = s.gesture_error.get() else {

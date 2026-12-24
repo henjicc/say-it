@@ -1993,11 +1993,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                 )
                 .disabled(move || !writable),
             )
-            .tooltip(line(
-                "关闭后新任务不再写入，已有记录不会自动删除。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("关闭后新任务不再写入，已有记录不会自动删除。")),
         )
         .child(
             row(
@@ -2012,11 +2008,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                 )
                 .disabled(move || !writable || !enabled()),
             )
-            .tooltip(line(
-                "开启后同时保存单次语音输入的 WAV 录音文件（实时模式最长 5 分钟），可在历史页直接回放以诊断收音；删除记录或到期时自动清理。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("开启后同时保存单次语音输入的 WAV 录音文件（实时模式最长 5 分钟），可在历史页直接回放以诊断收音；删除记录或到期时自动清理。")),
         )
         .child(
             row(
@@ -2032,11 +2024,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                 )
                 .disabled(move || !writable || !enabled()),
             )
-            .tooltip(line(
-                "同时保存每次智能处理发给模型的完整内容（含屏幕识别出的文字）和模型原始输出，用于以后训练本地模型。屏幕文字较多时，每条记录会明显变大。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("同时保存每次智能处理发给模型的完整内容（含屏幕识别出的文字）和模型原始输出，用于以后训练本地模型。屏幕文字较多时，每条记录会明显变大。")),
         )
         .child(
             row(
@@ -2060,7 +2048,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                     },
                 ),
             )
-            .tooltip(line("范围 1～3650 天，过期记录会自动清理。", 12., t.fg)),
+            .tooltip(tip("范围 1～3650 天，过期记录会自动清理。")),
         )
         .child(
             view()
@@ -2070,7 +2058,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                 .border_color(rgb(t.line))
                 .child(
                     line("排除应用", 13., t.fg)
-                        .tooltip(line("每行一个进程名或应用名，不区分大小写。", 12., t.fg)),
+                        .tooltip(tip("每行一个进程名或应用名，不区分大小写。")),
                 )
                 .child(
                     editor(
@@ -2100,11 +2088,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                 )
                 .disabled(move || !writable || !enabled()),
             )
-            .tooltip(line(
-                "仅限本次语音输入对应输入框，最长观察 120 秒；不会常驻采集键盘或其他文本。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("仅限本次语音输入对应输入框，最长观察 120 秒；不会常驻采集键盘或其他文本。")),
         )
         .child(
             row(
@@ -2125,11 +2109,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                     !writable || !enabled() || !s.prefs.with(|p| p.history_prefs.observe_edits)
                 }),
             )
-            .tooltip(line(
-                "同一处纠正重复两次或经你确认后，才会用于以后的自动纠错。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("同一处纠正重复两次或经你确认后，才会用于以后的自动纠错。")),
         )
         .child(
             row(
@@ -2152,11 +2132,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                         || !s.prefs.with(|p| p.history_prefs.correction_learning)
                 }),
             )
-            .tooltip(line(
-                "开启后，会向云端模型提供最多三条已去除敏感信息的纠错片段，帮助它理解你的习惯。默认关闭。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("开启后，会向云端模型提供最多三条已去除敏感信息的纠错片段，帮助它理解你的习惯。默认关闭。")),
         )
         .child(dynamic(move || {
             if !cloud_confirm.get() {
@@ -2197,11 +2173,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                     },
                 ),
             )
-            .tooltip(line(
-                "已学会的纠错习惯单独保存，可保留 1～3650 天。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("已学会的纠错习惯单独保存，可保留 1～3650 天。")),
         )
         .when(pro, |v| v.child(crate::settings_ext::mcp_section(s)))
         .child(group("清理数据"))
@@ -2252,11 +2224,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                     },
                 ),
             )
-            .tooltip(line(
-                "统计只包含次数、字数和时长；清空历史不会清除这些统计。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("统计只包含次数、字数和时长；清空历史不会清除这些统计。")),
         )
         .child(
             row(
@@ -2277,7 +2245,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                     },
                 ),
             )
-            .tooltip(line("清除纠错规则和表达偏好，但保留历史正文。", 12., t.fg)),
+            .tooltip(tip("清除纠错规则和表达偏好，但保留历史正文。")),
         )
 }
 
@@ -2470,11 +2438,7 @@ fn learning(s: Studio) -> View {
                         14.,
                     ))
                     .child(line(summary, 12., t.subtle).min_w(px(0.)).flex_1())
-                    .tooltip(line(
-                        "在历史里修正听写文字，确认后用于本机听写。删除记录会一并移除对应规则。",
-                        12.,
-                        t.fg,
-                    )),
+                    .tooltip(tip("在历史里修正听写文字，确认后用于本机听写。删除记录会一并移除对应规则。")),
             )
             .child(expression::panel(s))
             .children(
@@ -2876,11 +2840,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                                 button("确认学习", true, move || {
                                     let _ = s.history.confirm_candidate_record(id, s.message);
                                 })
-                                .tooltip(line(
-                                    "在以后的本机听写中应用上面的替换。",
-                                    12.,
-                                    t.fg,
-                                )),
+                                .tooltip(tip("在以后的本机听写中应用上面的替换。")),
                             )
                             .child(button("仅保留记录", false, move || {
                                 let _ = s.history.reject_record_learning(id, s.message);
@@ -3019,11 +2979,7 @@ pub fn page(s: Studio) -> View {
             .font_family(FONT)
             .text_size(px(12.))
             .text_color(rgb(t.subtle))
-            .tooltip(line(
-                "只统计次数、字数和时长，不保存正文或音频。节省时间按每分钟输入 40 个汉字或 40 个英文单词估算。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("只统计次数、字数和时长，不保存正文或音频。节省时间按每分钟输入 40 个汉字或 40 个英文单词估算。")),
         )
         .child(dynamic(move || {
             let Some(notice) = s.history.recovery_notice.get() else {

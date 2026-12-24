@@ -154,7 +154,7 @@ impl Manager {
         let moving = move || self.dragging.get().is_some_and(|(from, _)| from == i);
         action(&label, move || self.select(i))
             .element_ref(&self.rows.get()[i])
-            .tooltip(line("拖动左侧手柄或按 Alt + ↑ / ↓ 调整顺序", 12., t.fg))
+            .tooltip(tip("拖动左侧手柄或按 Alt + ↑ / ↓ 调整顺序"))
             .on_key_down(move |e: &KeyEvent| {
                 if !e.modifiers.alt {
                     return;
@@ -388,15 +388,11 @@ impl Manager {
                         .border_1()
                         .border_color(rgb(t.edge))
                         .bg(t.surface_bg())
-                        .tooltip(line(
-                            if token == ACTIVE_APP_CONTEXT_PLACEHOLDER {
+                        .tooltip(tip(if token == ACTIVE_APP_CONTEXT_PLACEHOLDER {
                                 "插入软件上下文。未开启时留空。".into()
                             } else {
                                 format!("插入 {token}")
-                            },
-                            12.,
-                            t.fg,
-                        ))
+                            }))
                         .child(
                             view()
                                 .w(px(8.))

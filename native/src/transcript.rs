@@ -566,6 +566,7 @@ fn export_menu(
             };
             let panel = view()
                 .bg(t.overlay_bg())
+                .when(t.glass, |v| v.backdrop_blur(px(12.)))
                 .border_1()
                 .border_color(rgb(t.edge))
                 .shadow_lg()

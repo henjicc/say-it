@@ -111,11 +111,7 @@ fn about_info_rows(
                         crate::settings_ext::export_diagnostic_bundle_dialog(s, false, Some(info));
                     })),
             )
-            .tooltip(line(
-                "仅包含软硬件配置与性能耗时，不含输入内容、热词或密钥，适合附在 Issue 或邮件中反馈问题。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("仅包含软硬件配置与性能耗时，不含输入内容、热词或密钥，适合附在 Issue 或邮件中反馈问题。")),
         )
         .child(when(
             move || !cfg!(debug_assertions) && s.developer.get(),

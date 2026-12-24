@@ -257,7 +257,7 @@ fn ai(s: Studio, pro: bool) -> View {
                         move |n| s.prefs.update(|p| p.polish_min_chars = n),
                     );
                     slide(
-                        row("最少文本长度", control).tooltip(
+                        row("最少文本长度", control).tooltip(tooltip_box(
                             text(move || {
                                 crate::i18n::t(&format!(
                                     "少于 {} 个字符时只做本地处理。自动识别选区指令或在非输入区域提问时不受此限制。",
@@ -267,8 +267,9 @@ fn ai(s: Studio, pro: bool) -> View {
                             })
                             .font_family(FONT)
                             .text_size(px(12.))
+                            .line_height(nsh_core::LineHeight::Multiple(1.45))
                             .text_color(rgb(theme().fg)),
-                        ),
+                        )),
                         -4.,
                         true,
                         180.,
@@ -362,15 +363,11 @@ fn ai(s: Studio, pro: bool) -> View {
                         .child(glyph(NEXT, t.muted, 14.))
                 }),
             )
-            .tooltip(line(
-                if cfg!(target_os = "macos") {
+            .tooltip(tip(if cfg!(target_os = "macos") {
                     "说出自定义触发词，跳过润色直接展开整段多行内容。"
                 } else {
                     "说出自定义触发词或在说吧输入法中敲打字短码，直接展开整段多行内容。"
-                },
-                12.,
-                theme().fg,
-            )),
+                })),
         )
 }
 
@@ -407,11 +404,7 @@ fn execution_mode(s: Studio) -> View {
                     .disabled(blocked)
                     .child(options),
             )
-            .tooltip(line(
-                "分别记住自定义、纯本地、纯云端的模型组合，切回自定义自动还原原搭配。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("分别记住自定义、纯本地、纯云端的模型组合，切回自定义自动还原原搭配。")),
         )
         .child(dynamic(move || {
             match mode.get() {
@@ -1142,7 +1135,7 @@ fn uses(s: Studio, pro: bool) -> View {
                 view()
                     .child(
                         dropdown(s, Picker::Asr(usage))
-                            .when_some(hint, |v, h| v.tooltip(line(h, 12., theme().fg))),
+                            .when_some(hint, |v, h| v.tooltip(tip(h))),
                     )
                     .child(dynamic(move || {
                         let installed = s.installed.get();
@@ -1154,7 +1147,7 @@ fn uses(s: Studio, pro: bool) -> View {
         )
         .when(pro, |v| {
             v.child(
-                dropdown(s, Picker::ScreenText).tooltip(dynamic(move || {
+                dropdown(s, Picker::ScreenText).tooltip(tooltip_box(dynamic(move || {
                     let hint = if remote_ocr.get() {
                         "场景感知截图会发送给该第三方 OCR 供应商；首次选择需要确认。"
                     } else if cfg!(windows) {
@@ -1163,15 +1156,11 @@ fn uses(s: Studio, pro: bool) -> View {
                         "使用系统自带的文字识别，不会向第三方发送截图。"
                     };
                     line(hint, 12., theme().fg)
-                })),
+                }))),
             )
         })
         .child(group("文本处理"))
-        .child(dropdown(s, Picker::DefaultModel).tooltip(line(
-            "没有单独选择模型的功能会使用它，例如选了「跟随默认大模型」的语音输入整理和助手。",
-            12.,
-            theme().fg,
-        )))
+        .child(dropdown(s, Picker::DefaultModel).tooltip(tip("没有单独选择模型的功能会使用它，例如选了「跟随默认大模型」的语音输入整理和助手。")))
         .child(dynamic(move || {
             let issue = s.prefs.with(|p| {
                 if p.execution == ExecutionMode::Local {
@@ -1221,11 +1210,7 @@ fn uses(s: Studio, pro: bool) -> View {
                     }))
             }))
         })
-        .child(dropdown(s, Picker::Usage(Task::Translate)).tooltip(line(
-            "助手翻译输入使用的模型。可选专用翻译模型、大模型或 Agent。",
-            12.,
-            theme().fg,
-        )))
+        .child(dropdown(s, Picker::Usage(Task::Translate)).tooltip(tip("助手翻译输入使用的模型。可选专用翻译模型、大模型或 Agent。")))
         .child(dynamic(move || {
             let installed = s.installed.get();
             let _ = s.downloads.extra_installed.get();
@@ -1239,10 +1224,8 @@ fn uses(s: Studio, pro: bool) -> View {
                     .child(group("同声传译"))
                     .child(
                         dropdown(s, Picker::Interpret(crate::interpret::Field::Model)).tooltip(
-                            line(
+                            tip(
                                 "声音克隆实时语音翻译模型；由已安装的同声传译插件提供。",
-                                12.,
-                                theme().fg,
                             ),
                         ),
                     )
@@ -1355,15 +1338,10 @@ pub fn model_folder(s: Studio) -> View {
 }
 
 fn translation(s: Studio, pro: bool) -> View {
-    let t = theme();
     let enabled = move || s.prefs.with(|p| p.style.translate);
     let title = if pro { "翻译字幕" } else { "双语翻译" };
     let model = move || {
-        dropdown(s, Picker::SubtitleModel).tooltip(line(
-            "用于实时双语字幕翻译。大模型的译文会比专用翻译模型晚一些出来。",
-            12.,
-            t.fg,
-        ))
+        dropdown(s, Picker::SubtitleModel).tooltip(tip("用于实时双语字幕翻译。大模型的译文会比专用翻译模型晚一些出来。"))
     };
     let fields = move || {
         view()
@@ -1395,7 +1373,7 @@ fn translation(s: Studio, pro: bool) -> View {
                     s.prefs.update(|p| p.style.translate = !p.style.translate)
                 }),
             )
-            .tooltip(line("每句话识别完成后自动翻译。", 12., t.fg)),
+            .tooltip(tip("每句话识别完成后自动翻译。")),
         )
         .child(when(enabled, move || {
             fields().pt(px(2.)).when(pro, |v| {
@@ -1412,11 +1390,7 @@ fn translation(s: Studio, pro: bool) -> View {
                         )
                         .w(px(130.)),
                     )
-                    .tooltip(line(
-                        "双语：同时显示原文和译文；仅译文：只显示翻译结果。",
-                        12.,
-                        t.fg,
-                    )),
+                    .tooltip(tip("双语：同时显示原文和译文；仅译文：只显示翻译结果。")),
                 )
                 .child(when(
                     move || !s.prefs.with(|p| p.style.translation_only),
@@ -1693,10 +1667,7 @@ fn trigger(s: Studio, pro: bool) -> View {
                 move || usable.get() && s.prefs.with(|p| p.auto_intent),
                 move || s.prefs.update(|p| p.auto_intent = !p.auto_intent),
             ).disabled(move || !usable.get())),
-        ).tooltip(line(
-            "开启后，语音输入快捷键会按你说的话自动触发允许的助手能力（默认不包含智能助手，避免误触发）。关闭时只做听写。",
-            12.,t.fg
-        )))
+        ).tooltip(tip("开启后，语音输入快捷键会按你说的话自动触发允许的助手能力（默认不包含智能助手，避免误触发）。关闭时只做听写。")))
         .child(dynamic(move || {
             if !usable.get() {
                 let template = polish.get()
@@ -1744,11 +1715,7 @@ fn auto_enter(s: Studio, pro: bool) -> View {
         )
         .disabled(move || s.output.get().is_some()),
     )
-    .tooltip(line(
-        "悬浮球或鼠标手势听写后，在可核验的空输入框中自动按回车，可能直接发送消息。",
-        12.,
-        theme().fg,
-    ))).child(when(move || s.prefs.with(|p| p.orb.auto_enter), move || line("悬浮球和手势听写后会自动回车，可能直接发送消息。", 12., theme().muted)))
+    .tooltip(tip("悬浮球或鼠标手势听写后，在可核验的空输入框中自动按回车，可能直接发送消息。"))).child(when(move || s.prefs.with(|p| p.orb.auto_enter), move || line("悬浮球和手势听写后会自动回车，可能直接发送消息。", 12., theme().muted)))
 }
 fn orb_options(s: Studio, pro: bool) -> View {
     let defaults = crate::application::OrbAppearance::default();
@@ -1814,11 +1781,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             })
             .child(dropdown(s, Picker::Microphone))
             .child(
-                pref(s, "识别时静音电脑", |p| &mut p.mute_system_audio).tooltip(line(
-                    "听写录音期间临时静音电脑，停止或取消后恢复。原本已静音时保持静音。",
-                    12.,
-                    t.fg,
-                )),
+                pref(s, "识别时静音电脑", |p| &mut p.mute_system_audio).tooltip(tip("听写录音期间临时静音电脑，停止或取消后恢复。原本已静音时保持静音。")),
             )
             .when(pro, |v| {
                 v.child(dropdown(s, Picker::Asr(Recognition::Dictation)))
@@ -1862,11 +1825,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                     .update(|p| p.disable_punctuation = !p.disable_punctuation)
                             },
                         )
-                        .tooltip(line(
-                            "听写结束后自动补标点。开启智能润色时由大模型处理。",
-                            12.,
-                            theme().fg,
-                        ))
+                        .tooltip(tip("听写结束后自动补标点。开启智能润色时由大模型处理。"))
                     }))
                     .child(when(
                         move || {
@@ -1904,11 +1863,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         )
                         .w(px(142.)),
                     )
-                    .tooltip(line(
-                        "剪贴板粘贴适合长中文；个别软件不支持粘贴时改用逐字输入。",
-                        12.,
-                        t.fg,
-                    )),
+                    .tooltip(tip("剪贴板粘贴适合长中文；个别软件不支持粘贴时改用逐字输入。")),
                 )
                 .child(row(
                     "预览位置",
@@ -1917,16 +1872,16 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         move || s.prefs.with(|p| usize::from(p.indicator_cursor)),
                         move |i| s.prefs.update(|p| p.indicator_cursor = i == 1),
                     ).w(px(160.)),
-                ).tooltip(line("唤起语音输入时，预览框停留在当前显示器底部居中，还是出现在鼠标指针附近。", 12., t.fg)))
+                ).tooltip(tip("唤起语音输入时，预览框停留在当前显示器底部居中，还是出现在鼠标指针附近。")))
                 .child(toggle(
                     "显示音轨波形",
                     move || s.prefs.with(|p| !p.indicator_hide_waveform),
                     move || s.prefs.update(|p| p.indicator_hide_waveform = !p.indicator_hide_waveform),
-                ).tooltip(line(crate::i18n::tr3(
+                ).tooltip(tip(crate::i18n::tr3(
                     "关闭后隐藏录音波形与处理中扫描胶囊，仅显示实时文字预览。",
                     "關閉後隱藏錄音波形與處理中掃描膠囊，僅顯示即時文字預覽。",
                     "Hide the recording waveform and processing animation. Live text stays visible.",
-                ), 12., t.fg)))
+                ))))
             }),
         (Page::Dictation, 1) => ai(s, pro),
         (Page::Dictation, 3) => crate::rule_panel::panel(s,true),
@@ -1950,11 +1905,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .child(dropdown(s, Picker::Asr(Recognition::File)))
             .when(page == Page::Transcript && !pro, |v| {
                 v.child(
-                    pref(s, "区分说话人", |p| &mut p.diarization_enabled).tooltip(line(
-                        "自动识别并区分不同发言人，方便会议与电话录音按对话阅读与批量改名。",
-                        12.,
-                        t.fg,
-                    )),
+                    pref(s, "区分说话人", |p| &mut p.diarization_enabled).tooltip(tip("自动识别并区分不同发言人，方便会议与电话录音按对话阅读与批量改名。")),
                 )
             })
             .when(page == Page::Captions, |v| {
@@ -2085,7 +2036,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                     raw_line(name.clone(), 12., t.muted)
                                         .max_w(px(116.))
                                         .truncate()
-                                        .tooltip(raw_line(name, 12., t.fg)),
+                                        .tooltip(tip_raw(name)),
                                 )
                                 .child(
                                     button("移除", false, move || {
@@ -2233,19 +2184,11 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                             .child(lang_check("en", "英文"))
                             .child(lang_check("ja", "日语")),
                     )
-                    .tooltip(line(
-                        "指定录音中的主要语言可提升识别准确度；多语混说或不确定时保持「自动」即可。",
-                        12.,
-                        t.fg,
-                    )),
+                    .tooltip(tip("指定录音中的主要语言可提升识别准确度；多语混说或不确定时保持「自动」即可。")),
                 )
                 .child(group("说话人"))
                 .child(
-                    pref(s, "说话人分离", |p| &mut p.diarization_enabled).tooltip(line(
-                        "自动区分不同发言人并在转写结果中按说话人分段标注，适合会议与访谈录音。",
-                        12.,
-                        t.fg,
-                    )),
+                    pref(s, "说话人分离", |p| &mut p.diarization_enabled).tooltip(tip("自动区分不同发言人并在转写结果中按说话人分段标注，适合会议与访谈录音。")),
                 )
                 .child(
                     row(
@@ -2265,30 +2208,18 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         .on_submit(move |_: &str| commit_speakers()),
                     )
                     .opacity(move || if diarization_off() { 0.45_f32 } else { 1. })
-                    .tooltip(line(
-                        "留空自动判断；开启说话人分离后可填 2 到 100。",
-                        12.,
-                        t.fg,
-                    )),
+                    .tooltip(tip("留空自动判断；开启说话人分离后可填 2 到 100。")),
                 )
         }
         (Page::Transcript, _) => body
             .when(!pro, |v| {
                 v.child(group("实时会议录音").pt(px(2.)))
                     .child(
-                        row("录制方式", line(MEETING_AUDIO, 12., t.muted)).tooltip(line(
-                            MEETING_HINT,
-                            12.,
-                            t.fg,
-                        )),
+                        row("录制方式", line(MEETING_AUDIO, 12., t.muted)).tooltip(tip(MEETING_HINT)),
                     )
                     .child(dropdown(s, Picker::Asr(Recognition::File)))
                     .child(
-                        pref(s, "录后区分说话人", |p| &mut p.diarization_enabled).tooltip(line(
-                            "停止录制后自动以文件模式转写并区分发言人。",
-                            12.,
-                            t.fg,
-                        )),
+                        pref(s, "录后区分说话人", |p| &mut p.diarization_enabled).tooltip(tip("停止录制后自动以文件模式转写并区分发言人。")),
                     )
             })
             .when(pro, |v| {
@@ -2324,7 +2255,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                             }
                         }),
                     )
-                    .tooltip(line(MEETING_HINT, 12., t.fg)),
+                    .tooltip(tip(MEETING_HINT)),
                 )
                 .child(row(
                     "区分说话人",
@@ -2551,7 +2482,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     &["跟随系统", "浅色", "深色"]
                 },
                 |p| &mut p.theme,
-            ).tooltip(line("跟随系统自动切换，或固定使用浅色/深色界面。", 12., t.fg)))
+            ).tooltip(tip("跟随系统自动切换，或固定使用浅色/深色界面。")))
             .when(!pro, |v| {
                 v.child(row(
                     "主题色",
@@ -2576,7 +2507,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 .px(px(0.))
                                 .bg(rgb(c))
                                 .hover(move |v| v.bg(rgb(c)).scale(1.1))
-                                .tooltip(line(name, 12., t.fg))
+                                .tooltip(tip(name))
                                 .outline(px(2.))
                                 .outline_offset(px(2.))
                                 .outline_color(move || -> AdaptiveColor {
@@ -2599,7 +2530,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         "强调色",
                         color_picker(s, "强调色", ColorSetting::Accent, false),
                     )
-                    .tooltip(line("按钮、选中项、焦点与滑块颜色", 12., t.fg)),
+                    .tooltip(tip("按钮、选中项、焦点与滑块颜色")),
                 )
                 .child(
                     row(
@@ -2611,7 +2542,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         )
                         .w(px(152.)),
                     )
-                    .tooltip(line("使用柔和背景，或自选背景颜色。", 12., t.fg)),
+                    .tooltip(tip("使用柔和背景，或自选背景颜色。")),
                 )
                 .child(when(
                     move || !s.prefs.with(|p| p.colors.soft),
@@ -2620,7 +2551,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                             "背景基色",
                             color_picker(s, "背景基色", ColorSetting::Background, false),
                         )
-                        .tooltip(line("用于主窗口、侧栏与悬浮窗口的基础背景", 12., t.fg))
+                        .tooltip(tip("用于主窗口、侧栏与悬浮窗口的基础背景"))
                     },
                 ))
                 .child(
@@ -2709,11 +2640,7 @@ pub fn mode_switch(s: Studio) -> View {
                 )
                 .max_w(relative(0.74)),
             )
-            .tooltip(line(
-                "简易模式聚焦常用听写、字幕与转写，专业模式展示全部高级能力。",
-                12.,
-                theme().fg,
-            )),
+            .tooltip(tip("简易模式聚焦常用听写、字幕与转写，专业模式展示全部高级能力。")),
         )
         .child(when(
             move || s.prefs.with(|p| p.pro) && s.layout.get() != Layout::Pro,
@@ -3129,11 +3056,7 @@ fn style(s: Studio) -> View {
                         .focusable(true)
                         .role(AccessibilityRole::Button)
                         .label(crate::i18n::t("请在 OBS 中调整字幕位置").into_owned())
-                        .tooltip(line(
-                            "当前输出到 OBS，请在 OBS 画布中调整字幕的位置。",
-                            12.,
-                            theme().fg,
-                        ))
+                        .tooltip(tip("当前输出到 OBS，请在 OBS 画布中调整字幕的位置。"))
                         .on_press(move || s.modal.set(Some((Page::Captions, 6))))
                 },
             ))
@@ -3247,10 +3170,8 @@ fn style(s: Studio) -> View {
         .when(pro, |v| {
             v.child(title("位置")).child(placement()).child(
                 title("动画").tooltip(
-                    line(
+                    tip(
                         "位移动画控制字幕切换和滚动时的移动效果，淡入动画让新出现的文字逐渐显示。",
-                        12.,
-                        theme().fg,
                     )
                     .max_w(px(320.)),
                 ),
@@ -3393,7 +3314,7 @@ fn slider_parts(
         .relative()
         .h(px(20.))
         .px(px(7.))
-        .tooltip(line("双击恢复默认值", 12., t.fg))
+        .tooltip(tip("双击恢复默认值"))
         .on_mouse_enter(move |_: &MouseEvent| hover.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hover.set(false))
         .justify_center()
@@ -3486,7 +3407,7 @@ fn slider_parts(
             .px(px(4.))
             .rounded(px(4.))
             .justify_end()
-            .tooltip(line("点击输入数值", 12., t.fg))
+            .tooltip(tip("点击输入数值"))
             .child(
                 text(move || crate::i18n::t(&format(current.get())).into_owned())
                     .font_family(FONT)
@@ -3549,7 +3470,7 @@ fn presets(s: Studio) -> View {
                             p.style.back = back
                         })
                     })
-                    .tooltip(line(label, 12., t.fg))
+                    .tooltip(tip(label))
                     .w(px(28.))
                     .h(px(24.))
                     .px(px(0.))
@@ -3729,7 +3650,7 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
     };
     let face = action(name, move || opened.update(|v| *v = !*v))
         .element_ref(&anchor)
-        .tooltip(line(name, 12., t.fg))
+        .tooltip(tip(name))
         .w(px(size))
         .h(px(size))
         .px(px(if small { 2. } else { 4. }))
@@ -3787,6 +3708,7 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
                 .border_1()
                 .border_color(rgb(t.edge))
                 .bg(t.overlay_bg())
+                .when(t.glass, |v| v.backdrop_blur(px(12.)))
                 .shadow(menu_shadow())
                 .p(px(14.))
                 .child(

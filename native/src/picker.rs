@@ -2252,7 +2252,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         .text_size(px(12.5))
                         .text_color(move || rgb(if optimizing() { t.err } else { t.fg })),
                     )
-                    .tooltip(dynamic(move || {
+                    .tooltip(tooltip_box(dynamic(move || {
                         line(
                             if optimizing() {
                                 "点击取消当前字幕优化".to_owned()
@@ -2272,7 +2272,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             12.,
                             t.fg,
                         )
-                    })),
+                    }))),
                 )
                 .child(trigger.w(px(24.)).h(px(28.)).px(px(4.)).max_w(px(24.)))
         } else if compare {
@@ -2621,7 +2621,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         rows_out.push(
                             option_btn
                                 .disabled(!selectable(i))
-                                .when(model, |v| v.tooltip(line(title, 12., t.fg)))
+                                .when(model, |v| v.tooltip(tip(title)))
                                 .role(AccessibilityRole::Option)
                                 .accessibility_state(AccessibilityState {
                                     selected: chosen(i, &items, &current),
@@ -2775,6 +2775,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .border_1()
                 .border_color(rgb(t.edge))
                 .bg(t.overlay_bg())
+                .when(t.glass, |v| v.backdrop_blur(px(12.)))
                 .shadow(menu_shadow())
                 .transform_origin(TransformOrigin {
                     y: relative(if pos.up { 1. } else { 0. }).into(),

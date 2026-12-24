@@ -510,10 +510,9 @@ pub fn workspace(s: Studio) -> View {
                 crate::i18n::set_active(locale.get());
                 let t = Theme::resolve_with_glass(palette.get(), dark(), s.prefs.with(|p| p.orb.glass_enabled));
                 nsh_core::element::provide_context(t);
-                view()
+                overlay()
                     .absolute()
                     .inset(px(0.))
-                    .z_index(80)
                     .bg(rgba((t.accent << 8) | 0x1a))
                     .items_center()
                     .justify_center()
@@ -526,6 +525,7 @@ pub fn workspace(s: Studio) -> View {
                             .border_2()
                             .border_color(rgb(t.accent))
                             .bg(t.overlay_bg())
+                            .when(t.glass, |v| v.backdrop_blur(px(12.)))
                             .shadow(menu_shadow())
                             .items_center()
                             .justify_center()
@@ -858,11 +858,7 @@ fn workspace_body(
                                                             .when(
                                                                 page == Dictation && selected == 5,
                                                                 |v| {
-                                                                    v.tooltip(line(
-                                                                        "生效顺序：专属快捷键 > 前台软件匹配（自上而下）> 全局默认。方案内未修改的项自动跟随全局设置。",
-                                                                        12.,
-                                                                        theme().fg,
-                                                                    ))
+                                                                    v.tooltip(tip("生效顺序：专属快捷键 > 前台软件匹配（自上而下）> 全局默认。方案内未修改的项自动跟随全局设置。"))
                                                                 },
                                                             ),
                                                     )
@@ -1179,7 +1175,8 @@ fn workspace_body(
                     .child(
                         nodes(s, page, target, false, show_directory, mac_banner_visible)
                             .h_full()
-                            .bg(t.overlay_bg()),
+                            .bg(t.overlay_bg())
+                            .when(t.glass, |v| v.backdrop_blur(px(12.))),
                     )
             }))
         })
@@ -1283,7 +1280,7 @@ fn divider(s: Studio, split: Signal<f32>) -> View {
         .cursor(Cursor::ColResize)
         .focusable(true)
         .label(crate::i18n::t("调整左右栏宽度").into_owned())
-        .tooltip(line("拖动调宽，双击恢复默认", 12., t.fg))
+        .tooltip(tip("拖动调宽，双击恢复默认"))
         .claim_touches(TouchClaim::on_move())
         .on_responder_grant(move |_: &ResponderEvent| {
             dragging.set(true);
@@ -1384,107 +1381,104 @@ fn unified_update_counts(s: Studio) -> (bool, usize, usize) {
 }
 
 fn toast_host(s: Studio) -> AnyElement {
-    view()
-        .absolute()
-        .bottom(px(24.))
-        .left(px(0.))
-        .right(px(0.))
-        .px(px(24.))
-        .z_index(70)
-        .items_center()
-        .pointer_events(PointerEvents::BoxNone)
-        .role(AccessibilityRole::Summary)
-        .accessibility_live_region(|| LiveRegion::Polite)
-        .child(dynamic(move || {
-            let _seq = s.message_seq.get();
-            let msg = s.message.get();
-            if msg.is_empty() {
-                return view().into_element();
-            }
-            let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
-            crate::i18n::set_active(loc);
-            let colors = s.prefs.with(|p| p.colors);
-            let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
-            let t = Theme::resolve_with_glass(colors, dark(), glass_on);
-            nsh_core::element::provide_context(t);
-            let err = match s.toast_tone.get() {
-                Some((ref m, crate::state::ToastTone::Err)) if m == &msg => true,
-                Some((ref m, crate::state::ToastTone::Info)) if m == &msg => false,
-                _ => is_error_toast(&msg),
-            };
-            let custom_action = s
-                .toast_action
-                .get()
-                .filter(|(m, _, _)| m == &msg)
-                .map(|(_, label, cb)| (label, cb));
-            let start = if s.preview || reduce_motion() { 1. } else { 0. };
-            let opacity = animated_value(start);
-            let dy = animated_value((1. - start) * 8.);
-            if start < 1. {
-                let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
-                let _ = opacity.timing(1., duration(160.), ease);
-                let _ = dy.timing(0., duration(160.), ease);
-            }
-            view()
-                .flex_row()
-                .items_start()
-                .gap(px(8.))
-                .max_w(px(480.))
-                .pl(px(14.))
-                .pr(px(if err { 6. } else { 14. }))
-                .py(px(8.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(if err {
-                    rgb(t.err)
-                } else {
-                    rgb(t.edge)
-                })
-                .bg(t.overlay_bg())
-                .shadow(menu_shadow())
-                .role(if err {
-                    AccessibilityRole::Alert
-                } else {
-                    AccessibilityRole::Summary
-                })
-                .accessibility_live_region(move || {
-                    if err {
-                        LiveRegion::Assertive
+    dynamic(move || {
+        let _seq = s.message_seq.get();
+        let msg = s.message.get();
+        if msg.is_empty() {
+            return view().into_element();
+        }
+        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        crate::i18n::set_active(loc);
+        let colors = s.prefs.with(|p| p.colors);
+        let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
+        let t = Theme::resolve_with_glass(colors, dark(), glass_on);
+        nsh_core::element::provide_context(t);
+        let err = match s.toast_tone.get() {
+            Some((ref m, crate::state::ToastTone::Err)) if m == &msg => true,
+            Some((ref m, crate::state::ToastTone::Info)) if m == &msg => false,
+            _ => is_error_toast(&msg),
+        };
+        let custom_action = s
+            .toast_action
+            .get()
+            .filter(|(m, _, _)| m == &msg)
+            .map(|(_, label, cb)| (label, cb));
+        let start = if s.preview || reduce_motion() { 1. } else { 0. };
+        let opacity = animated_value(start);
+        let dy = animated_value((1. - start) * 8.);
+        if start < 1. {
+            let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+            let _ = opacity.timing(1., duration(160.), ease);
+            let _ = dy.timing(0., duration(160.), ease);
+        }
+        overlay()
+            .absolute()
+            .bottom(px(24.))
+            .left(px(0.))
+            .right(px(0.))
+            .px(px(24.))
+            .items_center()
+            .pointer_events(PointerEvents::BoxNone)
+            .role(AccessibilityRole::Summary)
+            .accessibility_live_region(|| LiveRegion::Polite)
+            .child(
+                view()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.))
+                    .max_w(px(480.))
+                    .pl(px(14.))
+                    .pr(px(if err { 6. } else { 14. }))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if err { rgb(t.err) } else { rgb(t.edge) })
+                    .bg(rgb(t.overlay))
+                    .shadow(menu_shadow())
+                    .role(if err {
+                        AccessibilityRole::Alert
                     } else {
-                        LiveRegion::Polite
-                    }
-                })
-                .bind_opacity(&opacity)
-                .bind_translate_y(&dy)
-                .child(
-                    scroll()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .max_h(px(128.))
-                        .child(line(msg, 13., if err { t.err } else { t.fg })),
-                )
-                .when_some(custom_action, |v, (act_label, cb)| {
-                    v.child(link_button(&act_label, move || {
-                        s.toast_action.replace(None);
-                        s.toast_tone.set(None);
-                        s.message.set(String::new());
-                        cb();
-                    }))
-                })
-                .when(err, |v| {
-                    v.child(
-                        tool("关闭提示", CLOSE, move || {
-                            s.toast_tone.set(None);
-                            s.toast_action.replace(None);
-                            s.message.set(String::new());
-                        })
-                        .w(px(24.))
-                        .h(px(24.)),
+                        AccessibilityRole::Summary
+                    })
+                    .accessibility_live_region(move || {
+                        if err {
+                            LiveRegion::Assertive
+                        } else {
+                            LiveRegion::Polite
+                        }
+                    })
+                    .bind_opacity(&opacity)
+                    .bind_translate_y(&dy)
+                    .child(
+                        scroll()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .max_h(px(128.))
+                            .child(line(msg, 13., if err { t.err } else { t.fg })),
                     )
-                })
-                .into_element()
-        }))
-        .into_element()
+                    .when_some(custom_action, |v, (act_label, cb)| {
+                        v.child(link_button(&act_label, move || {
+                            s.toast_action.replace(None);
+                            s.toast_tone.set(None);
+                            s.message.set(String::new());
+                            cb();
+                        }))
+                    })
+                    .when(err, |v| {
+                        v.child(
+                            tool("关闭提示", CLOSE, move || {
+                                s.toast_tone.set(None);
+                                s.toast_action.replace(None);
+                                s.message.set(String::new());
+                            })
+                            .w(px(24.))
+                            .h(px(24.)),
+                        )
+                    }),
+            )
+            .into_element()
+    })
+    .into_element()
 }
 
 fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
@@ -1540,6 +1534,7 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
                     .border_1()
                     .border_color(rgb(t.edge))
                     .bg(t.overlay_bg())
+                    .when(t.glass, |v| v.backdrop_blur(px(12.)))
                     .shadow(menu_shadow())
                     .role(AccessibilityRole::AlertDialog)
                     .label(crate::i18n::t("快捷键冲突").into_owned())
@@ -1664,7 +1659,7 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
                             .rounded(px(8.))
                             .border_1()
                             .border_color(rgb(t.edge))
-                            .bg(t.overlay_bg())
+                            .bg(rgb(t.overlay))
                             .shadow(menu_shadow())
                             .child(
                                 line("想尝试更多进阶功能？", 13., t.fg)
@@ -1709,7 +1704,7 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
                             .w(px(8.))
                             .h(px(8.))
                             .rotate(deg(45.))
-                            .bg(t.overlay_bg())
+                            .bg(rgb(t.overlay))
                             .border_t_1()
                             .border_l_1()
                             .border_color(rgb(t.edge))
@@ -1981,7 +1976,7 @@ fn update_floating_card(s: Studio) -> AnyElement {
             .rounded(px(10.))
             .border_1()
             .border_color(rgb(t.edge))
-            .bg(t.overlay_bg())
+            .bg(rgb(t.overlay))
             .shadow(menu_shadow())
             .role(AccessibilityRole::Summary)
             .accessibility_live_region(|| LiveRegion::Polite)
@@ -2121,7 +2116,7 @@ fn notice(s: Studio) -> AnyElement {
                         .child(
                             action(page.name(), move || s.go(page))
                                 .px(px(4.))
-                                .tooltip(line(page.name(), 12., t.fg))
+                                .tooltip(tip(page.name()))
                                 .child(icon(page, t.accent, 16.)),
                         )
                         .child(
@@ -2159,7 +2154,7 @@ fn notice(s: Studio) -> AnyElement {
                         .child(
                             action(page.name(), move || s.go(page))
                                 .px(px(4.))
-                                .tooltip(line(page.name(), 12., t.fg))
+                                .tooltip(tip(page.name()))
                                 .child(icon(page, t.accent, 16.)),
                         )
                         .child(
@@ -2314,7 +2309,7 @@ fn toolbar(
     let history = move || {
         action("听写历史", move || show_history(s))
             .disabled(move || s.modal.get() == Some(crate::onboarding::DIALOG))
-            .tooltip(line("听写历史", 12., t.fg))
+            .tooltip(tip("听写历史"))
             .w(px(26.))
             .h(px(26.))
             .px(px(0.))
@@ -2406,7 +2401,7 @@ fn rail(s: Studio, page: Page) -> View {
             .relative()
             .child(
                 nav(s, p, label, p == page, true, false)
-                    .tooltip(raw_line(tip_text, 12., t.fg)),
+                    .tooltip(tip_raw(tip_text)),
             )
             .when(dot, |v| {
                 v.child(
@@ -2731,7 +2726,7 @@ fn settings_nav(s: Studio, page: Page) -> View {
                                 node_button(name, active, go)
                                     .justify_center()
                                     .child(icon)
-                                    .tooltip(line(name, 12., t.fg))
+                                    .tooltip(tip(name))
                             } else {
                                 node_button(name, active, go)
                                     .child(icon)
@@ -3179,7 +3174,7 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
                     .child(
                         button("SRT", false, move || s.export(page, Export::Srt))
                             .disabled(move || busy() || doc.with(String::is_empty))
-                            .tooltip(line("导出字幕，识别时间按分段估算", 12., t.fg)),
+                            .tooltip(tip("导出字幕，识别时间按分段估算")),
                     )
                     .child(
                         button("VTT", false, move || s.export(page, Export::Vtt))
@@ -3453,6 +3448,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         let prev_focus = capture_focus_origin();
         let modal_overlay_ref = element_ref();
         restore_focus_on_unmount(modal_overlay_ref, prev_focus);
+        let about_below_bar = about && !(cfg!(target_os = "macos") && s.layout.get() == Layout::Pro);
         overlay()
             .element_ref(&modal_overlay_ref)
             .absolute()
@@ -3462,12 +3458,12 @@ pub fn dialog(s: Studio) -> AnyElement {
             .items_center()
             .justify_center()
             .p(px(if scenes || templates {0.}else{24.}))
-            .when(about, |v| v.pt(px(66.)))
+            .when(about_below_bar, |v| v.pt(px(66.)))
             .child(
                 view()
                     .absolute()
                     .inset(px(0.))
-                    .when(about, |v| v.top(px(42.)))
+                    .when(about_below_bar, |v| v.top(px(42.)))
                     .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
                     .bind_opacity(&scrim)
                     .on_press(close),
@@ -3528,6 +3524,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .border_1()
                     .border_color(rgb(t.edge))
                     .bg(t.overlay_bg())
+                    .when(t.glass, |v| v.backdrop_blur(px(12.)))
                     .shadow(menu_shadow())
                     .role(if is_alert_dialog {
                         AccessibilityRole::AlertDialog

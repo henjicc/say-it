@@ -1481,6 +1481,7 @@ fn provider_dropdown(s: Studio) -> View {
                         .border_1()
                         .border_color(rgb(t.edge))
                         .bg(t.overlay_bg())
+                        .when(t.glass, |v| v.backdrop_blur(px(12.)))
                         .shadow(menu_shadow())
                         .p(px(4.))
                         .children(providers.into_iter().enumerate().map(move |(idx, item)| {
@@ -1506,7 +1507,7 @@ fn provider_dropdown(s: Studio) -> View {
                                 } else if cursor.get() == Some(idx) {
                                     t.hover_bg()
                                 } else {
-                                    t.overlay_bg()
+                                    rgba(0)
                                 }
                             })
                             .hover(move |v| v.bg(t.hover_bg()))
@@ -1575,6 +1576,7 @@ fn clear_confirm_modal(s: Studio, open: Signal<bool>) -> View {
                     .border_1()
                     .border_color(rgb(t.edge))
                     .bg(t.overlay_bg())
+                    .when(t.glass, |v| v.backdrop_blur(px(12.)))
                     .shadow(menu_shadow())
                     .role(AccessibilityRole::AlertDialog)
                     .label(crate::i18n::t("清除云端词表").into_owned())
@@ -1691,11 +1693,7 @@ pub fn hotwords_tab(s: Studio) -> View {
                                     view().w(px(88.)).flex_row().justify_end().pr(px(4.)).child(
                                         line("权重", 11.5, t.subtle)
                                             .font_weight(FontWeight::MEDIUM)
-                                            .tooltip(line(
-                                                "数值越高，发音相近时越优先识别成这个词。部分识别服务不支持此设置。",
-                                                12.,
-                                                t.fg,
-                                            )),
+                                            .tooltip(tip("数值越高，发音相近时越优先识别成这个词。部分识别服务不支持此设置。")),
                                     ),
                                 )
                                 .child(view().w(px(32.))),
@@ -1716,11 +1714,7 @@ pub fn hotwords_tab(s: Studio) -> View {
             move || has_bailian_sync(s),
             move || {
                 view()
-                    .child(group("供应商同步").tooltip(line(
-                        "需要云端热词表的服务会自动同步，你无需手动上传。",
-                        12.,
-                        t.fg,
-                    )))
+                    .child(group("供应商同步").tooltip(tip("需要云端热词表的服务会自动同步，你无需手动上传。")))
                     .child(
                         row(
                             "云端词表",
@@ -1744,11 +1738,7 @@ pub fn hotwords_tab(s: Studio) -> View {
                                         .disabled(move || s.lexicon.busy.get()),
                                 ),
                         )
-                        .tooltip(line(
-                            "获取会用云端词表替换当前热词列表，上下文模板不受影响。",
-                            12.,
-                            t.fg,
-                        )),
+                        .tooltip(tip("获取会用云端词表替换当前热词列表，上下文模板不受影响。")),
                     )
                     .child(dynamic(move || {
                         let lines = s.lexicon.results.get();
@@ -1802,11 +1792,7 @@ pub fn context_tab(s: Studio) -> View {
                         .child(
                             line("模板", 12., t.muted)
                                 .font_weight(FontWeight::MEDIUM)
-                                .tooltip(line(
-                                    "在这里写下录音中可能出现的人名、术语和背景信息，帮助支持此功能的模型识别。请写出具体人名或术语，只有笼统描述无法帮助纠正这些词。留空则不使用；点击“插入热词”可带上热词表。",
-                                    12.,
-                                    t.fg,
-                                )),
+                                .tooltip(tip("在这里写下录音中可能出现的人名、术语和背景信息，帮助支持此功能的模型识别。请写出具体人名或术语，只有笼统描述无法帮助纠正这些词。留空则不使用；点击“插入热词”可带上热词表。")),
                         )
                         .child(
                             button("插入热词", false, move || {
@@ -1849,11 +1835,7 @@ pub fn context_tab(s: Studio) -> View {
                         .child(
                             line("发送内容预览", 12., t.muted)
                                 .font_weight(FontWeight::MEDIUM)
-                                .tooltip(line(
-                                    "这里是识别时会使用的背景文字，最多保留 400 个字符。",
-                                    12.,
-                                    t.fg,
-                                )),
+                                .tooltip(tip("这里是识别时会使用的背景文字，最多保留 400 个字符。")),
                         )
                         .child(
                             text(move || {

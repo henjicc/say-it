@@ -105,7 +105,7 @@ pub fn load_row(s: Studio) -> View {
                 })
         }),
     )
-    .tooltip(dynamic(move || {
+    .tooltip(tooltip_box(dynamic(move || {
         line(
             if can_align(s) {
                 "导入或粘贴原始文稿，按音频自动匹配每句起止时间并生成精准字幕。"
@@ -115,7 +115,7 @@ pub fn load_row(s: Studio) -> View {
             12.,
             t.fg,
         )
-    }))
+    })))
 }
 
 fn can_align(s: Studio) -> bool {

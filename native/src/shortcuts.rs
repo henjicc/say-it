@@ -2285,11 +2285,7 @@ pub fn assistant_label(s: Studio, index: usize) -> Option<String> {
 }
 
 pub fn caption_row(s: Studio) -> View {
-    row("快捷键", recorder(s, CAPTION_KEY, false)).tooltip(line(
-        "按一下开始实时字幕，再按一下结束。",
-        12.,
-        theme().fg,
-    ))
+    row("快捷键", recorder(s, CAPTION_KEY, false)).tooltip(tip("按一下开始实时字幕，再按一下结束。"))
 }
 
 fn trigger_mode_dropdown(
@@ -2442,6 +2438,7 @@ fn trigger_mode_dropdown(
                         .border_1()
                         .border_color(rgb(t.edge))
                         .bg(t.overlay_bg())
+                        .when(t.glass, |v| v.backdrop_blur(px(12.)))
                         .shadow(menu_shadow())
                         .children([(false, "按一下"), (true, "按住")].into_iter().enumerate().map(|(idx, (hold_val, lbl))| {
                             let active = cur_hold == hold_val;
@@ -3147,11 +3144,7 @@ fn mode_with_pending(
                 })
                 .disabled(disabled)
                 .when(is_mac_caps, |v| {
-                    v.tooltip(line(
-                        "macOS 上 CapsLock 仅支持按一下开关模式",
-                        12.,
-                        t.fg,
-                    ))
+                    v.tooltip(tip("macOS 上 CapsLock 仅支持按一下开关模式"))
                 })
                 .flex_1()
                 .h_full()
@@ -3214,11 +3207,7 @@ pub fn rows(s: Studio) -> View {
                 })
                 .disabled(move || count.get() >= Shortcuts::LIMIT),
             )
-            .tooltip(line(
-                "可添加多个备用快捷键，任一快捷键都能独立启动或停止语音输入。",
-                12.,
-                theme().fg,
-            )),
+            .tooltip(tip("可添加多个备用快捷键，任一快捷键都能独立启动或停止语音输入。")),
         )
         .child(dynamic(move || {
             view().children((1..count.get()).map(move |i| {

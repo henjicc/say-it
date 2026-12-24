@@ -202,10 +202,10 @@ pub fn controls(s: Studio, pro: bool) -> View {
     };
     let enabled = move || s.prefs.with(Preferences::context_enabled);
     view().child(row(name,reading_switch(s,name))
-        .tooltip(line("听写时在本机识别当前窗口文字，辅助识别专有名词。使用在线润色时会单独提醒。",12.,theme().fg)))
+        .tooltip(tip("听写时在本机识别当前窗口文字，辅助识别专有名词。使用在线润色时会单独提醒。")))
         .child(when(enabled,move||{
             let v=row(mask,privacy_switch(s,mask))
-            .tooltip(line("自动遮蔽常见的 API 密钥、手机号、证件号与银行卡号。脱敏可能有遗漏。",12.,theme().fg));
+            .tooltip(tip("自动遮蔽常见的 API 密钥、手机号、证件号与银行卡号。脱敏可能有遗漏。"));
             slide(v,-4.,true,180.)
         }))
         .child(dynamic(move||s.prefs.with(|p|{

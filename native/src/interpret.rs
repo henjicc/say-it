@@ -478,34 +478,18 @@ fn settings(s: Studio, pro: bool) -> View {
                     })
             }
         }))
-        .child(field(s, Input).tooltip(line(
-            "选择说话人使用的麦克风或需要实时同传的系统音频源。",
-            12.,
-            t.fg,
-        )))
-        .child(field(s, Target).tooltip(line(
-            "选择要实时翻译并合成输出的目标语种。",
-            12.,
-            t.fg,
-        )))
+        .child(field(s, Input).tooltip(tip("选择说话人使用的麦克风或需要实时同传的系统音频源。")))
+        .child(field(s, Target).tooltip(tip("选择要实时翻译并合成输出的目标语种。")))
         .child(when(voice, move || {
             view()
-                .child(field(s, Voice).tooltip(line(
-                    "首次锁定适合单人，每句跟随适合多人轮流发言。",
-                    12.,
-                    t.fg,
-                )))
+                .child(field(s, Voice).tooltip(tip("首次锁定适合单人，每句跟随适合多人轮流发言。")))
                 .child(when(
                     move || s.prefs.with(|p| p.interpret.voice == "preset"),
                     move || field(s, Preset),
                 ))
         }))
         .child(section("译音输出"))
-        .child(field(s, OutputMode).tooltip(line(
-            "选择将译后声音送到 OBS 独立音轨、本机音频设备，或仅输出双语文字。",
-            12.,
-            t.fg,
-        )))
+        .child(field(s, OutputMode).tooltip(tip("选择将译后声音送到 OBS 独立音轨、本机音频设备，或仅输出双语文字。")))
         .child(when(
             move || route.get().obs(),
             move || {
@@ -554,11 +538,7 @@ fn settings(s: Studio, pro: bool) -> View {
             },
         ))
         .child(when(move || route.get().local(), move || {
-            field(s, Output).tooltip(line(
-                "选择输出译后声音的扬声器或虚拟声卡设备。",
-                12.,
-                t.fg,
-            ))
+            field(s, Output).tooltip(tip("选择输出译后声音的扬声器或虚拟声卡设备。"))
         }))
         .child(when(voice, move || {
             view()
@@ -576,11 +556,7 @@ fn settings(s: Studio, pro: bool) -> View {
                         )
                         .disabled(locked),
                     )
-                    .tooltip(line(
-                        "佩戴耳机自检译音，避免外放回声导致循环翻译。",
-                        12.,
-                        t.fg,
-                    )),
+                    .tooltip(tip("佩戴耳机自检译音，避免外放回声导致循环翻译。")),
                 )
                 .child(when(
                     move || s.prefs.with(|p| p.interpret.monitor),
@@ -602,26 +578,14 @@ fn settings(s: Studio, pro: bool) -> View {
                 )
                 .disabled(locked),
             )
-            .tooltip(line(
-                "开启后同步推送原文与译文到桌面悬浮窗或 OBS 字幕源。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("开启后同步推送原文与译文到桌面悬浮窗或 OBS 字幕源。")),
         )
         .child(when(
             move || s.prefs.with(|p| p.interpret.subtitles),
             move || {
                 view()
-                    .child(field(s, Subtitle).tooltip(line(
-                        "选择同传双语字幕的输出位置。",
-                        12.,
-                        t.fg,
-                    )))
-                    .child(field(s, Layout).tooltip(line(
-                        "选择字幕同时显示双语或仅显示译文。",
-                        12.,
-                        t.fg,
-                    )))
+                    .child(field(s, Subtitle).tooltip(tip("选择同传双语字幕的输出位置。")))
+                    .child(field(s, Layout).tooltip(tip("选择字幕同时显示双语或仅显示译文。")))
                     .child(row(
                         "样式与接入",
                         button("前往字幕工具设置", false, move || {
@@ -698,7 +662,7 @@ pub fn stage(s: Studio, compact: bool) -> View {
           .child(dynamic(move||view().flex_row().gap(px(6.)).items_center()
              .child(glyph(if route.get()==Route::Silent{"M11 5 6 9H3v6h3l5 4zM16 9l6 6M22 9l-6 6"}else{AUDIO_OUT},t.subtle,14.))
              .child(line(ROUTES.iter().find(|v|v.0==route.get()).unwrap().2,12.,t.subtle))))
-          .child(copy_button(move||a.copy(),s.message).disabled(empty).tooltip(line("复制全部文本",12.,t.fg)))
+          .child(copy_button(move||a.copy(),s.message).disabled(empty).tooltip(tip("复制全部文本")))
           .child(tool("导出译音与字幕","M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5",move||{a.export.set(ExportOptions{kind:if empty(){3}else{0},..Default::default()});s.modal.set(Some(EXPORT))}).disabled(pending))
           .child(tool("清空当前记录","M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 11v5M14 11v5",move||a.clear()).disabled(pending)))
         .child(view().mt(px(14.)).when(!compact,|v|v.min_h(px(220.))).child(dynamic(move||{

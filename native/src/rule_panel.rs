@@ -150,10 +150,10 @@ impl Item {
             main.child(self.field("查找词，例如 克劳德",|r|r.find.clone(),|r,v|r.find=v))
                 .child(line("→",13.,t.subtle))
                 .child(self.field(replace_placeholder,|r|r.replacement.clone(),|r,v|r.replacement=v))
-                .child(self.flag('i',"Aa").tooltip(line("忽略大小写",12.,t.fg)))
+                .child(self.flag('i',"Aa").tooltip(tip("忽略大小写")))
                 .child(dynamic(move||{
                     let active=open()||self.read(|r|!r.aliases.is_empty()||!r.blacklist.is_empty());
-                    action("别名与上下文黑名单",expand).tooltip(line("别名与上下文黑名单",12.,t.fg))
+                    action("别名与上下文黑名单",expand).tooltip(tip("别名与上下文黑名单"))
                         .px(px(0.)).w(px(30.)).child(glyph("M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4",if active{t.accent}else{t.muted},16.))
                 }))
                 .child(self.remove())
@@ -166,7 +166,7 @@ impl Item {
                 .child(when(move||self.read(|r|validate_local_rule(r).is_err()),move||line("正则无效",11.,t.err).flex_none()))
                 .child(view().flex_1())
                 .child(view().transition_transform().duration(duration(180.)).rotate(move||deg(if open(){90.}else{0.})).child(glyph(NEXT,t.faint,11.)))
-                .when_some(note,|v,n|v.tooltip(line(n,12.,t.fg))))
+                .when_some(note,|v,n|v.tooltip(tip(n))))
         };
         view().child(main).child(when(open,move||self.details(find,builtin)))
             .when(find,|v|v.child(when(move||!open()&&self.read(|r|!r.aliases.is_empty()||!r.blacklist.is_empty()),move||
@@ -317,7 +317,7 @@ impl List{
         let title=if allow_bare{"批量文本编辑字幕过滤规则"}else{"批量文本编辑本地规则"};
         overlay().element_ref(&modal_ref).absolute().inset(px(0.)).items_center().justify_center().p(px(20.)).on_cancel(close)
         .child(view().absolute().inset(px(0.)).bg(rgba(if dark(){0x000000ad}else{0x0f172a4d})).bind_opacity(&scrim).on_press(close))
-        .child(view().role(AccessibilityRole::Dialog).label(crate::i18n::t(title).into_owned()).w_full().max_w(px(672.)).max_h(relative(1.)).bg(t.overlay_bg()).rounded(px(10.)).border_1().border_color(rgb(t.edge)).shadow(menu_shadow())
+        .child(view().role(AccessibilityRole::Dialog).label(crate::i18n::t(title).into_owned()).w_full().max_w(px(672.)).max_h(relative(1.)).bg(t.overlay_bg()).when(t.glass, |v| v.backdrop_blur(px(12.))).rounded(px(10.)).border_1().border_color(rgb(t.edge)).shadow(menu_shadow())
             .bind_opacity(&phase).bind_scale(&phase.mul(0.025).add(0.975)).bind_translate_y(&offset)
             .child(view().flex_row().items_center().px(px(20.)).h(px(54.)).border_b_1().border_color(rgb(t.line))
                 .child(line(title,15.,t.fg).font_weight(FontWeight::BOLD).flex_1()).child(tool("关闭",CLOSE,close)))
@@ -606,11 +606,7 @@ pub fn subtitle_filter(s: Studio, compact: bool) -> View {
                     },
                 ),
             )
-            .tooltip(line(
-                "在字幕显示或推送到 OBS 前，本地实时执行查找替换与正则规则。查找替换支持大小写、全半角与词内分隔符变体匹配。",
-                12.,
-                t.fg,
-            )),
+            .tooltip(tip("在字幕显示或推送到 OBS 前，本地实时执行查找替换与正则规则。查找替换支持大小写、全半角与词内分隔符变体匹配。")),
         )
         .child(when(
             move || s.prefs.with(|p| p.subtitle_filter.enabled),
@@ -635,18 +631,10 @@ pub fn subtitle_filter(s: Studio, compact: bool) -> View {
                                         |p| p.subtitle_filter.filter_translation = !p.subtitle_filter.filter_translation,
                                     )),
                             )
-                            .tooltip(line(
-                                "可分别控制是否过滤原文与译文；双语模式下彼此独立生效。",
-                                12.,
-                                t.fg,
-                            )),
+                            .tooltip(tip("可分别控制是否过滤原文与译文；双语模式下彼此独立生效。")),
                         )
                         .child(
-                            crate::picker::dropdown(s, crate::picker::Picker::FilterMask).tooltip(line(
-                                "查找替换规则的“替换为”留空时使用此默认方式；星号遮挡自动对齐词长（3–6 个星号）。",
-                                12.,
-                                t.fg,
-                            )),
+                            crate::picker::dropdown(s, crate::picker::Picker::FilterMask).tooltip(tip("查找替换规则的“替换为”留空时使用此默认方式；星号遮挡自动对齐词长（3–6 个星号）。")),
                         )
                         .child(when(
                             move || s.prefs.with(|p| p.subtitle_filter.mask_mode == "custom"),
@@ -689,11 +677,7 @@ pub fn subtitle_filter(s: Studio, compact: bool) -> View {
                                     },
                                 ),
                             )
-                            .tooltip(line(
-                                "识别或流式翻译进行中若句尾出现多词或缩写屏蔽词的前半段，暂缓露出直到确认未命中，避免直播画面短暂闪现敏感词。",
-                                12.,
-                                t.fg,
-                            )),
+                            .tooltip(tip("识别或流式翻译进行中若句尾出现多词或缩写屏蔽词的前半段，暂缓露出直到确认未命中，避免直播画面短暂闪现敏感词。")),
                         ),
                     -4.,
                     true,
@@ -736,7 +720,7 @@ pub fn optimize(s:Studio, doc:crate::state::Document)->View{
     let key=if cfg!(target_os="macos"){"⌘Z"}else{"Ctrl+Z"};
     view().flex_row().items_center()
         .child(action("本地优化",main).pr(px(6.)).h(px(28.)).disabled(disabled)
-            .tooltip(text(move||{
+            .tooltip(tooltip_box(text(move||{
                 let raw = if doc.track.with(Vec::is_empty) { "当前没有可优化的字幕".into() }
                 else {
                     s.prefs.with(|p|{
@@ -754,7 +738,7 @@ pub fn optimize(s:Studio, doc:crate::state::Document)->View{
                     })
                 };
                 crate::i18n::t(&raw).into_owned()
-            }).font_family(FONT).text_size(px(12.)).text_color(rgb(t.fg)))
+            }).font_family(FONT).text_size(px(12.)).line_height(nsh_core::LineHeight::Multiple(1.45)).text_color(rgb(t.fg))))
             .child(glyph("M3 18l14-14 3 3L6 21zM12 9l3 3M6 2v6M3 5h6M18 14v6M15 17h6",t.muted,14.))
             .child(line("本地优化",12.,t.fg)))
         .child(crate::timeline::menu(s,shown,arrow,false,224.,move||{
@@ -778,7 +762,7 @@ pub fn optimize(s:Studio, doc:crate::state::Document)->View{
                         .gap(px(8.)).h(px(28.)).disabled(custom&&count==0)
                         .child(glyph(path,t.fg,14.)).child(line(&preset.label,12.,t.fg).flex_1())
                         .when(custom,|v|v.child(line(format!("{count} 条"),11.,t.subtle)))
-                        .tooltip(line(&preset.description,12.,t.fg))
+                        .tooltip(tip(&preset.description))
                 }))
                 .child(view().my(px(4.)).h(px(1.)).bg(rgb(t.line)))
                 .child(action("管理本地规则",move||{close();s.modal.set(Some((Page::Lexicon,1)))}).justify_start().gap(px(8.)).h(px(28.))

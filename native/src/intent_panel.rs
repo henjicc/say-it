@@ -25,7 +25,7 @@ fn option(
 ) -> View {
     crate::panels::pref(s, name, field)
         .min_h(px(44.))
-        .tooltip(line(hint, 12., theme().fg))
+        .tooltip(tip(hint))
 }
 
 fn ignored(s: Studio) -> View {
@@ -44,11 +44,7 @@ fn ignored(s: Studio) -> View {
     };
     let ignored = computed(move || s.prefs.with(|p| p.intent_scope.ignored.clone()));
     view()
-        .child(group("忽略软件名单").pt(px(26.)).pb(px(12.)).tooltip(line(
-            "在这些软件里使用语音输入时，跳过自动意图识别，只做听写与润色。",
-            12.,
-            t.fg,
-        )))
+        .child(group("忽略软件名单").pt(px(26.)).pb(px(12.)).tooltip(tip("在这些软件里使用语音输入时，跳过自动意图识别，只做听写与润色。")))
         .child(line("从运行中或本地软件添加", 12., t.muted))
         .child(
             view()
@@ -142,11 +138,7 @@ pub fn dialog(s: Studio) -> View {
     let pro = s.layout.get_untracked() == Layout::Pro;
     let body = view()
         .p(px(20.))
-        .child(group("允许自动触发").pt(px(2.)).pb(px(8.)).tooltip(line(
-            "关闭某项后，语音输入快捷键不会自动触发它，仍可通过「助手」中的专属快捷键使用。",
-            12.,
-            t.fg,
-        )))
+        .child(group("允许自动触发").pt(px(2.)).pb(px(8.)).tooltip(tip("关闭某项后，语音输入快捷键不会自动触发它，仍可通过「助手」中的专属快捷键使用。")))
         .child(option(
             s,
             "选区改写",

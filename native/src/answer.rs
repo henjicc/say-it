@@ -124,8 +124,71 @@ impl OverlaySpec for Dock {
     }
 }
 
+fn localize_view_for(locale: crate::i18n::Locale, mut view: AnswerView) -> AnswerView {
+    view.label = crate::i18n::t_for(locale, &view.label).into_owned();
+    for step in &mut view.steps {
+        step.label = crate::i18n::t_for(locale, &step.label).into_owned();
+    }
+    if let Some(err) = view.error.as_deref() {
+        view.error = Some(crate::i18n::t_for(locale, err).into_owned());
+    }
+    if let Some(perm) = view.pending_permission.as_mut() {
+        perm.title = crate::i18n::t_for(locale, &perm.title).into_owned();
+    }
+    view
+}
+
+fn localize_command_for(locale: crate::i18n::Locale, command: Command) -> Command {
+    match command {
+        Command::Show {
+            view,
+            pointer,
+            work,
+            focus,
+            motion,
+            dock_rect,
+            open_history,
+        } => Command::Show {
+            view: localize_view_for(locale, view),
+            pointer,
+            work,
+            focus,
+            motion,
+            dock_rect,
+            open_history,
+        },
+        Command::Update(view) => Command::Update(localize_view_for(locale, view)),
+        Command::ShowCapsule {
+            phase,
+            text,
+            pointer,
+            work,
+            anchor,
+        } => Command::ShowCapsule {
+            phase,
+            text: if phase == CapsulePhase::Listening || text.is_empty() {
+                text
+            } else {
+                crate::i18n::t_for(locale, &text).into_owned()
+            },
+            pointer,
+            work,
+            anchor,
+        },
+        Command::UpdateCapsule { phase, text } => Command::UpdateCapsule {
+            phase,
+            text: if phase == CapsulePhase::Listening || text.is_empty() {
+                text
+            } else {
+                crate::i18n::t_for(locale, &text).into_owned()
+            },
+        },
+        other => other,
+    }
+}
+
 fn post(command: Command) {
-    host::post::<Card>(command)
+    host::post::<Card>(localize_command_for(crate::i18n::current(), command))
 }
 fn hide_dock() {
     host::post_if_started::<Dock>(DockCommand::HideImmediate)
@@ -162,7 +225,7 @@ pub(crate) fn look(
     look.theme.custom_background = (!colors.soft).then(|| {
         colors
             .background
-            .filter(|&c| !follow_system || crate::widgets::same_tone(c, dark))
+            .filter(|&c| crate::widgets::same_tone(c, dark))
             .map(rgb)
             .unwrap_or(default_bg)
     });
@@ -1040,15 +1103,15 @@ impl Session {
         } else {
             DockStatus::Done
         };
+        let raw_title = view.question.as_deref().unwrap_or(&view.label);
+        let title = if view.question.is_some() {
+            raw_title.to_owned()
+        } else {
+            crate::i18n::t(raw_title).into_owned()
+        };
         DockBubble {
             id: view.session_id.clone(),
-            title: view
-                .question
-                .as_deref()
-                .unwrap_or(&view.label)
-                .chars()
-                .take(40)
-                .collect(),
+            title: title.chars().take(40).collect(),
             status,
             unread,
             ..Default::default()
@@ -3953,5 +4016,83 @@ mod tests {
         assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
         assert!(session.insert_gen != old_gen);
         assert!(!session.inserting);
+    }
+
+    #[test]
+    fn look_rejects_opposite_tone_custom_background_even_when_fixed_theme() {
+        let orb = crate::application::OrbAppearance::default();
+        // 固定深色模式下，浅色自定义背景必须被丢弃并回落到深色默认底色。
+        let dark_look = look(
+            true,
+            false,
+            crate::application::Colors {
+                background: Some(0xf8f9fb),
+                soft: false,
+                ..Default::default()
+            },
+            &orb,
+        );
+        assert_eq!(dark_look.theme.custom_background, Some([17, 19, 24]));
+
+        // 固定浅色模式下，深色自定义背景同样回落到浅色默认底色。
+        let light_look = look(
+            false,
+            false,
+            crate::application::Colors {
+                background: Some(0x18181b),
+                soft: false,
+                ..Default::default()
+            },
+            &orb,
+        );
+        assert_eq!(light_look.theme.custom_background, Some([246, 248, 251]));
+    }
+
+    #[test]
+    fn localize_command_translates_answer_view_steps_errors_and_thinking_capsule() {
+        let mut view = fresh("新对话");
+        view.error = Some("请先在助手中选择问答模型。".into());
+        view.steps.push(AnswerStep {
+            label: "正在截取当前窗口画面".into(),
+            state: StepState::Active,
+        });
+        view.steps.push(AnswerStep {
+            label: "Bash（失败）".into(),
+            state: StepState::Done,
+        });
+        let Command::Update(localized) =
+            localize_command_for(crate::i18n::Locale::En, Command::Update(view))
+        else {
+            panic!("expected Update");
+        };
+        assert_eq!(localized.label, "New Chat");
+        assert_eq!(
+            localized.error.as_deref(),
+            Some("Please select a Q&A model in Assistant first.")
+        );
+        assert_eq!(localized.steps[0].label, "Capturing active window");
+        assert_eq!(localized.steps[1].label, "Bash (Failed)");
+
+        // Listening 阶段保留用户听写原文，Thinking 阶段翻译状态文案。
+        let Command::UpdateCapsule { text: listen, .. } = localize_command_for(
+            crate::i18n::Locale::En,
+            Command::UpdateCapsule {
+                phase: CapsulePhase::Listening,
+                text: "新对话".into(),
+            },
+        ) else {
+            panic!("expected UpdateCapsule");
+        };
+        assert_eq!(listen, "新对话");
+        let Command::UpdateCapsule { text: think, .. } = localize_command_for(
+            crate::i18n::Locale::En,
+            Command::UpdateCapsule {
+                phase: CapsulePhase::Thinking,
+                text: "正在截取当前窗口画面".into(),
+            },
+        ) else {
+            panic!("expected UpdateCapsule");
+        };
+        assert_eq!(think, "Capturing active window");
     }
 }

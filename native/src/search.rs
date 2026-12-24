@@ -579,6 +579,9 @@ impl Target {
         if !s.try_go(item.page) {
             return;
         }
+        if item.page == Models {
+            s.active_custom_provider.set(None);
+        }
         let pro = s.layout.get_untracked() == Layout::Pro;
         s.tab.set(effective_tab(item, pro));
         self.hit.set(Some(item));
@@ -809,6 +812,7 @@ pub fn field(s: Studio, target: Target) -> View {
                 .border_1()
                 .border_color(rgb(t.edge))
                 .bg(t.overlay_bg())
+                .when(t.glass, |v| v.backdrop_blur(px(12.)))
                 .shadow(menu_shadow())
                 .rounded(px(8.))
                 .p(px(6.))

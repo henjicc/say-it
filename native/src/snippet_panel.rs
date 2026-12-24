@@ -283,7 +283,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                                         .border_1()
                                                         .border_color(rgb(t.line))
                                                         .bg(t.surface_bg())
-                                                        .tooltip(line(code_tip, 12., t.fg))
+                                                        .tooltip(tip(code_tip))
                                                         .child(
                                                             text(item.shortcut_code.clone())
                                                                 .font_family(MONO)
@@ -504,11 +504,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                             },
                         ),
                     )
-                    .tooltip(line(
-                        "仅在整句说出触发词时生效：容忍轻微同音错别字（如「开票新息」→「开票信息」）；句中提到绝不误触，两条短语同音碰撞时自动放弃。",
-                        12.,
-                        t.fg,
-                    )),
+                    .tooltip(tip("仅在整句说出触发词时生效：容忍轻微同音错别字（如「开票新息」→「开票信息」）；句中提到绝不误触，两条短语同音碰撞时自动放弃。")),
                 )
                 .child(list_header)
                 .child(list_body)
@@ -650,10 +646,10 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
         "新建快捷短语"
     };
 
-    let field_label = move |label: &'static str, tip: Option<&'static str>| {
+    let field_label = move |label: &'static str, hint: Option<&'static str>| {
         let l = line(label, 12., t.muted).font_weight(FontWeight::MEDIUM);
-        match tip {
-            Some(hint) => l.tooltip(line(hint, 12., t.fg)),
+        match hint {
+            Some(hint) => l.tooltip(tip(hint)),
             None => l,
         }
     };
@@ -719,6 +715,7 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
                 .max_w(px(512.))
                 .max_h(relative(1.))
                 .bg(t.overlay_bg())
+                .when(t.glass, |v| v.backdrop_blur(px(12.)))
                 .rounded(px(10.))
                 .border_1()
                 .border_color(rgb(t.edge))
@@ -792,11 +789,7 @@ fn editor_modal(s: Studio, mode: EditorMode, open: Signal<Option<EditorMode>>) -
                                                 })
                                                 .h(px(22.))
                                                 .px(px(6.))
-                                                .tooltip(line(
-                                                    format!("{hint}（插入 {token}）"),
-                                                    12.,
-                                                    t.fg,
-                                                ))
+                                                .tooltip(tip(format!("{hint}（插入 {token}）")))
                                                 .child(line(format!("+{label}"), 11., t.subtle))
                                             }),
                                         )),

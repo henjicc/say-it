@@ -3265,6 +3265,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                             .border_1()
                                             .border_color(rgb(t.edge))
                                             .bg(t.overlay_bg())
+                                            .when(t.glass, |v| v.backdrop_blur(px(12.)))
                                             .shadow(menu_shadow())
                                             .p(px(4.))
                                             .child(
@@ -3305,7 +3306,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                                                     {
                                                                         t.hover_bg()
                                                                     } else {
-                                                                        t.overlay_bg()
+                                                                        rgba(0)
                                                                     }
                                                                 })
                                                                 .hover(move |v| v.bg(t.hover_bg()))

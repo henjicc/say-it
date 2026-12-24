@@ -890,15 +890,11 @@ pub fn panel(s: Studio) -> View {
                         )
                         .disabled(move || isolated_blocked || s.ime.busy.get()),
                     )
-                    .tooltip(line(
-                        if isolated_blocked {
+                    .tooltip(tip(if isolated_blocked {
                             IME_ISOLATION_BLOCK_REASON
                         } else {
                             "默认关闭的可选功能。开启后将下载拼音词库并请求一次 Windows 管理员授权，无需重启即可在语言栏切换；关闭后自动移除语言栏条目。"
-                        },
-                        12.,
-                        t.fg,
-                    )),
+                        })),
                 )
                 .when(isolated_blocked, |v| {
                     v.child(dynamic(move || {
@@ -1067,11 +1063,7 @@ pub fn panel(s: Studio) -> View {
                         .child(
                             view()
                                 .child(group("输入方案").pt(px(0.)))
-                                .child(dropdown(s, Picker::ImeScheme).tooltip(line(
-                                    "支持全拼与主流双拼布局，切换后实时生效。",
-                                    12.,
-                                    t.fg,
-                                )))
+                                .child(dropdown(s, Picker::ImeScheme).tooltip(tip("支持全拼与主流双拼布局，切换后实时生效。")))
                                 .child(
                                     toggle(
                                         "选词学习",
@@ -1082,11 +1074,7 @@ pub fn panel(s: Studio) -> View {
                                             })
                                         },
                                     )
-                                    .tooltip(line(
-                                        "水杉在本机学习组词习惯。同一拼音下重复选中一个词后，它会逐步靠前。关闭后保留已有记录。",
-                                        12.,
-                                        t.fg,
-                                    )),
+                                    .tooltip(tip("水杉在本机学习组词习惯。同一拼音下重复选中一个词后，它会逐步靠前。关闭后保留已有记录。")),
                                 )
                                 .child(
                                     toggle(
@@ -1099,11 +1087,7 @@ pub fn panel(s: Studio) -> View {
                                             })
                                         },
                                     )
-                                    .tooltip(line(
-                                        "输入时为相邻键误触、字母颠倒、多打或漏打提供纠错候选。",
-                                        12.,
-                                        t.fg,
-                                    )),
+                                    .tooltip(tip("输入时为相邻键误触、字母颠倒、多打或漏打提供纠错候选。")),
                                 )
                                 .child(
                                     toggle(
@@ -1114,11 +1098,7 @@ pub fn panel(s: Studio) -> View {
                                                 .update(|p| p.ime.fuzzy_pinyin = !p.ime.fuzzy_pinyin)
                                         },
                                     )
-                                    .tooltip(line(
-                                        "开启后对前后鼻音（ang/an、eng/en、ing/in、ian/iang、uan/uang）进行容错匹配；不混同平翘舌与 l/n，避免高频误词。",
-                                        12.,
-                                        t.fg,
-                                    )),
+                                    .tooltip(tip("开启后对前后鼻音（ang/an、eng/en、ing/in、ian/iang、uan/uang）进行容错匹配；不混同平翘舌与 l/n，避免高频误词。")),
                                 )
                                 .child(
                                     toggle(
@@ -1130,17 +1110,9 @@ pub fn panel(s: Studio) -> View {
                                             })
                                         },
                                     )
-                                    .tooltip(line(
-                                        "轻按 Shift 键在中文与英文直通模式间快速切换。",
-                                        12.,
-                                        t.fg,
-                                    )),
+                                    .tooltip(tip("轻按 Shift 键在中文与英文直通模式间快速切换。")),
                                 )
-                                .child(dropdown(s, Picker::ImePageSize).tooltip(line(
-                                    "单页候选条展示的词条个数（3 至 9 个）。",
-                                    12.,
-                                    t.fg,
-                                ))),
+                                .child(dropdown(s, Picker::ImePageSize).tooltip(tip("单页候选条展示的词条个数（3 至 9 个）。"))),
                         )
                         .child(
                             view()
@@ -1156,19 +1128,11 @@ pub fn panel(s: Studio) -> View {
                                             })
                                         },
                                     )
-                                    .tooltip(line(
-                                        "窗口切换时提取当前屏幕中的专有名词、人名与代码标识符，零延迟展示在候选栏第 2~3 位；密码框与隐私黑名单应用内自动静默。",
-                                        12.,
-                                        t.fg,
-                                    )),
+                                    .tooltip(tip("窗口切换时提取当前屏幕中的专有名词、人名与代码标识符，零延迟展示在候选栏第 2~3 位；密码框与隐私黑名单应用内自动静默。")),
                                 )
                                 .child(
                                     view()
-                                        .child(dropdown(s, Picker::ImeRanking).tooltip(line(
-                                            "基础排序使用水杉词库和选词习惯。水杉神经重排结合上文逐键排序。说吧 AI 在停顿时结合上文和屏幕内容重排。混合增强先用水杉，仅在有上下文的长句停顿时追加 AI 判断。",
-                                            12.,
-                                            t.fg,
-                                        )))
+                                        .child(dropdown(s, Picker::ImeRanking).tooltip(tip("基础排序使用水杉词库和选词习惯。水杉神经重排结合上文逐键排序。说吧 AI 在停顿时结合上文和屏幕内容重排。混合增强先用水杉，仅在有上下文的长句停顿时追加 AI 判断。")))
                                         .child(dynamic(move || {
                                             let ready = s.preview
                                                 || s.ime.phase.get() == "ready";
@@ -1207,11 +1171,7 @@ pub fn panel(s: Studio) -> View {
                                             })
                                         },
                                     )
-                                    .tooltip(line(
-                                        "处于拼音组合状态时按 Ctrl + Enter，针对漏字母、错序或同音专词生成整句纠错建议；非输入拼音时不拦截软件原有快捷键。",
-                                        12.,
-                                        t.fg,
-                                    )),
+                                    .tooltip(tip("处于拼音组合状态时按 Ctrl + Enter，针对漏字母、错序或同音专词生成整句纠错建议；非输入拼音时不拦截软件原有快捷键。")),
                                 ),
                         )
                         .child(
@@ -1235,11 +1195,7 @@ pub fn panel(s: Studio) -> View {
                                         ))
                                         .child(line("重新部署", 12.5, t.fg)),
                                     )
-                                    .tooltip(line(
-                                        "重新校验系统输入法注册与词库文件；系统更新或词库异常时可使用。",
-                                        12.,
-                                        t.fg,
-                                    )),
+                                    .tooltip(tip("重新校验系统输入法注册与词库文件；系统更新或词库异常时可使用。")),
                                 )
                                 .child(
                                     line("Beta 阶段提示：部分强内核反作弊游戏可能拦截第三方未签名输入法模块，游玩时切换回系统默认输入法即可；若说吧主程序退出，输入法会自动静默直通英文。", 12., t.subtle)

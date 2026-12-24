@@ -2167,6 +2167,14 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Context applied: {p}"),
         ));
     }
+    if let Some(head) = s.strip_suffix("（失败）") {
+        let head_t = sub(head);
+        return Some(pick(
+            locale,
+            format!("{head_t}（失敗）"),
+            format!("{head_t} (Failed)"),
+        ));
+    }
     if let Some((fmt, count)) = split_pattern(s, "", " · ", " 条字幕") {
         return Some(pick(
             locale,
@@ -3791,6 +3799,26 @@ mod tests {
         assert_eq!(
             t_for(Locale::En, "读取官方模型列表失败：timeout"),
             "Failed to fetch official model catalog: timeout"
+        );
+        assert_eq!(
+            t_for(Locale::En, "缺少必选占位符 {{text}}"),
+            "Missing required placeholder {{text}}"
+        );
+        assert_eq!(
+            t_for(Locale::En, "麦克风正被「音频调校」占用，结束后再试"),
+            "Microphone is in use by \"Audio Tuning\". Finish that task and try again."
+        );
+        assert_eq!(
+            t_for(Locale::En, "数据目录不存在或无法访问"),
+            "Data directory does not exist or cannot be accessed"
+        );
+        assert_eq!(
+            t_for(Locale::En, "正在执行工具（失败）"),
+            "Running tool (Failed)"
+        );
+        assert_eq!(
+            t_for(Locale::ZhHant, "正在执行工具（失败）"),
+            "正在執行工具（失敗）"
         );
         // 未知用户内容原样保留
         assert_eq!(
