@@ -159,6 +159,12 @@ fn output_override_count(p: &Profile) -> usize {
         + usize::from(p.inject_paste.is_some())
 }
 
+fn is_local_polish_route(route: &str) -> bool {
+    Polish::from_key(route).is_some()
+        || crate::packs::find_installed_extra_pack(route)
+            .is_some_and(|e| e.kind() == crate::packs::ExtraPackKind::Polish)
+}
+
 fn asr_label(p: &Preferences, key: Option<&str>) -> String {
     let Some(raw) = key.filter(|s| !s.trim().is_empty()) else {
         return "跟随全局识别模型".into();
@@ -172,7 +178,16 @@ fn asr_label(p: &Preferences, key: Option<&str>) -> String {
         return extra.display_name();
     }
     if let Some(m) = engine::cloud::models().find(|m| m.id == raw) {
-        return m.label.clone();
+        let available = if engine::cloud::is_apple_speech_id(&m.id) {
+            p.execution != ExecutionMode::Cloud && p.offers_asr(m, Recognition::Dictation)
+        } else {
+            p.execution != ExecutionMode::Local && p.offers_asr(m, Recognition::Dictation)
+        };
+        return if available {
+            m.label.clone()
+        } else {
+            format!("{}（不可用）", m.label)
+        };
     }
     if let Some(c) = p
         .custom_asr_choices(Recognition::Dictation)
@@ -2827,7 +2842,7 @@ fn profile_item(
                                                         return None;
                                                     }
                                                     let online_label = match next_route.as_deref() {
-                                                        Some(r) if Polish::from_key(r).is_some() => None,
+                                                        Some(r) if is_local_polish_route(r) => None,
                                                         Some(r) => p.services.iter().find(|v| v.id == r).map(|v| v.title()),
                                                         None => p.dictation_service().map(|v| v.title()),
                                                     }?;
@@ -2863,11 +2878,26 @@ fn profile_item(
                                                 else {
                                                     return false;
                                                 };
-                                                let Some(tier) = Polish::from_key(route) else {
+                                                if p.dictation_service().is_some() {
                                                     return false;
-                                                };
-                                                p.dictation_service().is_none()
-                                                    && tier != p.selection.local_polish
+                                                }
+                                                let global_extra = p
+                                                    .selection
+                                                    .extra_local_polish
+                                                    .get(crate::services::DICTATION_POLISH)
+                                                    .map(String::as_str);
+                                                if let Some(tier) = Polish::from_key(route) {
+                                                    global_extra.is_some()
+                                                        || tier != p.selection.local_polish
+                                                } else if crate::packs::find_installed_extra_pack(route)
+                                                    .is_some_and(|e| {
+                                                        e.kind() == crate::packs::ExtraPackKind::Polish
+                                                    })
+                                                {
+                                                    global_extra != Some(route)
+                                                } else {
+                                                    false
+                                                }
                                             })
                                         },
                                         move || {
@@ -2895,7 +2925,7 @@ fn profile_item(
                                                             return None;
                                                         }
                                                         let online_label = match prof.llm_route.as_deref() {
-                                                            Some(r) if Polish::from_key(r).is_some() => None,
+                                                            Some(r) if is_local_polish_route(r) => None,
                                                             Some(r) => p.services.iter().find(|svc| svc.id == r).map(|svc| svc.title()),
                                                             None => p.dictation_service().map(|svc| svc.title()),
                                                         }?;
@@ -3168,7 +3198,7 @@ fn profile_item(
                                                                     .as_deref()
                                                                 {
                                                                     Some(r) => {
-                                                                        Polish::from_key(r).is_some()
+                                                                        is_local_polish_route(r)
                                                                     }
                                                                     None => s.prefs.with(|p| {
                                                                         p.dictation_route().is_none()
@@ -3198,7 +3228,7 @@ fn profile_item(
                                                                 line(
                                                                     "本地 SayIt-Polish 模型仅支持内置润色模板；使用该模板请在「模型与隐私」中切为云端大模型。",
                                                                     11.5,
-                                                                    RED,
+                                                                    t.err,
                                                                 )
                                                             },
                                                         )),

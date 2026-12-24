@@ -2,7 +2,8 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-const MARKER: &str = "formal_preferences_import_v16";
+const MARKER: &str = "formal_preferences_import_v17";
+const PROFILES_RULES_V17_IMPORTED: &str = "formal_preferences_import_profiles_rules_v17";
 const CONTEXT_BLOCKED_V16_IMPORTED: &str = "formal_preferences_import_context_blocked_v16";
 const INJECT_METHOD_V15_IMPORTED: &str = "formal_preferences_import_inject_method_v15";
 const TRIGGERS_V14_IMPORTED: &str = "formal_preferences_import_triggers_v14";
@@ -23,8 +24,9 @@ pub(crate) fn import_once(
     let import_inject_method_v15 =
         nsh_core::storage::Storage::get_item(INJECT_METHOD_V15_IMPORTED).is_none();
     let import_context_blocked_v16 =
-        nsh_core::storage::Storage::get_item(CONTEXT_BLOCKED_V16_IMPORTED).is_none()
-            && (!cfg!(windows) || import_inject_method_v15);
+        nsh_core::storage::Storage::get_item(CONTEXT_BLOCKED_V16_IMPORTED).is_none();
+    let import_v17 =
+        nsh_core::storage::Storage::get_item(PROFILES_RULES_V17_IMPORTED).is_none();
     let Some(state) = read_formal_state()? else {
         // 从未安装正式版的早期测试版 Windows 老用户：若本地配置曾落盘为 paste=false，一次性恢复默认粘贴模式。
         if import_inject_method_v15
@@ -65,6 +67,9 @@ pub(crate) fn import_once(
     if import_inject_method_v15 {
         copy_v15_overlay_fields(&mut target, &current_value, &fresh_value, &state);
     }
+    if import_v17 {
+        copy_v17_backfill(&mut target, &current_value, &fresh_value, &state);
+    }
     let mut imported: Preferences =
         serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
     if import_llm {
@@ -77,11 +82,15 @@ pub(crate) fn import_once(
         repair_v15_inject_method(&mut imported, &state);
     }
     if import_context_blocked_v16
+        && current.context_blocked_apps == fresh.context_blocked_apps
         && let Some(apps) = state
             .pointer("/app_settings/dictationPrefs/activeAppContextBlockedApps")
             .and_then(Value::as_array)
     {
         imported.extend_context_blocks(apps.iter().filter_map(Value::as_str));
+    }
+    if import_v17 {
+        repair_v17_profiles_and_rules(&mut imported, &current, &state);
     }
     if imported == current {
         mark_all_markers("no-compatible-settings")?;
@@ -100,6 +109,7 @@ fn mark_all_markers(marker_value: &str) -> Result<(), String> {
         (TRIGGERS_V14_IMPORTED, "v14"),
         (INJECT_METHOD_V15_IMPORTED, "v15"),
         (CONTEXT_BLOCKED_V16_IMPORTED, "v16"),
+        (PROFILES_RULES_V17_IMPORTED, "v17"),
     ] {
         let _ = nsh_core::storage::Storage::set_item(key, val);
     }
@@ -108,7 +118,7 @@ fn mark_all_markers(marker_value: &str) -> Result<(), String> {
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    mark_all_markers("v16")
+    mark_all_markers("v17")
 }
 
 /// 独立于 v8..v11 的 v15 增量迁移：补迁悬浮球位置、会议录制条位置、字幕鼠标穿透与字幕偏移换算。
@@ -616,14 +626,22 @@ fn apply_mapping(target: &mut Value, current: &Value, fresh: &Value, state: &Val
             Value::Bool(dismissed),
         );
     }
-    if let Some(dismissed) = value_at(state, &["assistant", "screenVisionOnlineNoticeDismissed"])
-        .and_then(Value::as_bool)
+    if let Some(dismissed) = value_at(
+        state,
+        &[
+            "app_settings",
+            "assistantPrefs",
+            "screenVisionOnlineNoticeDismissed",
+        ],
+    )
+    .or_else(|| value_at(state, &["assistant", "screenVisionOnlineNoticeDismissed"]))
+    .and_then(Value::as_bool)
     {
         set_if_default(
             target,
             current,
             fresh,
-            &["vision_online_notice_dismissed"],
+            &["assistant", "screen_vision_notice_dismissed"],
             Value::Bool(dismissed),
         );
     }
@@ -638,6 +656,7 @@ fn apply_mapping(target: &mut Value, current: &Value, fresh: &Value, state: &Val
             Value::Bool(!redaction),
         );
     }
+    copy_intent_scene_and_ocr(target, current, fresh, dict);
     copy_ime(target, current, fresh, state);
     copy_theme(target, current, fresh, theme);
     copy_orb(target, current, fresh, state);
@@ -648,9 +667,454 @@ fn apply_mapping(target: &mut Value, current: &Value, fresh: &Value, state: &Val
     copy_hotwords(target, current, fresh, customization);
     copy_rules(target, current, fresh, dict);
     copy_snippets(target, current, fresh, dict);
+    copy_profiles(target, current, fresh, state);
     copy_shortcuts(target, current, fresh, state);
     copy_local_model_modes(target, current, fresh, state);
     copy_assistant_preferences(target, current, fresh, app);
+}
+
+fn copy_v17_backfill(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    if let Some(dict) = state.pointer("/app_settings/dictationPrefs") {
+        copy_intent_scene_and_ocr(target, current, fresh, dict);
+    }
+    if let Some(dismissed) = value_at(
+        state,
+        &[
+            "app_settings",
+            "assistantPrefs",
+            "screenVisionOnlineNoticeDismissed",
+        ],
+    )
+    .or_else(|| value_at(state, &["assistant", "screenVisionOnlineNoticeDismissed"]))
+    .and_then(Value::as_bool)
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["assistant", "screen_vision_notice_dismissed"],
+            Value::Bool(dismissed),
+        );
+    }
+    if let Some(raw_mat) = state
+        .pointer("/floating_orb/glassMaterial")
+        .and_then(Value::as_str)
+        && let Some(mat) = normalize_glass_material(raw_mat)
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["orb", "glass_material"],
+            Value::String(mat.into()),
+        );
+    }
+    copy_profiles(target, current, fresh, state);
+}
+
+fn normalize_glass_material(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "underWindow" | "underWindowBackground" => Some("underWindow"),
+        "content" | "popover" => Some("content"),
+        "sidebar" => Some("sidebar"),
+        _ => None,
+    }
+}
+
+fn copy_intent_scene_and_ocr(target: &mut Value, current: &Value, fresh: &Value, dict: &Value) {
+    if let Some(disabled) = dict
+        .get("smartAutoIntentDisabled")
+        .and_then(Value::as_array)
+    {
+        let has = |key: &str| {
+            disabled
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|v| v.eq_ignore_ascii_case(key))
+        };
+        for (key, field) in [
+            ("edit", "edit"),
+            ("translate", "translate"),
+            ("define", "define"),
+            ("ask", "ask"),
+        ] {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["intent_scope", field],
+                Value::Bool(!has(key)),
+            );
+        }
+    }
+    if let Some(apps) = dict
+        .get("smartAutoIntentBlockedApps")
+        .and_then(Value::as_array)
+    {
+        let mut ignored: Vec<Value> = Vec::new();
+        for app in apps.iter().filter_map(Value::as_str) {
+            let trimmed = app.trim().to_lowercase();
+            if !trimmed.is_empty()
+                && !ignored
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| s == trimmed))
+            {
+                ignored.push(Value::String(trimmed));
+                if ignored.len() >= 100 {
+                    break;
+                }
+            }
+        }
+        if !ignored.is_empty() {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["intent_scope", "ignored"],
+                Value::Array(ignored),
+            );
+        }
+    }
+    if let Some(overrides) = dict
+        .get("smartSceneAppOverrides")
+        .or_else(|| dict.get("smartSceneApps"))
+        .and_then(Value::as_object)
+    {
+        let mut out = Map::new();
+        for (raw_k, raw_v) in overrides {
+            let k = crate::scene_apps::normalize_app_scene_key(raw_k);
+            let Some(group) = raw_v.as_str().map(str::trim) else {
+                continue;
+            };
+            if !k.is_empty() && matches!(group, "dev" | "chat" | "general") {
+                out.insert(k, Value::String(group.to_owned()));
+            }
+        }
+        if !out.is_empty() {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["scene_overrides"],
+                Value::Object(out),
+            );
+        }
+    }
+    // 仅迁移原生可识别的内置 OCR 标识，防止裸拷贝正式版内置 ID（如 local-ppocr-v6-tiny）或未做摘要校验的第三方插件 ID 导致窗口 OCR 失效。
+    if let Some(raw_ocr) = dict
+        .get("activeAppContextOcrModel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        if cfg!(target_os = "macos")
+            && matches!(raw_ocr, "system-ocr" | "system" | "builtin-apple-vision")
+        {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["ocr_model"],
+                Value::String(raw_ocr.to_owned()),
+            );
+        }
+    }
+}
+
+fn copy_profiles(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let Some(items) = state.pointer("/dictation/profiles").and_then(Value::as_array) else {
+        return;
+    };
+    let profiles: Vec<Value> = items
+        .iter()
+        .take(crate::application::MAX_DICTATION_PROFILES)
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.trim().to_owned();
+            if id.is_empty() {
+                return None;
+            }
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let matchers: Vec<Value> = item
+                .get("matchers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(crate::application::MAX_PROFILE_MATCHERS)
+                        .map(|s| Value::String(s.to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let shortcut_key = shortcut(item).unwrap_or_default();
+            let mut shortcut_hold = !shortcut_key.is_empty() && is_press_hold_trigger(item);
+            if cfg!(target_os = "macos")
+                && crate::shortcuts::is_capslock_shortcut(&shortcut_key)
+            {
+                shortcut_hold = false;
+            }
+            let asr_model = item
+                .get("asrModel")
+                .or_else(|| item.get("asr_model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    if let Some(local) = native_speech_model_key(raw) {
+                        local.to_owned()
+                    } else {
+                        raw.to_owned()
+                    }
+                });
+            let pid = item
+                .get("smartLlmProviderId")
+                .or_else(|| item.get("smart_llm_provider_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let model = item
+                .get("smartLlmModel")
+                .or_else(|| item.get("smart_llm_model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let profile_pack_id = (!pid.is_empty()).then(|| {
+                state
+                    .pointer("/providers/profiles")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(pid))
+                            .and_then(|entry| entry.get("kind").and_then(Value::as_str))
+                            .and_then(|kind| kind.strip_prefix("model-pack:"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+            })
+            .flatten();
+            let llm_route = if let Some(local) = crate::application::Polish::from_key(pid)
+                .or_else(|| crate::application::Polish::from_key(model))
+            {
+                Some(local.key().to_owned())
+            } else if let Some(pack_id) = pid
+                .strip_prefix("model-pack:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(profile_pack_id)
+            {
+                Some(pack_id)
+            } else if !pid.is_empty() && pid != "default" && !model.is_empty() {
+                Some(format!("provider:{pid}:{model}"))
+            } else {
+                None
+            };
+            let screen_context = item
+                .get("activeAppContextEnabled")
+                .or_else(|| item.get("active_app_context_enabled"))
+                .and_then(Value::as_bool);
+            let redaction = item
+                .get("activeAppContextRedactionEnabled")
+                .or_else(|| item.get("active_app_context_redaction_enabled"))
+                .and_then(Value::as_bool);
+            let context_note = item
+                .get("contextNote")
+                .or_else(|| item.get("context_note"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let processing_mode = match item
+                .get("processingMode")
+                .or_else(|| item.get("processing_mode"))
+                .and_then(Value::as_str)
+            {
+                Some("raw") => "raw",
+                Some("localOnly" | "local_only") => "localOnly",
+                Some("smartOnly" | "smart_only") => "smartOnly",
+                Some("smartAndLocal" | "smart_and_local") => "smartAndLocal",
+                _ => "inherit",
+            };
+            let polish_level = match item
+                .get("polishLevel")
+                .or_else(|| item.get("polish_level"))
+                .and_then(Value::as_str)
+            {
+                Some("medium") => Some(0usize),
+                Some("light") => Some(1usize),
+                Some("high") => Some(2usize),
+                _ => None,
+            };
+            let smart_template_id = item
+                .get("smartTemplateId")
+                .or_else(|| item.get("smart_template_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let polish_min_chars = item
+                .get("smartProcessingMinChars")
+                .or_else(|| item.get("smart_processing_min_chars"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let auto_intent = item
+                .get("autoIntentEnabled")
+                .or_else(|| item.get("auto_intent_enabled"))
+                .and_then(Value::as_bool);
+            let inject_paste = match item
+                .get("injectMethod")
+                .or_else(|| item.get("inject_method"))
+                .and_then(Value::as_str)
+            {
+                Some("paste") => Some(true),
+                Some("type") => Some(false),
+                _ => None,
+            };
+            Some(serde_json::json!({
+                "id": id,
+                "name": name,
+                "enabled": enabled,
+                "matchers": matchers,
+                "shortcut_key": shortcut_key,
+                "shortcut_hold": shortcut_hold,
+                "asr_model": asr_model,
+                "llm_route": llm_route,
+                "screen_context": screen_context,
+                "redaction": redaction,
+                "context_note": context_note,
+                "processing_mode": processing_mode,
+                "polish_level": polish_level,
+                "smart_template_id": smart_template_id,
+                "polish_min_chars": polish_min_chars,
+                "auto_intent": auto_intent,
+                "inject_paste": inject_paste,
+            }))
+        })
+        .collect();
+    if !profiles.is_empty() {
+        set_if_default(target, current, fresh, &["profiles"], Value::Array(profiles));
+    }
+}
+
+fn repair_v17_profiles_and_rules(imported: &mut Preferences, current: &Preferences, state: &Value) {
+    let platform = crate::shortcuts::host_os();
+    // 先清理历史上 v14 迁移或新装迁入可能残留的 macOS CapsLock 长按模式，再校验方案快捷键，防止连带清空合法方案热键。
+    if cfg!(target_os = "macos") {
+        for b in &mut imported.shortcuts.0 {
+            if crate::shortcuts::is_capslock_shortcut(&b.key) {
+                b.hold = false;
+            }
+        }
+        for (idx, key) in imported.assistant_keys.iter().enumerate() {
+            if crate::shortcuts::is_capslock_shortcut(key) {
+                imported.assistant_holds[idx] = false;
+            }
+        }
+        for prof in &mut imported.profiles {
+            if crate::shortcuts::is_capslock_shortcut(&prof.shortcut_key) {
+                prof.shortcut_hold = false;
+            }
+        }
+    }
+    // 校验已迁移的听写方案快捷键，冲突或超限时清空对应方案快捷键，绝不拖垮全局热键注册。
+    if !imported.profiles.is_empty() && current.profiles.is_empty() {
+        let mut accepted = imported.profiles.clone();
+        for p in &mut accepted {
+            p.shortcut_key.clear();
+            p.shortcut_hold = false;
+        }
+        for (idx, orig) in imported.profiles.iter().enumerate() {
+            if orig.shortcut_key.trim().is_empty() {
+                continue;
+            }
+            let mut candidate = accepted.clone();
+            candidate[idx].shortcut_key = orig.shortcut_key.clone();
+            candidate[idx].shortcut_hold = orig.shortcut_hold;
+            if crate::shortcuts::validate_hotkeys_with_holds(
+                &imported.shortcuts,
+                &imported.assistant_keys,
+                &imported.assistant_holds,
+                &imported.caption_key,
+                &candidate,
+                platform,
+            )
+            .is_ok()
+            {
+                accepted = candidate;
+            }
+        }
+        imported.profiles = accepted;
+    }
+    // 修复早期 copy_rules 将正式版 find 规则误标为 regex 且丢失 aliases/blacklist/legacy term 的历史损坏条目。
+    if let Some(items) = state
+        .pointer("/app_settings/dictationPrefs/localRules")
+        .and_then(Value::as_array)
+    {
+        for rule in &mut imported.rule_table {
+            let Some(formal) = items
+                .iter()
+                .find(|item| item.get("id").and_then(Value::as_str) == Some(rule.id.as_str()))
+            else {
+                continue;
+            };
+            let formal_find = formal
+                .get("find")
+                .or_else(|| formal.get("term"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let formal_mode = match formal.get("mode").and_then(Value::as_str) {
+                Some("find") => "find",
+                Some("regex") => "regex",
+                _ => {
+                    if !formal_find.trim().is_empty() {
+                        "find"
+                    } else {
+                        "regex"
+                    }
+                }
+            };
+            if formal_mode == "find"
+                && rule.mode == "regex"
+                && rule.pattern.trim().is_empty()
+                && (rule.find == formal_find
+                    || (rule.find.trim().is_empty() && !formal_find.trim().is_empty()))
+            {
+                rule.mode = "find".into();
+                if rule.find.trim().is_empty() {
+                    rule.find = formal_find.to_owned();
+                }
+            }
+            if rule.aliases.is_empty()
+                && let Some(arr) = formal.get("aliases").and_then(Value::as_array)
+            {
+                rule.aliases = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+            if rule.blacklist.is_empty()
+                && let Some(arr) = formal.get("blacklist").and_then(Value::as_array)
+            {
+                rule.blacklist = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
+    }
 }
 
 fn copy_assistant_preferences(target: &mut Value, current: &Value, fresh: &Value, app: &Value) {
@@ -1133,6 +1597,12 @@ fn copy_orb(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
             object.insert(dest.into(), Value::Bool(v));
         }
     }
+    if let Some(raw_mat) = orb.get("glassMaterial").and_then(Value::as_str)
+        && let Some(mat) = normalize_glass_material(raw_mat)
+        && value_at(current, &["orb", "glass_material"]) == value_at(fresh, &["orb", "glass_material"])
+    {
+        object.insert("glass_material".into(), Value::String(mat.into()));
+    }
     if let Some(pos) = orb.get("position")
         && let (Some(x), Some(y)) = (
             pos.get("x").and_then(Value::as_i64),
@@ -1383,13 +1853,45 @@ fn copy_rules(target: &mut Value, current: &Value, fresh: &Value, dict: &Value) 
         .iter()
         .filter_map(|item| {
             let id = item.get("id").and_then(Value::as_str)?.to_owned();
+            let find = item
+                .get("find")
+                .or_else(|| item.get("term"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let pattern = item.get("pattern").and_then(Value::as_str).unwrap_or("");
+            let mode = match item.get("mode").and_then(Value::as_str) {
+                Some("find") => "find",
+                Some("regex") => "regex",
+                _ => {
+                    if !find.trim().is_empty() {
+                        "find"
+                    } else {
+                        "regex"
+                    }
+                }
+            };
+            let str_list = |key: &str| -> Vec<Value> {
+                item.get(key)
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| Value::String(s.to_owned()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             Some(serde_json::json!({
                 "id": id,
                 "enabled": item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                 "name": item.get("name").and_then(Value::as_str).unwrap_or(""),
-                "mode": if item.get("pattern").is_some() { "regex" } else { "find" },
-                "find": item.get("find").and_then(Value::as_str).unwrap_or(""),
-                "pattern": item.get("pattern").and_then(Value::as_str).unwrap_or(""),
+                "mode": mode,
+                "find": find,
+                "aliases": str_list("aliases"),
+                "blacklist": str_list("blacklist"),
+                "pattern": pattern,
                 "flags": item.get("flags").and_then(Value::as_str).unwrap_or("g"),
                 "replacement": item.get("replacement").and_then(Value::as_str).unwrap_or(""),
                 "builtin": item.get("builtin").and_then(Value::as_bool).unwrap_or(false),
@@ -1635,9 +2137,10 @@ fn repair_v14_shortcuts_and_triggers(
                 key: primary,
                 hold: is_press_hold_trigger(dictation),
             };
-            if crate::shortcuts::validate_hotkeys(
+            if crate::shortcuts::validate_hotkeys_with_holds(
                 &next_shortcuts,
                 &imported.assistant_keys,
+                &imported.assistant_holds,
                 &imported.caption_key,
                 &imported.profiles,
                 platform,
@@ -1658,9 +2161,10 @@ fn repair_v14_shortcuts_and_triggers(
                 }) {
                     let mut next_shortcuts = imported.shortcuts.clone();
                     next_shortcuts.0[idx].hold = true;
-                    if crate::shortcuts::validate_hotkeys(
+                    if crate::shortcuts::validate_hotkeys_with_holds(
                         &next_shortcuts,
                         &imported.assistant_keys,
+                        &imported.assistant_holds,
                         &imported.caption_key,
                         &imported.profiles,
                         platform,
@@ -1687,9 +2191,10 @@ fn repair_v14_shortcuts_and_triggers(
                     key: candidate,
                     hold,
                 });
-                if crate::shortcuts::validate_hotkeys(
+                if crate::shortcuts::validate_hotkeys_with_holds(
                     &next_shortcuts,
                     &imported.assistant_keys,
+                    &imported.assistant_holds,
                     &imported.caption_key,
                     &imported.profiles,
                     platform,
@@ -1717,9 +2222,10 @@ fn repair_v14_shortcuts_and_triggers(
                     let mut next_profiles = imported.profiles.clone();
                     next_profiles[idx].shortcut_key = candidate;
                     next_profiles[idx].shortcut_hold = hold;
-                    if crate::shortcuts::validate_hotkeys(
+                    if crate::shortcuts::validate_hotkeys_with_holds(
                         &imported.shortcuts,
                         &imported.assistant_keys,
+                        &imported.assistant_holds,
                         &imported.caption_key,
                         &next_profiles,
                         platform,
@@ -1734,9 +2240,10 @@ fn repair_v14_shortcuts_and_triggers(
     }
     if imported.caption_key.trim().is_empty()
         && let Some(candidate) = state.get("subtitle_shortcut").and_then(shortcut)
-        && crate::shortcuts::validate_hotkeys(
+        && crate::shortcuts::validate_hotkeys_with_holds(
             &imported.shortcuts,
             &imported.assistant_keys,
+            &imported.assistant_holds,
             &candidate,
             &imported.profiles,
             platform,
@@ -1760,7 +2267,20 @@ fn repair_v14_shortcuts_and_triggers(
             let cur_key = imported.assistant_keys[idx].trim();
             if cur_key == candidate {
                 if !imported.assistant_holds[idx] && hold {
-                    imported.assistant_holds[idx] = true;
+                    let mut next_holds = imported.assistant_holds;
+                    next_holds[idx] = true;
+                    if crate::shortcuts::validate_hotkeys_with_holds(
+                        &imported.shortcuts,
+                        &imported.assistant_keys,
+                        &next_holds,
+                        &imported.caption_key,
+                        &imported.profiles,
+                        platform,
+                    )
+                    .is_ok()
+                    {
+                        imported.assistant_holds = next_holds;
+                    }
                 }
                 continue;
             }
@@ -1769,9 +2289,12 @@ fn repair_v14_shortcuts_and_triggers(
             }
             let mut next_assistant = imported.assistant_keys.clone();
             next_assistant[idx] = candidate;
-            if crate::shortcuts::validate_hotkeys(
+            let mut next_holds = imported.assistant_holds;
+            next_holds[idx] = hold;
+            if crate::shortcuts::validate_hotkeys_with_holds(
                 &imported.shortcuts,
                 &next_assistant,
+                &next_holds,
                 &imported.caption_key,
                 &imported.profiles,
                 platform,
@@ -1779,7 +2302,7 @@ fn repair_v14_shortcuts_and_triggers(
             .is_ok()
             {
                 imported.assistant_keys = next_assistant;
-                imported.assistant_holds[idx] = hold;
+                imported.assistant_holds = next_holds;
             }
         }
     }
@@ -1889,6 +2412,18 @@ fn native_speech_model(model: &str) -> Option<&'static str> {
         "local-cohere-transcribe-2-nano-sentence-q5" => Some("CohereNano"),
         "local-sensevoice-small-int8" => Some("SenseVoice"),
         "sensevoice-local" | "sensevoice-local-file" | "local-sensevoice" => Some("SenseVoice"),
+        _ => None,
+    }
+}
+
+fn native_speech_model_key(model: &str) -> Option<&'static str> {
+    match native_speech_model(model)? {
+        "Qwen17" => Some("local:qwen17"),
+        "Qwen06" => Some("local:qwen06"),
+        "FunAsr" => Some("local:funasr"),
+        "Cohere" => Some("local:cohere"),
+        "CohereNano" => Some("local:cohere-nano"),
+        "SenseVoice" => Some("local:sensevoice"),
         _ => None,
     }
 }
@@ -2333,5 +2868,110 @@ mod tests {
         assert_eq!(imported.recorder_position, Some((640, 32)));
         assert!(imported.style.click_through);
         assert_eq!(imported.style.offset, 21);
+    }
+
+    #[test]
+    fn v17_migrates_find_rules_profiles_orb_glass_vision_notice_intent_scene_and_ocr() {
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let fresh_val = serde_json::to_value(&fresh).unwrap();
+        let mut target = fresh_val.clone();
+        let state = serde_json::json!({
+            "floating_orb": {
+                "glassEnabled": true,
+                "glassMaterial": "underWindowBackground"
+            },
+            "dictation": {
+                "profiles": [{
+                    "id": "prof-wx",
+                    "name": "微信口语",
+                    "enabled": true,
+                    "matchers": ["Weixin.exe"],
+                    "keyCode": "KeyW",
+                    "ctrl": true,
+                    "alt": true,
+                    "triggerMode": "pressHold",
+                    "asrModel": "local-qwen3-asr-1.7b-sentence-q5",
+                    "smartLlmProviderId": "local-polish-4b",
+                    "activeAppContextEnabled": false,
+                    "activeAppContextRedactionEnabled": true,
+                    "contextNote": "口语化",
+                    "processingMode": "smartAndLocal",
+                    "polishLevel": "light",
+                    "smartTemplateId": "tpl-1",
+                    "smartProcessingMinChars": 5,
+                    "autoIntentEnabled": false,
+                    "injectMethod": "type"
+                }]
+            },
+            "app_settings": {
+                "assistantPrefs": {
+                    "screenVisionOnlineNoticeDismissed": true
+                },
+                "dictationPrefs": {
+                    "smartAutoIntentDisabled": ["define", "translate"],
+                    "smartAutoIntentBlockedApps": ["Weixin.exe"],
+                    "smartSceneAppOverrides": { "Blender.exe": "dev", "bad": "unknown" },
+                    "activeAppContextOcrModel": "system-ocr",
+                    "activeAppContextOcrApprovedProviders": ["plugin-ocr-1"],
+                    "localRules": [{
+                        "id": "r-find",
+                        "enabled": true,
+                        "name": "口误替换",
+                        "mode": "find",
+                        "find": "那个",
+                        "aliases": ["嗯那个"],
+                        "blacklist": ["那个人"],
+                        "pattern": "",
+                        "flags": "g",
+                        "replacement": "",
+                        "builtin": false
+                    }]
+                }
+            }
+        });
+        apply_mapping(&mut target, &fresh_val, &fresh_val, &state);
+        let mut imported: Preferences = serde_json::from_value(target).unwrap();
+        repair_v17_profiles_and_rules(&mut imported, &fresh, &state);
+
+        assert_eq!(imported.orb.glass_material, "underWindow");
+        assert!(imported.assistant.screen_vision_notice_dismissed);
+        assert!(imported.intent_scope.edit);
+        assert!(!imported.intent_scope.translate);
+        assert!(!imported.intent_scope.define);
+        assert!(imported.intent_scope.ask);
+        assert_eq!(imported.intent_scope.ignored, vec!["weixin.exe"]);
+        assert_eq!(
+            imported.scene_overrides.get("blender").and_then(Value::as_str),
+            Some("dev")
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(imported.ocr_model, "system-ocr");
+        } else {
+            assert_eq!(imported.ocr_model, "");
+        }
+        assert!(imported.ocr_approved_providers.is_empty());
+
+        assert_eq!(imported.rule_table.len(), 1);
+        assert_eq!(imported.rule_table[0].mode, "find");
+        assert_eq!(imported.rule_table[0].find, "那个");
+        assert_eq!(imported.rule_table[0].aliases, vec!["嗯那个"]);
+        assert_eq!(imported.rule_table[0].blacklist, vec!["那个人"]);
+
+        assert_eq!(imported.profiles.len(), 1);
+        let prof = &imported.profiles[0];
+        assert_eq!(prof.id, "prof-wx");
+        assert_eq!(prof.shortcut_key, "ctrl+alt+w");
+        assert!(prof.shortcut_hold);
+        assert_eq!(prof.asr_model.as_deref(), Some("local:qwen17"));
+        assert_eq!(prof.llm_route.as_deref(), Some("local:balanced"));
+        assert_eq!(prof.screen_context, Some(false));
+        assert_eq!(prof.redaction, Some(true));
+        assert_eq!(prof.context_note.as_deref(), Some("口语化"));
+        assert_eq!(prof.processing_mode, crate::application::ProfileProcessingMode::SmartAndLocal);
+        assert_eq!(prof.polish_level, Some(1));
+        assert_eq!(prof.smart_template_id.as_deref(), Some("tpl-1"));
+        assert_eq!(prof.polish_min_chars, Some(5));
+        assert_eq!(prof.auto_intent, Some(false));
+        assert_eq!(prof.inject_paste, Some(false));
     }
 }

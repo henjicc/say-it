@@ -794,11 +794,17 @@ pub fn assistant(
                 })
                 .ok(),
         };
-        let spoken = job.run()?;
+        let voice = job.run_voice()?;
         let (is_sensitive, selected_text) = bg_guard.join();
         if is_sensitive {
             let _ = job.tx.send(Event::SensitiveSession);
         }
+        let spoken = match voice {
+            crate::engine::intent::Output::IdleStopped(text) => {
+                return Ok(Event::IdleStopped { text });
+            }
+            other => other.text()?,
+        };
         if spoken.trim().is_empty() {
             return Err("没有识别到语音".into());
         }
@@ -851,7 +857,12 @@ pub fn assistant(
     if task == Task::Translate {
         let check = probe_target_mac(target).map_err(String::from)?;
         validate_injection_target(check).map_err(String::from)?;
-        let spoken = job.run()?;
+        let spoken = match job.run_voice()? {
+            crate::engine::intent::Output::IdleStopped(text) => {
+                return Ok(Event::IdleStopped { text });
+            }
+            other => other.text()?,
+        };
         if spoken.trim().is_empty() {
             return Err("没有识别到语音".into());
         }
@@ -908,7 +919,12 @@ pub fn assistant(
             return Err(NO_SELECTION.into());
         }
     }
-    let spoken = job.run()?;
+    let spoken = match job.run_voice()? {
+        crate::engine::intent::Output::IdleStopped(text) => {
+            return Ok(Event::IdleStopped { text });
+        }
+        other => other.text()?,
+    };
     if spoken.trim().is_empty() {
         return Err("没有识别到语音".into());
     }
@@ -1185,7 +1201,7 @@ pub fn run(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .any(|cand| {
-                                if fg.window == base_target.window {
+                                if base_target.window != 0 && fg.same_window(base_target) {
                                     crate::context::sensitive(cand)
                                         || filter_prefs.context_blocked(cand)
                                 } else {

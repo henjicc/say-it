@@ -1416,11 +1416,17 @@ pub fn assistant(
                 })
                 .ok(),
         };
-        let spoken = job.run()?;
+        let voice = job.run_voice()?;
         let (is_sensitive, selected_text) = bg_guard.join();
         if is_sensitive {
             let _ = job.tx.send(Event::SensitiveSession);
         }
+        let spoken = match voice {
+            engine::intent::Output::IdleStopped(text) => {
+                return Ok(Event::IdleStopped { text });
+            }
+            other => other.text()?,
+        };
         if spoken.trim().is_empty() {
             return Err("没有识别到语音".into());
         }
@@ -1477,7 +1483,12 @@ pub fn assistant(
         let anchor = session.as_ref().filter(|_| track).and_then(|(_, field, _)| {
             Anchor::read(field, target, &initial_sel.as_ref()?.range)
         });
-        let spoken = job.run()?;
+        let spoken = match job.run_voice()? {
+            engine::intent::Output::IdleStopped(text) => {
+                return Ok(Event::IdleStopped { text });
+            }
+            other => other.text()?,
+        };
         if spoken.trim().is_empty() {
             return Err("没有识别到语音".into());
         }
@@ -1536,7 +1547,12 @@ pub fn assistant(
         if initial_clip.is_none() && reselect_prev.is_none() {
             return Err(NO_SELECTION.into());
         }
-        let spoken = job.run()?;
+        let spoken = match job.run_voice()? {
+            engine::intent::Output::IdleStopped(text) => {
+                return Ok(Event::IdleStopped { text });
+            }
+            other => other.text()?,
+        };
         if spoken.trim().is_empty() {
             return Err("没有识别到语音".into());
         }
@@ -1653,7 +1669,12 @@ pub fn assistant(
     } else {
         None
     };
-    let spoken = job.run()?;
+    let spoken = match job.run_voice()? {
+        engine::intent::Output::IdleStopped(text) => {
+            return Ok(Event::IdleStopped { text });
+        }
+        other => other.text()?,
+    };
     if spoken.trim().is_empty() {
         return Err("没有识别到语音".into());
     }
@@ -2064,7 +2085,7 @@ pub fn run(
                         let candidates = fg.app_candidates();
                         // 方案级放行仅限起说原窗口，切到其他被拉黑应用时严格按全局黑名单拦截。
                         let is_blocked = |name: &str| {
-                            if fg.window == base_target.window {
+                            if base_target.window != 0 && fg.same_window(base_target) {
                                 filter_prefs.context_blocked(name)
                             } else {
                                 filter_prefs.context_blocked_strict(name)

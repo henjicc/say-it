@@ -456,11 +456,28 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Rapidly left-click {n}×…"),
         ));
     }
+    if let Some(n) = s.strip_prefix("备用快捷键 ") {
+        return Some(pick(
+            locale,
+            format!("備用快速鍵 {n}"),
+            format!("Alternate Shortcut {n}"),
+        ));
+    }
     if let Some(n) = s.strip_prefix("备用 ") {
         return Some(pick(
             locale,
             format!("備用 {n}"),
             format!("Alternate {n}"),
+        ));
+    }
+    if let Some(owner) = strip_surround(s, "麦克风正被「", "」占用，结束后再试") {
+        return Some(pick(
+            locale,
+            format!("麥克風正被「{}」佔用，結束後再試", sub(owner)),
+            format!(
+                "Microphone is in use by \"{}\". Finish that task and try again.",
+                sub(owner)
+            ),
         ));
     }
     if let Some(x) = s.strip_prefix("说话人 ") {

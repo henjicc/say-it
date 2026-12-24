@@ -1757,14 +1757,20 @@ impl Preferences {
                     self.select_extra_local_asr(Recognition::Dictation, asr.to_owned());
                 }
             } else if crate::engine::cloud::is_apple_speech_id(asr) {
-                if self.execution != ExecutionMode::Cloud {
+                if self.execution != ExecutionMode::Cloud
+                    && crate::engine::cloud::models()
+                        .find(|m| m.id == asr)
+                        .is_some_and(|m| self.offers_asr(m, Recognition::Dictation))
+                {
                     self.selection.extra_local_asr.remove(&Recognition::Dictation);
                     self.selection
                         .online_asr
                         .insert(Recognition::Dictation, asr.to_owned());
                 }
             } else if self.execution != ExecutionMode::Local
-                && (crate::engine::cloud::models().any(|m| m.id == asr)
+                && (crate::engine::cloud::models()
+                    .find(|m| m.id == asr)
+                    .is_some_and(|m| self.offers_asr(m, Recognition::Dictation))
                     || self
                         .custom_asr_choices(Recognition::Dictation)
                         .into_iter()

@@ -1648,14 +1648,16 @@ impl Job {
             .and_then(Output::text)
     }
 
+    pub(crate) fn run_voice(&self) -> Result<Output, String> {
+        self.settings.check_source(self.page, &self.source)?;
+        self.recognize(None, None, None, None)
+    }
+
     pub fn run_event(&self) -> Event {
-        if self.page == Page::Dictation && matches!(self.source, Source::Live) {
-            return match self
-                .settings
-                .check_source(self.page, &self.source)
-                .map_err(String::from)
-                .and_then(|()| self.recognize(None, None, None, None))
-            {
+        if matches!(self.page, Page::Dictation | Page::Assistant)
+            && matches!(self.source, Source::Live)
+        {
+            return match self.run_voice() {
                 Ok(Output::Text(s) | Output::Snippet(s)) => Event::Complete(Ok(s)),
                 Ok(Output::IdleStopped(text)) => Event::IdleStopped { text },
                 Ok(Output::Assistant(_)) => Event::Complete(Err("此操作需要在助手中确认".into())),
@@ -1702,7 +1704,8 @@ impl Job {
         let file_mode_asr = online.as_ref().is_some_and(|m| m.category == "file");
         let is_local_asr = online.is_none();
         let mut idle_watchdog = IdleWatchdog::with_threshold(
-            self.page == Page::Dictation && matches!(self.source, Source::Live),
+            matches!(self.page, Page::Dictation | Page::Assistant)
+                && matches!(self.source, Source::Live),
             file_mode_asr,
             std::time::Instant::now(),
             self.settings.silence.dictation_threshold,
@@ -2401,7 +2404,9 @@ impl Job {
                                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             }
                         }
-                    } else if self.page == Page::Dictation && matches!(self.source, Source::Live) {
+                    } else if matches!(self.page, Page::Dictation | Page::Assistant)
+                        && matches!(self.source, Source::Live)
+                    {
                         // 即使声卡短暂无采样回调，也定时推进空闲自动结束检查。
                         loop {
                             match rx.recv_timeout(Duration::from_millis(250)) {
@@ -2448,7 +2453,8 @@ impl Job {
         if self.stop.requested() {
             return Err("已取消录音".into());
         }
-        let dictation = self.page == Page::Dictation;
+        let dictation = matches!(self.page, Page::Dictation | Page::Assistant)
+            && matches!(self.source, Source::Live);
         let cues = &self.settings.cues;
         if dictation && cues.enabled && cues.tones.iter().any(|id| id != "none") {
             crate::cues::warm();
@@ -3151,6 +3157,11 @@ impl Job {
         let mut images = Vec::new();
         let mut screen_step_sent = false;
         let mut vision_safety_blocked = false;
+        let ask_app_extra: Vec<&str> = if self.ask.app_name.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![self.ask.app_name.as_str()]
+        };
 
         if self.ask.capture_screen && !self.cancel.load(Ordering::Acquire) {
             if !p.screen_vision_authorized(service) {
@@ -3162,18 +3173,33 @@ impl Job {
                 screen_step_sent = true;
                 vision_safety_blocked = true;
             } else if let Some(url) = self.ask.precaptured_screen.clone() {
-                images.push(url);
-                system.push_str(
-                    "\n用户已附上当前窗口截图，图中黄色高亮圆圈标记为鼠标光标位置，请结合画面回答。",
-                );
-                let _ = self.tx.send(Event::AnswerStep {
-                    id: "screen".into(),
-                    title: "已读取当前窗口画面".into(),
-                    active: false,
-                });
-                screen_step_sent = true;
+                let target_blocked = self
+                    .ask
+                    .screen_target
+                    .as_ref()
+                    .is_none_or(|t| p.screen_target_blocked(t, &ask_app_extra));
+                if target_blocked {
+                    let _ = self.tx.send(Event::AnswerStep {
+                        id: "screen".into(),
+                        title: "当前窗口位于受保护或禁用名单，已按纯文本回答".into(),
+                        active: false,
+                    });
+                    screen_step_sent = true;
+                    vision_safety_blocked = true;
+                } else {
+                    images.push(url);
+                    system.push_str(
+                        "\n用户已附上当前窗口截图，图中黄色高亮圆圈标记为鼠标光标位置，请结合画面回答。",
+                    );
+                    let _ = self.tx.send(Event::AnswerStep {
+                        id: "screen".into(),
+                        title: "已读取当前窗口画面".into(),
+                        active: false,
+                    });
+                    screen_step_sent = true;
+                }
             } else if let Some(target) = self.ask.screen_target.as_ref() {
-                if p.screen_target_blocked(target, &[]) {
+                if p.screen_target_blocked(target, &ask_app_extra) {
                     let _ = self.tx.send(Event::AnswerStep {
                         id: "screen".into(),
                         title: "当前窗口位于受保护或禁用名单，已按纯文本回答".into(),
@@ -3242,7 +3268,7 @@ impl Job {
                 .ask
                 .screen_target
                 .as_ref()
-                .is_some_and(|t| p.screen_target_blocked(t, &[]));
+                .is_none_or(|t| p.screen_target_blocked(t, &ask_app_extra));
             if !target_blocked {
                 let resolved = self
                     .ask
@@ -3255,7 +3281,12 @@ impl Job {
                             .then(|| self.ask.screen_target.as_ref())
                             .flatten()
                             .and_then(|t| {
-                                crate::context::capture_ask_screen_text(p, service, t, &[])
+                                crate::context::capture_ask_screen_text(
+                                    p,
+                                    service,
+                                    t,
+                                    &ask_app_extra,
+                                )
                             })
                     });
                 if let Some(safe_screen) = resolved {

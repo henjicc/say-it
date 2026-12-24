@@ -2789,8 +2789,8 @@ fn recorder_inner(
             }
         } else if i > 0 && key.is_empty() {
             s.prefs.update(|p| {
-                if let Some(entry) = p.shortcuts.0.get_mut(i) {
-                    entry.key.clear();
+                if i < p.shortcuts.0.len() {
+                    p.shortcuts.0.remove(i);
                 }
             });
             s.message.set(String::new());
@@ -3330,7 +3330,7 @@ pub fn overview(s: Studio) -> View {
             .pb(px(6.)),
         )
         .child(row(
-            "语音输入",
+            "主快捷键",
             view()
                 .flex_row()
                 .items_center()
@@ -3359,28 +3359,40 @@ pub fn overview(s: Studio) -> View {
             view().children((1..count.get()).map(move |i| {
                 view()
                     .child(row(
-                        &format!("备用 {i}"),
+                        &format!("备用快捷键 {i}"),
                         view()
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .child(mode_select(
-                                Box::new(move || {
-                                    s.prefs
-                                        .with(|p| p.shortcuts.0.get(i).is_some_and(|b| b.hold))
-                                }),
-                                Box::new(move |hold| {
-                                    let _ = set_binding(s, i, |b| b.hold = hold);
-                                }),
-                                Box::new(move || {
-                                    cfg!(target_os = "macos")
-                                        && s.prefs.with(|p| {
-                                            p.shortcuts
-                                                .0
-                                                .get(i)
-                                                .is_some_and(|b| is_capslock_shortcut(&b.key))
-                                        })
-                                }),
+                            .child(when(
+                                move || {
+                                    s.prefs.with(|p| {
+                                        p.shortcuts
+                                            .0
+                                            .get(i)
+                                            .is_some_and(|b| !b.key.trim().is_empty())
+                                    })
+                                },
+                                move || {
+                                    mode_select(
+                                        Box::new(move || {
+                                            s.prefs.with(|p| {
+                                                p.shortcuts.0.get(i).is_some_and(|b| b.hold)
+                                            })
+                                        }),
+                                        Box::new(move |hold| {
+                                            let _ = set_binding(s, i, |b| b.hold = hold);
+                                        }),
+                                        Box::new(move || {
+                                            cfg!(target_os = "macos")
+                                                && s.prefs.with(|p| {
+                                                    p.shortcuts.0.get(i).is_some_and(|b| {
+                                                        is_capslock_shortcut(&b.key)
+                                                    })
+                                                })
+                                        }),
+                                    )
+                                },
                             ))
                             .child(recorder(s, i, false)),
                     ))

@@ -1157,10 +1157,12 @@ impl Session {
         self.history_id = None;
         self.previous = None;
         self.mode = Mode::Closed;
+        self.capsule_from_dock_add = false;
         self.view = AnswerView::default();
         self.service = None;
         self.focused = false;
         clear_capsule_session_id();
+        set_dock_add_hidden(false);
         post(Command::Hide(MotionKind::Appear));
         self.sync_dock();
     }
@@ -1536,10 +1538,7 @@ impl Session {
     /// 准备通过全局听写快捷键在回答窗内语音追问；只更新会话态并投递 UI 命令，
     /// 调用方须在释放 `s.answer` 借用后再调用 `s.start(Page::Assistant, Source::Live)`。
     pub fn prepare_voice_from_hotkey(&mut self, s: Studio) -> Result<bool, String> {
-        if !self.hotkey_follows_up()
-            || s.busy.get_untracked().is_some()
-            || s.meeting_state.get_untracked().is_some()
-        {
+        if !self.hotkey_follows_up() || s.audio_busy_untracked() {
             return Ok(false);
         }
         s.prefs
@@ -1560,7 +1559,13 @@ impl Session {
     fn capsule_recording_voice(&self, s: Studio) -> bool {
         self.mode == Mode::Capsule
             && self.pending != Pending::Question
-            && s.busy.get_untracked() == Some((Page::Assistant, crate::Activity::Mic))
+            && (matches!(
+                s.busy.get_untracked(),
+                Some((
+                    Page::Assistant,
+                    crate::Activity::Preparing | crate::Activity::Mic | crate::Activity::Processing
+                ))
+            ) || self.capsule_from_dock_add)
     }
 
     pub fn stop_voice_from_hotkey(&mut self, s: Studio, cancel: bool) -> bool {
@@ -2290,8 +2295,7 @@ impl Session {
             }
             StartVoice
                 if !busy
-                    && s.busy.get_untracked().is_none()
-                    && s.meeting_state.get_untracked().is_none()
+                    && !s.audio_busy_untracked()
                     && self.view.can_follow_up =>
             {
                 s.prefs
@@ -2625,7 +2629,7 @@ impl Session {
                     self.show(s, false, Some(self.target(m)))
                 }
             }
-            DockAction::ToggleSession(id) if self.pending != Pending::Voice && !self.inserting => {
+            DockAction::ToggleSession(id) if !self.pending_voice() && !self.inserting => {
                 let Some(i) = self.parked.iter().position(|v| v.view.session_id == id) else {
                     return;
                 };
@@ -2687,9 +2691,8 @@ impl Session {
             DockAction::NewSession {
                 add_rect,
                 anchored_left,
-            } if self.pending != Pending::Voice && !self.inserting => {
-                let can_voice = s.busy.get_untracked().is_none()
-                    && s.meeting_state.get_untracked().is_none()
+            } if !self.pending_voice() && !self.inserting => {
+                let can_voice = !s.audio_busy_untracked()
                     && s.recording_key.get_untracked().is_none()
                     && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
                     && !s.prefs.with_untracked(|p| p.needs_setup)
@@ -2707,7 +2710,6 @@ impl Session {
                             return;
                         }
                         self.blank_with_targets(s, None, None, None, None, String::new(), Vec::new(), false);
-                        self.pending = Pending::Voice;
                         self.voice_hotkey = false;
                         self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
                         let sid = self.view.session_id.clone();
@@ -2720,8 +2722,10 @@ impl Session {
                                 );
                                 if s.busy.get_untracked().is_none() {
                                     s.answer.with(|c| {
-                                        if c.view.session_id == sid && c.pending == Pending::Voice {
-                                            c.pending = Pending::None;
+                                        if c.view.session_id == sid
+                                            && c.mode == Mode::Capsule
+                                            && c.pending == Pending::None
+                                        {
                                             c.close(s);
                                         }
                                     });
@@ -2864,7 +2868,7 @@ impl Session {
                         return;
                     }
                     s.answer.with(|c| {
-                        if c.pending == Pending::Voice || c.inserting {
+                        if c.pending_voice() || c.inserting {
                             return;
                         }
                         if let Err(e) = c.park() {
@@ -3001,7 +3005,7 @@ impl Session {
                     p.unread = true;
                 }
                 // 后台挂起气泡收到敏感工具审批请求时，只要前台未在录音/插入，立即切到前台展开审批窗（对齐主分支）。
-                if self.pending != Pending::Voice && !self.inserting {
+                if !self.pending_voice() && !self.inserting {
                     let origin = self.monitor.map(|m| {
                         let (pos, edge) = self.dock.unwrap_or((None, DockEdge::Right));
                         let count = self.parked.len() + usize::from(self.mode == Mode::Folded);

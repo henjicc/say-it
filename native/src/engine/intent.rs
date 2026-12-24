@@ -133,7 +133,7 @@ pub enum AssistantOutput {
     },
 }
 impl Output {
-    pub(super) fn text(self) -> Result<String, String> {
+    pub(crate) fn text(self) -> Result<String, String> {
         match self {
             Self::Text(s) | Self::Snippet(s) => Ok(s),
             Self::Assistant(_) => Err("此操作需要在助手中确认".into()),

@@ -2072,6 +2072,18 @@ impl Studio {
         dir
     }
 
+    pub(crate) fn audio_busy(self) -> bool {
+        self.busy.get().is_some()
+            || self.meeting_state.get().is_some()
+            || self.lab.recording.get()
+    }
+
+    pub(crate) fn audio_busy_untracked(self) -> bool {
+        self.busy.get_untracked().is_some()
+            || self.meeting_state.get_untracked().is_some()
+            || self.lab.recording.get_untracked()
+    }
+
     pub fn start(self, page: Page, source: Source) {
         self.begin(page, source, None, None);
     }
@@ -2135,6 +2147,7 @@ impl Studio {
         let is_meeting = page == Page::Transcript && matches!(source, Source::Live);
         if is_meeting {
             if self.meeting_state.get_untracked().is_some()
+                || self.lab.recording.get_untracked()
                 || self.busy.get_untracked().is_some_and(|(_, act)| {
                     matches!(act, Activity::Mic | Activity::Preparing)
                 })
@@ -2201,8 +2214,13 @@ impl Studio {
             return;
         }
         if matches!(source, Source::Live | Source::Interpret(_))
-            && self.meeting_state.get_untracked().is_some()
+            && (self.meeting_state.get_untracked().is_some() || self.lab.recording.get_untracked())
         {
+            let msg = if self.meeting_state.get_untracked().is_some() {
+                "正在录制会议，请先停止录制"
+            } else {
+                "麦克风正被「音频调校」占用，结束后再试"
+            };
             self.voice.replace(None);
             self.active_profile_id.replace(None);
             if page == Page::Assistant && self.answer.with(|c| c.pending_voice()) {
@@ -2212,10 +2230,10 @@ impl Studio {
             self.output.set(None);
             if was_external && !self.preview {
                 let prefs = self.prefs.get_untracked();
-                crate::indicator::show_notice(&prefs, "正在录制会议，请先停止录制");
+                crate::indicator::show_notice(&prefs, msg);
                 return;
             }
-            self.message.set("正在录制会议，请先停止录制".into());
+            self.message.set(msg.into());
             return;
         }
         if let Some((busy_page, _)) = self.busy.get_untracked() {

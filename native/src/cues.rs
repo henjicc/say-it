@@ -232,7 +232,7 @@ fn input_meter(s: Studio, threshold: Option<Signal<f32>>) -> View {
             } else {
                 s.modal.get() == Some(crate::onboarding::DIALOG)
             };
-            (s.busy.get().is_none()
+            (!s.audio_busy()
                 && !mic_denied.get()
                 && shown
                 && s.foreground.get()
@@ -385,7 +385,7 @@ pub fn guide_wave_meter(
     if !s.preview {
         let active = computed(move || {
             (active_step()
-                && s.busy.get().is_none()
+                && !s.audio_busy()
                 && s.foreground.get()
                 && lifecycle() != Lifecycle::Background)
                 .then(|| s.prefs.with(|p| (p.mic.clone(), p.dsp.clone())))
@@ -459,7 +459,7 @@ pub fn panel(s: Studio, pro: bool) -> View {
             let shown = s.page.get() == Page::Settings
                 && s.tab.get() == 1
                 && s.modal.get().is_none()
-                && s.busy.get().is_none()
+                && !s.audio_busy()
                 && s.foreground.get()
                 && lifecycle() != Lifecycle::Background;
             shown.then(|| {

@@ -822,7 +822,7 @@ fn handle_action(s: Studio, action: OrbAction) {
         OrbAction::Click(OrbClickAction::Activate) => {
             mark_orb_interaction();
             crate::orb_menu::hide();
-            if s.busy.get_untracked().is_some() {
+            if s.audio_busy_untracked() {
                 show_busy_feedback(s);
                 return;
             }
@@ -855,7 +855,10 @@ fn handle_action(s: Studio, action: OrbAction) {
                 } else {
                     None
                 };
-                if s.exiting.get() || s.busy.get_untracked().is_some() {
+                if s.exiting.get() || s.audio_busy_untracked() {
+                    if !s.exiting.get() {
+                        show_busy_feedback(s);
+                    }
                     return;
                 }
                 let should_forward = match editability {
@@ -878,7 +881,10 @@ fn handle_action(s: Studio, action: OrbAction) {
                 } else {
                     initial_target
                 };
-                if s.exiting.get() || s.busy.get_untracked().is_some() {
+                if s.exiting.get() || s.audio_busy_untracked() {
+                    if !s.exiting.get() {
+                        show_busy_feedback(s);
+                    }
                     return;
                 }
                 let resolved = target.unwrap_or_else(Target::empty);

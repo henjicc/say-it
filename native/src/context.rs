@@ -90,13 +90,15 @@ impl Preferences {
     }
 
     pub(crate) fn context_blocked(&self, app: &str) -> bool {
-        if app.trim().is_empty() {
+        let trimmed = app.trim();
+        if trimmed.is_empty() {
             return true;
         }
         if self.force_allow_blocked_context {
-            return sensitive(app);
+            return sensitive(trimmed);
         }
-        blocked::is_blocked_app_name(app, &self.context_blocked_apps)
+        blocked::is_blocked_app_name(trimmed, &self.context_blocked_apps)
+            || is_blocked_app_bundle_id(trimmed, &self.context_blocked_apps)
     }
 
     pub(crate) fn context_blocked_strict(&self, app: &str) -> bool {
@@ -1318,6 +1320,13 @@ pub(crate) fn debug_capture_window(
     let started = std::time::Instant::now();
     let (pid, app_raw) =
         resolve_window_pid_and_name(windows::Win32::Foundation::HWND(hwnd as *mut _));
+    let friendly = crate::delivery::windows_process_friendly_name(pid);
+    let app_blocked = app_raw.trim().is_empty()
+        || sensitive(&app_raw)
+        || prefs.context_blocked(&app_raw)
+        || friendly
+            .as_deref()
+            .is_some_and(|f| sensitive(f) || prefs.context_blocked(f));
     let app_name = if app_raw.trim().is_empty() {
         "未知软件".into()
     } else {
@@ -1330,12 +1339,9 @@ pub(crate) fn debug_capture_window(
         preview_aspect: 16.0 / 9.0,
         ..Default::default()
     };
-    if sensitive(&app_name)
-        || prefs.context_blocked(&app_name)
-        || crate::delivery::focused_target_is_password(hwnd).unwrap_or(true)
-    {
+    if app_blocked || crate::delivery::focused_target_is_password(hwnd).unwrap_or(true) {
         out.sensitive_blocked = true;
-        out.status = if sensitive(&app_name) || prefs.context_blocked(&app_name) {
+        out.status = if app_blocked {
             "blocked".into()
         } else {
             "sensitive".into()

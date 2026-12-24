@@ -421,7 +421,7 @@ fn desktop_app() -> AnyElement {
             return;
         }
         last_mic_scan.replace(Some(std::time::Instant::now()));
-        if s.busy.get_untracked().is_some() || s.meeting_state.get_untracked().is_some() {
+        if s.audio_busy_untracked() {
             return;
         }
         spawn(async move {
@@ -618,7 +618,7 @@ fn desktop_app() -> AnyElement {
                     studio_window(s);
                     s.message
                         .set("请先完成首次设置引导后再开启实时字幕".into());
-                } else if s.busy.get_untracked().is_some() {
+                } else if s.audio_busy_untracked() {
                     studio_window(s);
                     s.message
                         .set("当前有其他任务正在进行，请先结束后再开启实时字幕".into());

@@ -7,7 +7,7 @@ use tokio::sync::{oneshot, watch};
 #[derive(Clone, Copy)]
 pub struct Lab {
     clips: Stored<[Option<Arc<Clip>>; 2]>,
-    recording: Signal<bool>,
+    pub(crate) recording: Signal<bool>,
     stop: Stored<Option<oneshot::Sender<()>>>,
     revision: Signal<usize>,
     ready: Signal<bool>,
@@ -62,6 +62,7 @@ impl Lab {
                 && s.layout.get() == Layout::Pro
                 && s.modal.get().is_none()
                 && s.busy.get().is_none()
+                && s.meeting_state.get().is_none()
                 && desk::window_state().is_some_and(|w| w.visible)
                 && lifecycle() != nsh_core::platform::Lifecycle::Background
         });
@@ -69,7 +70,10 @@ impl Lab {
             if !self.recording.get() {
                 return;
             }
-            if !visible.get_untracked() {
+            if !visible.get_untracked()
+                || s.busy.get_untracked().is_some()
+                || s.meeting_state.get_untracked().is_some()
+            {
                 self.recording.set(false);
                 return;
             }
@@ -275,7 +279,9 @@ pub fn panel(s: Studio) -> View {
                             }
                         })
                         .h(px(28.))
-                        .disabled(move || s.busy.get().is_some())
+                        .disabled(move || {
+                            s.busy.get().is_some() || s.meeting_state.get().is_some()
+                        })
                     }
                 }))
                 .child(lab.play(0))

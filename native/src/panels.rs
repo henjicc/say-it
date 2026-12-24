@@ -2326,9 +2326,10 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                 view().child(line(s.meeting_status.get(), 12., t.muted))
                             }
                             _ => {
-                                let audio_busy = s.busy.get().is_some_and(|(_, act)| {
-                                    matches!(act, Activity::Mic | Activity::Preparing)
-                                });
+                                let audio_busy = s.lab.recording.get()
+                                    || s.busy.get().is_some_and(|(_, act)| {
+                                        matches!(act, Activity::Mic | Activity::Preparing)
+                                    });
                                 button("开始录制", true, move || {
                                     s.start(Page::Transcript, Source::Live)
                                 })

@@ -43,8 +43,8 @@ mod runtime {
             click_count: u8,
         ) {
             if let Some(callback) = CALLBACK.get() {
-                let ibeam = (left_pressed || left_released) && crate::macos_native::cursor_is_ibeam();
-                callback(x, y, button_down, left_pressed, left_released, click_count, ibeam);
+                // 不在 CGEventTap 回调线程调用 cursor_is_ibeam（内部会 dispatch_sync 到主队列），改由工作线程探测及超时回退处理。
+                callback(x, y, button_down, left_pressed, left_released, click_count, false);
             }
         }
 
@@ -131,7 +131,22 @@ struct Trigger {
     at: Instant,
 }
 
-fn accepts_rapid_click_bounded(target: Target, position: (i32, i32), cursor_is_ibeam: bool) -> bool {
+fn rapid_click_timeout_fallback(cursor_is_ibeam: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        cursor_is_ibeam || crate::macos_native::cursor_is_ibeam()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cursor_is_ibeam
+    }
+}
+
+async fn accepts_rapid_click_async(
+    target: Target,
+    position: (i32, i32),
+    cursor_is_ibeam: bool,
+) -> bool {
     static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     struct Guard;
     impl Drop for Guard {
@@ -141,22 +156,20 @@ fn accepts_rapid_click_bounded(target: Target, position: (i32, i32), cursor_is_i
     }
     if IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= 2 {
         IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-        return cursor_is_ibeam;
+        return nsh_core::element::blocking(move || rapid_click_timeout_fallback(cursor_is_ibeam))
+            .await
+            .unwrap_or(cursor_is_ibeam);
     }
-    let (tx, rx) = mpsc::sync_channel(1);
-    if std::thread::Builder::new()
-        .name("sayit-rapid-probe".into())
-        .spawn(move || {
-            let _guard = Guard;
-            let _ = tx.send(target.accepts_rapid_click_input(position, cursor_is_ibeam));
-        })
-        .is_err()
-    {
-        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-        return cursor_is_ibeam;
+    let task = nsh_core::element::blocking(move || {
+        let _guard = Guard;
+        target.accepts_rapid_click_input(position, cursor_is_ibeam)
+    });
+    match tokio::time::timeout(Duration::from_millis(250), task).await {
+        Ok(Ok(accepted)) => accepted,
+        _ => nsh_core::element::blocking(move || rapid_click_timeout_fallback(cursor_is_ibeam))
+            .await
+            .unwrap_or(cursor_is_ibeam),
     }
-    rx.recv_timeout(Duration::from_millis(250))
-        .unwrap_or(cursor_is_ibeam)
 }
 
 fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<Trigger>) {
@@ -301,7 +314,7 @@ pub fn bind(s: Studio) {
     });
     spawn(async move {
         while let Some(trigger) = rx.recv().await {
-            handle(s, trigger)
+            handle(s, trigger).await
         }
     });
 }
@@ -335,7 +348,7 @@ fn configure(
     Ok(())
 }
 
-fn handle(s: Studio, event: Trigger) {
+async fn handle(s: Studio, event: Trigger) {
     if s.exiting.get()
         || event.options != s.prefs.with_untracked(|p| p.mouse_gesture)
         || event.at.elapsed() > Duration::from_millis(600)
@@ -358,26 +371,21 @@ fn handle(s: Studio, event: Trigger) {
     );
     #[cfg(windows)]
     let orb_pos = event.position;
-    if let Some((page, activity)) = s.busy.get_untracked() {
-        if page == Page::Dictation {
-            if event.options.direct
-                && activity == Activity::Mic
-                && s.output.get_untracked().map_or_else(
-                    || {
-                        delivery::local_window()
-                            && s.page.get_untracked() == Page::Dictation
-                            && s.trying.get_untracked()
-                    },
-                    |(_, origin)| matches!(origin, Origin::Shake | Origin::Rapid),
-                )
-            {
-                s.stop();
-            }
-            // 听写录音（确认模式）或任意处理阶段静默忽略手势，避免临时悬浮球覆盖当前状态。
-            return;
+    if let Some((Page::Dictation, activity)) = s.busy.get_untracked() {
+        if event.options.direct
+            && activity == Activity::Mic
+            && s.output.get_untracked().map_or_else(
+                || {
+                    delivery::local_window()
+                        && s.page.get_untracked() == Page::Dictation
+                        && s.trying.get_untracked()
+                },
+                |(_, origin)| matches!(origin, Origin::Shake | Origin::Rapid),
+            )
+        {
+            s.stop();
         }
-        // 其他音频任务（实时字幕/会议录音/同传/助手语音等）占用期间，无论常驻球是否开启，都在光标旁弹出临时忙碌球提示。
-        crate::orb::show_busy_at(s, orb_pos);
+        // 听写录音（确认模式）或任意处理阶段静默忽略手势，避免临时悬浮球覆盖当前状态。
         return;
     }
     let inline_trial = event
@@ -389,13 +397,27 @@ fn handle(s: Studio, event: Trigger) {
     if event.origin == Origin::Rapid && event.options.input_only && !inline_trial {
         let probe_target = event.target.unwrap_or(Target::empty());
         let accepted = if event.target.is_some() || cfg!(target_os = "macos") {
-            accepts_rapid_click_bounded(probe_target, event.position, event.cursor_is_ibeam)
+            accepts_rapid_click_async(probe_target, event.position, event.cursor_is_ibeam).await
         } else {
             false
         };
         if !accepted {
             return;
         }
+        if s.exiting.get()
+            || event.options != s.prefs.with_untracked(|p| p.mouse_gesture)
+            || s.recording_key.get_untracked().is_some()
+            || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
+            || s.prefs.with_untracked(|p| p.needs_setup)
+            || matches!(s.busy.get_untracked(), Some((Page::Dictation, _)))
+        {
+            return;
+        }
+    }
+    if s.audio_busy_untracked() {
+        // 其他音频任务（实时字幕/会议录音/同传/助手语音/音频调校等）占用期间，无论常驻球是否开启，都在光标旁弹出临时忙碌球提示。
+        crate::orb::show_busy_at(s, orb_pos);
+        return;
     }
     let target = if inline_trial { None } else { event.target };
     let available = move || match target {
