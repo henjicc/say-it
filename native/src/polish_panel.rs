@@ -380,14 +380,13 @@ impl Manager {
                     .flex_wrap()
                     .gap(px(6.))
                     .children(TOKENS.map(|(label, token, light, night)| {
-                        action(label, move || {
-                            self.prompt.focus();
-                            self.prompt.insert_text(token);
-                        })
-                        .h(px(28.))
-                        .border_1()
-                        .border_color(rgb(t.edge))
-                        .bg(t.surface_bg())
+                        secondary_face(
+                            action(label, move || {
+                                self.prompt.focus();
+                                self.prompt.insert_text(token);
+                            })
+                            .h(px(28.)),
+                        )
                         .tooltip(tip(if token == ACTIVE_APP_CONTEXT_PLACEHOLDER {
                                 "插入软件上下文。未开启时留空。".into()
                             } else {

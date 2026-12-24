@@ -713,10 +713,11 @@ pub(crate) fn thinking_picker(
                 .h(px(26.))
                 .min_w(px(88.))
                 .px(px(8.))
-                .rounded(px(5.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(rgb(t.edge))
                 .bg(t.surface_bg())
+                .shadow(control_shadow())
                 .justify_between()
                 .gap(px(4.))
                 .child(
@@ -2170,20 +2171,19 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                                     )
                                 })
                                 .child(
-                                    action("检测连接", move || {
-                                        if s.preview || untracked(is_probing) {
-                                            return;
-                                        }
-                                        error.set(String::new());
-                                        start_probe_acp(s, pid.get());
-                                    })
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .gap(px(5.))
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(rgb(t.edge))
-                                    .bg(t.surface_bg())
+                                    secondary_face(
+                                        action("检测连接", move || {
+                                            if s.preview || untracked(is_probing) {
+                                                return;
+                                            }
+                                            error.set(String::new());
+                                            start_probe_acp(s, pid.get());
+                                        })
+                                        .h(px(28.))
+                                        .px(px(10.))
+                                        .gap(px(5.))
+                                        .rounded(px(6.)),
+                                    )
                                     .hover(move |v| v.bg(t.hover_bg()))
                                     .disabled(move || is_probing() || s.mode_locked())
                                     .child(glyph(

@@ -517,11 +517,7 @@ pub fn dialog(s: Studio) -> View {
                 )
                 .child(view().flex_1())
                 .child(
-                    action("选择程序", move || edit.browse())
-                        .border_1()
-                        .border_color(rgb(t.edge))
-                        .h(px(28.))
-                        .bg(t.surface_bg())
+                    secondary_face(action("选择程序", move || edit.browse()).h(px(28.)))
                         .child(glyph(FOLDER, t.fg, 14.))
                         .child(line("选择程序", 12., t.fg)),
                 )

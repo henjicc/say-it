@@ -1219,6 +1219,7 @@ pub(crate) fn popup_select(
                 .border_1()
                 .border_color(move || rgb(if open.get() { t.accent } else { t.edge }))
                 .bg(t.surface_bg())
+                .shadow(control_shadow())
                 .hover(move |v| v.border_color(rgb(t.accent)))
                 .justify_between()
                 .gap(px(6.))
@@ -2285,14 +2286,6 @@ fn profile_item(
                                                                 )
                                                             },
                                                             move || {
-                                                                let active_idx = computed(move || {
-                                                                    usize::from(
-                                                                        read_profile()
-                                                                            .is_some_and(|p| {
-                                                                                p.shortcut_hold
-                                                                            }),
-                                                                    )
-                                                                });
                                                                 let mac_caps = computed(move || {
                                                                     cfg!(target_os = "macos")
                                                                         && read_profile().is_some_and(|p| {
@@ -2301,83 +2294,45 @@ fn profile_item(
                                                                             )
                                                                         })
                                                                 });
-                                                                view()
-                                                                    .flex_row()
-                                                                    .h(px(30.))
-                                                                    .p(px(2.))
-                                                                    .rounded(px(7.))
-                                                                    .bg(rgb(t.well))
-                                                                    .w(px(108.))
-                                                                    .children(
-                                                                        ["单击", "长按"]
-                                                                            .into_iter()
-                                                                            .enumerate()
-                                                                            .map(move |(i, lbl)| {
-                                                                                let selected = move || {
-                                                                                    active_idx.get() == i
-                                                                                };
-                                                                                let disabled = move || {
-                                                                                    i == 1 && mac_caps.get()
-                                                                                };
-                                                                                action(lbl, move || {
-                                                                                    if disabled() {
-                                                                                        return;
-                                                                                    }
-                                                                                    let hold = i == 1;
-                                                                                    if let Err(err) = s.prefs.with_untracked(|p| {
-                                                                                        crate::shortcuts::validate_profile_hold(
-                                                                                            p,
-                                                                                            &pid.get(),
-                                                                                            hold,
-                                                                                        )
-                                                                                    }) {
-                                                                                        s.shortcut_conflict
-                                                                                            .set(Some(err));
-                                                                                        return;
-                                                                                    }
-                                                                                    s.message.set(String::new());
-                                                                                    update_profile(
-                                                                                        s,
-                                                                                        &pid.get(),
-                                                                                        |prof| {
-                                                                                            prof.shortcut_hold = hold;
-                                                                                        },
-                                                                                    );
-                                                                                })
-                                                                                .disabled(disabled)
-                                                                                .flex_1()
-                                                                                .h_full()
-                                                                                .rounded(px(5.))
-                                                                                .justify_center()
-                                                                                .bg(move || {
-                                                                                    if selected() && !disabled() {
-                                                                                        t.surface_bg()
-                                                                                    } else {
-                                                                                        rgba(0)
-                                                                                    }
-                                                                                })
-                                                                                .opacity(move || {
-                                                                                    if disabled() { 0.45_f32 } else { 1.0_f32 }
-                                                                                })
-                                                                                .child(
-                                                                                    text(
-                                                                                        crate::i18n::t(lbl)
-                                                                                            .into_owned(),
-                                                                                    )
-                                                                                    .font_family(FONT)
-                                                                                    .text_size(px(12.5))
-                                                                                    .text_color(move || {
-                                                                                        rgb(if disabled() {
-                                                                                            t.muted
-                                                                                        } else if selected() {
-                                                                                            t.fg
-                                                                                        } else {
-                                                                                            t.subtle
-                                                                                        })
-                                                                                    }),
-                                                                                )
-                                                                            }),
-                                                                    )
+                                                                segments_with(
+                                                                    &["单击", "长按"],
+                                                                    move || {
+                                                                        usize::from(
+                                                                            read_profile().is_some_and(
+                                                                                |p| p.shortcut_hold,
+                                                                            ),
+                                                                        )
+                                                                    },
+                                                                    move |i| {
+                                                                        let hold = i == 1;
+                                                                        if let Err(err) = s.prefs.with_untracked(|p| {
+                                                                            crate::shortcuts::validate_profile_hold(
+                                                                                p,
+                                                                                &pid.get(),
+                                                                                hold,
+                                                                            )
+                                                                        }) {
+                                                                            s.shortcut_conflict
+                                                                                .set(Some(err));
+                                                                            return;
+                                                                        }
+                                                                        s.message.set(String::new());
+                                                                        update_profile(
+                                                                            s,
+                                                                            &pid.get(),
+                                                                            |prof| {
+                                                                                prof.shortcut_hold = hold;
+                                                                            },
+                                                                        );
+                                                                    },
+                                                                    move |i| i == 1 && mac_caps.get(),
+                                                                    move |i| {
+                                                                        (i == 1 && mac_caps.get()).then(|| {
+                                                                            "macOS 上 CapsLock 仅支持按一下开关模式".into()
+                                                                        })
+                                                                    },
+                                                                )
+                                                                .w(px(108.))
                                                             },
                                                         ))
                                                         .child(crate::shortcuts::profile_recorder(

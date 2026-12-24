@@ -8,12 +8,7 @@ fn guide_button(s: Studio, outlined: bool) -> View {
     let t = theme();
     action("使用指南", move || s.modal.set(Some(GUIDE)))
         .h(px(28.))
-        .when(outlined, |v| {
-            v.border_1()
-                .border_color(rgb(t.edge))
-                .bg(t.surface_bg())
-                .shadow(control_shadow())
-        })
+        .when(outlined, secondary_face)
         .child(glyph(BOOK, t.muted, 14.))
         .child(line("使用指南", 12., t.fg))
 }

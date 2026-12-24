@@ -178,9 +178,7 @@ pub fn form(s: Studio, modal: bool) -> View {
         .gap(px(6.))
         .h(px(28.))
         .disabled(locked)
-        .when(modal, |v| {
-            v.bg(t.surface_bg()).border_1().border_color(rgb(t.edge))
-        })
+        .when(modal, secondary_face)
         .child(glyph(icon, t.muted, 14.))
         .child(line(label, 12.5, t.fg))
     };

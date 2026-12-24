@@ -2309,125 +2309,20 @@ impl Guide {
                 "配置自由组合",
                 "推荐在线识别配本地润色，也可自由改为本地识别配在线润色。",
             ))
-            .child(
-                view().items_center().child(
-                    view()
-                        .role(AccessibilityRole::Radiogroup)
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.))
-                        .h(px(30.))
-                        .p(px(2.))
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(rgb(t.line))
-                        .bg(rgb(t.well))
-                        .child({
-                            let active_fg = if dark() { t.fg } else { t.accent };
-                            action("在线识别 + 本地润色", move || {
-                                if !local_polish_blocked {
-                                    self.hybrid_online_asr.set(true);
-                                    self.hybrid_idx.set(0);
-                                    self.step_error.set(String::new());
-                                }
-                            })
-                            .role(AccessibilityRole::Radio)
-                            .accessibility_state(move || AccessibilityState {
-                                checked: Some(
-                                    if self.hybrid_online_asr.get() && !local_polish_blocked {
-                                        Checked::True
-                                    } else {
-                                        Checked::False
-                                    },
-                                ),
-                                ..Default::default()
-                            })
-                            .h_full()
-                            .px(px(12.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(move || -> AdaptiveColor {
-                                if self.hybrid_online_asr.get() && !local_polish_blocked {
-                                    rgb(t.edge).into()
-                                } else {
-                                    rgba(0).into()
-                                }
-                            })
-                            .bg(move || -> AdaptiveColor {
-                                if self.hybrid_online_asr.get() && !local_polish_blocked {
-                                    rgb(t.selected).into()
-                                } else {
-                                    rgba(0).into()
-                                }
-                            })
-                            .disabled(move || local_polish_blocked)
-                            .when(local_polish_blocked, |v| {
-                                v.tooltip(tip(local_polish_vram_hint(rec)))
-                            })
-                            .child(
-                                text(crate::i18n::t("在线识别 + 本地润色").into_owned())
-                                    .font_family(FONT)
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || {
-                                        rgb(if self.hybrid_online_asr.get() && !local_polish_blocked {
-                                            active_fg
-                                        } else {
-                                            t.muted
-                                        })
-                                    }),
-                            )
-                        })
-                        .child({
-                            let active_fg = if dark() { t.fg } else { t.accent };
-                            action("本地识别 + 在线润色", move || {
-                                self.hybrid_online_asr.set(false);
-                                self.hybrid_idx.set(0);
-                                self.step_error.set(String::new());
-                            })
-                            .role(AccessibilityRole::Radio)
-                            .accessibility_state(move || AccessibilityState {
-                                checked: Some(if !self.hybrid_online_asr.get() {
-                                    Checked::True
-                                } else {
-                                    Checked::False
-                                }),
-                                ..Default::default()
-                            })
-                            .h_full()
-                            .px(px(12.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(move || -> AdaptiveColor {
-                                if !self.hybrid_online_asr.get() {
-                                    rgb(t.edge).into()
-                                } else {
-                                    rgba(0).into()
-                                }
-                            })
-                            .bg(move || -> AdaptiveColor {
-                                if !self.hybrid_online_asr.get() {
-                                    rgb(t.selected).into()
-                                } else {
-                                    rgba(0).into()
-                                }
-                            })
-                            .child(
-                                text(crate::i18n::t("本地识别 + 在线润色").into_owned())
-                                    .font_family(FONT)
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || {
-                                        rgb(if !self.hybrid_online_asr.get() {
-                                            active_fg
-                                        } else {
-                                            t.muted
-                                        })
-                                    }),
-                            )
-                        }),
-                ),
-            )
+            .child(view().items_center().child({
+                let blocked_hint = local_polish_blocked.then(|| local_polish_vram_hint(rec));
+                fitted_segments_with(
+                    &["在线识别 + 本地润色", "本地识别 + 在线润色"],
+                    move || usize::from(!self.hybrid_online_asr.get()),
+                    move |idx| {
+                        self.hybrid_online_asr.set(idx == 0);
+                        self.hybrid_idx.set(0);
+                        self.step_error.set(String::new());
+                    },
+                    move |idx| idx == 0 && local_polish_blocked,
+                    move |idx| if idx == 0 { blocked_hint.clone() } else { None },
+                )
+            }))
             .child(dynamic(move || {
                 let online_asr = self.hybrid_online_asr.get();
                 let indices = hybrid_options(online_asr);

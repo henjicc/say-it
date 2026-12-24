@@ -222,7 +222,7 @@ impl List{
         });
         let count=computed(move||self.s.prefs.with(|p|self.target.rules(p).iter().filter(|r|r.is_find_mode()).count()));
         let total=computed(move||self.s.prefs.with(|p|self.target.rules(p).len()));
-        let control=move|label:&str,path:&str,f:Box<dyn Fn()>|action(label,f).border_1().border_color(rgb(t.edge)).bg(t.surface_bg()).shadow(control_shadow())
+        let control=move|label:&str,path:&str,f:Box<dyn Fn()>|secondary_face(action(label,f))
             .h(px(28.)).child(glyph(path,t.fg,14.)).child(line(label,12.,t.fg));
         let filter_mode=self.target==Target::SubtitleFilter;
         view().gap(px(2.)).child(dynamic(move||{

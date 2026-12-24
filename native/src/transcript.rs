@@ -569,7 +569,7 @@ fn export_menu(
                 .when(t.glass, |v| v.backdrop_blur(px(12.)))
                 .border_1()
                 .border_color(rgb(t.edge))
-                .shadow_lg()
+                .shadow(menu_shadow())
                 .rounded(px(8.))
                 .p(px(6.))
                 .child(line("导出格式", 11., t.subtle).ml(px(8.)).my(px(4.)))
@@ -1050,6 +1050,7 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
                             } else {
                                 t.surface_bg()
                             })
+                            .shadow(control_shadow())
                             .accessibility_state(AccessibilityState {
                                 pressed: Some(if active {
                                     nsh_core::Checked::True

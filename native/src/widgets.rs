@@ -299,6 +299,14 @@ mod palette_tests {
         assert_eq!(dark[0].offset_y, px(1.));
         assert_eq!(dark[0].blur, px(2.));
     }
+    #[test]
+    fn find_enabled_segment_skips_disabled_items() {
+        assert_eq!(find_enabled_segment(3, 0, 1, |i| i == 1), Some(0));
+        assert_eq!(find_enabled_segment(3, 1, 1, |i| i == 1), Some(2));
+        assert_eq!(find_enabled_segment(3, 1, -1, |i| i == 1), Some(0));
+        assert_eq!(find_enabled_segment(2, 1, 1, |i| i == 1), Some(0));
+        assert_eq!(find_enabled_segment(2, 0, 1, |_| true), None);
+    }
 }
 use nsh_core::{Checked, LayoutAnimation, LayoutCurve, LayoutTransition, LineHeight};
 pub const FONT: &str = "HarmonyOS Sans SC, MiSans, Source Han Sans SC, Noto Sans SC, system-ui, Segoe UI, Microsoft YaHei UI, Microsoft YaHei, PingFang SC, sans-serif";
@@ -521,15 +529,17 @@ pub fn button(label: &str, primary: bool, f: impl Fn() + 'static) -> View {
         })
 }
 
-pub fn secondary(label: &str, f: impl Fn() + 'static) -> View {
+pub fn secondary_face(v: View) -> View {
     let t = theme();
-    action(label, f)
-        .h(px(30.))
-        .border_1()
+    v.border_1()
         .border_color(rgb(t.edge))
         .bg(t.surface_bg())
         .shadow(control_shadow())
-        .child(line(label, 12.5, t.fg))
+}
+
+pub fn secondary(label: &str, f: impl Fn() + 'static) -> View {
+    let t = theme();
+    secondary_face(action(label, f).h(px(30.))).child(line(label, 12.5, t.fg))
 }
 
 /// 对齐 ui/src/components/ui/Button.tsx `dangerHover`：平时描边浅底，悬停浮现柔和红底红字。
@@ -861,11 +871,7 @@ fn copy_action(
         });
     });
     if labeled {
-        return face
-            .bg(t.surface_bg())
-            .border_1()
-            .border_color(rgb(t.edge))
-            .shadow(control_shadow())
+        return secondary_face(face)
             .h(px(28.))
             .child(dynamic(move || {
                 line(
@@ -1050,6 +1056,15 @@ pub fn switch(
     .child(track)
 }
 
+fn fitted_segment_width(names: &[&str]) -> f32 {
+    let font = format!("500 12.5px {FONT}");
+    names
+        .iter()
+        .map(|label| measure_text(&font, &crate::i18n::t(label)).0.ceil() + 26.)
+        .sum::<f32>()
+        + 4.
+}
+
 // 选项保留在同一视图树里，切换面板不重建键盘焦点。
 // 紧凑分段按翻译后的按钮文字测量，避免中文等宽估算压住较长的英文标签。
 pub fn fitted_segments(
@@ -1057,13 +1072,21 @@ pub fn fitted_segments(
     read: impl Fn() -> usize + 'static,
     set: impl Fn(usize) + 'static,
 ) -> View {
-    let font = format!("500 12.5px {FONT}");
-    let width = names
-        .iter()
-        .map(|label| measure_text(&font, &crate::i18n::t(label)).0.ceil() + 26.)
-        .sum::<f32>()
-        + 4.;
-    segments(names, read, set).w(px(width)).max_w(relative(1.))
+    segments(names, read, set)
+        .w(px(fitted_segment_width(names)))
+        .max_w(relative(1.))
+}
+
+pub fn fitted_segments_with(
+    names: &[&str],
+    read: impl Fn() -> usize + 'static,
+    set: impl Fn(usize) + 'static,
+    disabled: impl Fn(usize) -> bool + 'static,
+    tooltip: impl Fn(usize) -> Option<String> + 'static,
+) -> View {
+    segments_with(names, read, set, disabled, tooltip)
+        .w(px(fitted_segment_width(names)))
+        .max_w(relative(1.))
 }
 
 pub fn segments(
@@ -1073,13 +1096,32 @@ pub fn segments(
 ) -> View {
     segmented(names, &[], read, set)
 }
+
+pub fn segments_with(
+    names: &[&str],
+    read: impl Fn() -> usize + 'static,
+    set: impl Fn(usize) + 'static,
+    disabled: impl Fn(usize) -> bool + 'static,
+    tooltip: impl Fn(usize) -> Option<String> + 'static,
+) -> View {
+    segment_strip(
+        names,
+        &[],
+        None,
+        Some(std::rc::Rc::new(disabled)),
+        Some(std::rc::Rc::new(tooltip)),
+        read,
+        set,
+    )
+}
+
 pub fn segmented(
     names: &[&str],
     paths: &[&'static str],
     read: impl Fn() -> usize + 'static,
     set: impl Fn(usize) + 'static,
 ) -> View {
-    segment_strip(names, paths, None, read, set)
+    segment_strip(names, paths, None, None, None, read, set)
 }
 
 pub fn model_modes(
@@ -1087,7 +1129,26 @@ pub fn model_modes(
     read: impl Fn() -> usize + 'static,
     set: impl Fn(usize) + 'static,
 ) -> View {
-    segment_strip(&["停用", "按需", "常驻"], &[], Some(hints), read, set).w(px(144.))
+    segment_strip(&["停用", "按需", "常驻"], &[], Some(hints), None, None, read, set).w(px(144.))
+}
+
+fn find_enabled_segment(
+    count: usize,
+    start: usize,
+    step: isize,
+    is_disabled: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let len = count as isize;
+    for offset in 0..count {
+        let idx = ((start as isize + (offset as isize) * step).rem_euclid(len)) as usize;
+        if !is_disabled(idx) {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// 分段外框含 1pt 边框，按缩放倍率将 `1pt + padding` 贴齐整物理像素，避免 150% DPI 等倍率下上下净空隙差 1px。
@@ -1105,6 +1166,8 @@ fn segment_strip(
     names: &[&str],
     paths: &[&'static str],
     mode_hints: Option<[&str; 3]>,
+    disabled: Option<std::rc::Rc<dyn Fn(usize) -> bool>>,
+    item_tip: Option<std::rc::Rc<dyn Fn(usize) -> Option<String>>>,
     read: impl Fn() -> usize + 'static,
     set: impl Fn(usize) + 'static,
 ) -> View {
@@ -1185,23 +1248,49 @@ fn segment_strip(
                     let refs = refs.clone();
                     let change = set.clone();
                     let keyboard = set.clone();
-                    action(name, move || change(i))
+                    let dis_click = disabled.clone();
+                    let dis_focus = disabled.clone();
+                    let dis_state = disabled.clone();
+                    let dis_prop = disabled.clone();
+                    let dis_key = disabled.clone();
+                    let dis_pill = disabled.clone();
+                    let dis_icon = disabled.clone();
+                    let dis_text = disabled.clone();
+                    let tip_fn = item_tip.clone();
+                    action(name, move || {
+                        if dis_click.as_ref().is_some_and(|f| f(i)) {
+                            return;
+                        }
+                        change(i);
+                    })
                         .when_some(mode_hints.map(|h| h[i]), |v, hint| {
                             v.tooltip(tip(hint))
                         })
+                        .when_some(tip_fn, |v, tip_fn| {
+                            v.tooltip(dynamic(move || match tip_fn(i) {
+                                Some(msg) => tip(msg).into_element(),
+                                None => view().into_element(),
+                            }))
+                        })
                         .element_ref(&refs[i])
-                        .focusable(move || selected.get() == i)
+                        .disabled(move || dis_prop.as_ref().is_some_and(|f| f(i)))
+                        .focusable(move || {
+                            !dis_focus.as_ref().is_some_and(|f| f(i)) && selected.get() == i
+                        })
                         .role(if tabs {
                             AccessibilityRole::Tab
                         } else {
                             AccessibilityRole::Radio
                         })
                         .accessibility_state(move || {
+                            let is_disabled = dis_state.as_ref().is_some_and(|f| f(i));
+                            let is_active = !is_disabled && selected.get() == i;
                             let mut state = AccessibilityState::default();
+                            state.disabled = is_disabled;
                             if tabs {
-                                state.selected = selected.get() == i;
+                                state.selected = is_active;
                             } else {
-                                state.checked = Some(if selected.get() == i {
+                                state.checked = Some(if is_active {
                                     Checked::True
                                 } else {
                                     Checked::False
@@ -1210,12 +1299,17 @@ fn segment_strip(
                             state
                         })
                         .on_key_down(move |event: &KeyEvent| {
-                            let to = match event.key.as_ref() {
-                                "ArrowLeft" => (i + count - 1) % count,
-                                "ArrowRight" => (i + 1) % count,
-                                "Home" => 0,
-                                "End" => count - 1,
+                            let (start, step) = match event.key.as_ref() {
+                                "ArrowLeft" => ((i + count - 1) % count, -1),
+                                "ArrowRight" => ((i + 1) % count, 1),
+                                "Home" => (0, 1),
+                                "End" => (count - 1, -1),
                                 _ => return,
+                            };
+                            let Some(to) = find_enabled_segment(count, start, step, |idx| {
+                                dis_key.as_ref().is_some_and(|f| f(idx))
+                            }) else {
+                                return;
                             };
                             keyboard(to);
                             refs[to].focus();
@@ -1246,14 +1340,25 @@ fn segment_strip(
                                     .pointer_events(PointerEvents::None)
                                     .transition()
                                     .duration(ms)
-                                    .opacity(move || if selected.get() == i { 1_f32 } else { 0. }),
+                                    .opacity(move || {
+                                        if !dis_pill.as_ref().is_some_and(|f| f(i))
+                                            && selected.get() == i
+                                        {
+                                            1_f32
+                                        } else {
+                                            0.
+                                        }
+                                    }),
                             )
                         })
                         .when_some(paths.get(i).copied(), |v, path| {
                             v.child(dynamic(move || {
+                                let is_disabled = dis_icon.as_ref().is_some_and(|f| f(i));
                                 glyph(
                                     path,
-                                    if selected.get() == i {
+                                    if is_disabled {
+                                        t.faint
+                                    } else if selected.get() == i {
                                         active_color
                                     } else {
                                         t.muted
@@ -1275,12 +1380,15 @@ fn segment_strip(
                                 .transition_colors()
                                 .duration(ms)
                                 .text_color(move || -> AdaptiveColor {
+                                    let is_disabled = dis_text.as_ref().is_some_and(|f| f(i));
                                     rgb(if modes {
                                         if selected.get() != i {
                                             t.subtle
                                         } else {
                                             [t.muted, t.fg, t.control.fg][i]
                                         }
+                                    } else if is_disabled {
+                                        t.faint
                                     } else if selected.get() == i {
                                         active_color
                                     } else {
@@ -1414,6 +1522,7 @@ pub fn editor(
         .rounded(px(6.))
         .border_1()
         .border_color(rgb(t.edge))
+        .shadow(control_shadow())
         .px(px(12.))
         .py(px(if height > 40. { 10. } else { 4. }))
         .transition_colors()

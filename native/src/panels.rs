@@ -3659,6 +3659,7 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
         .border_1()
         .border_color(rgb(t.edge))
         .bg(t.surface_bg())
+        .shadow(control_shadow())
         .child(
             view()
                 .flex_1()

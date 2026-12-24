@@ -2058,53 +2058,25 @@ pub fn subtitles(s: Studio) -> View {
                 .gap(px(8.))
                 .items_center()
                 .justify_center()
-                .child(dynamic(move || {
-                    let live_running = s.busy.get() == Some((Page::Captions, Activity::Mic))
-                        || s.interpreting.sync.get();
-                    let active = if live_running {
-                        1
-                    } else {
-                        s.floating.get() as usize
+                .child({
+                    let live_running = move || {
+                        s.busy.get() == Some((Page::Captions, Activity::Mic))
+                            || s.interpreting.sync.get()
                     };
-                    let t = theme();
-                    view()
-                        .flex_row()
-                        .h(px(30.))
-                        .p(px(2.))
-                        .rounded(px(7.))
-                        .bg(rgb(t.well))
-                        .children(["快速预览", "真实预览"].into_iter().enumerate().map(
-                            move |(idx, lbl)| {
-                                let disabled = idx == 0 && live_running;
-                                let selected = active == idx;
-                                action(lbl, move || {
-                                    if disabled {
-                                        return;
-                                    }
-                                    s.floating.set(idx == 1);
-                                })
-                                .disabled(move || disabled)
-                                .h_full()
-                                .px(px(12.))
-                                .rounded(px(5.))
-                                .justify_center()
-                                .when(selected, |v| v.bg(t.surface_bg()))
-                                .when(disabled, |v| v.opacity(0.45))
-                                .child(
-                                    text(crate::i18n::t(lbl).into_owned())
-                                        .font_family(FONT)
-                                        .text_size(px(12.5))
-                                        .text_color(rgb(if disabled {
-                                            t.muted
-                                        } else if selected {
-                                            t.fg
-                                        } else {
-                                            t.subtle
-                                        })),
-                                )
-                            },
-                        ))
-                }))
+                    fitted_segments_with(
+                        &["快速预览", "真实预览"],
+                        move || {
+                            if live_running() {
+                                1
+                            } else {
+                                usize::from(s.floating.get())
+                            }
+                        },
+                        move |idx| s.floating.set(idx == 1),
+                        move |idx| idx == 0 && live_running(),
+                        |_| None,
+                    )
+                })
                 .child(when(
                     move || s.has_live_captions(),
                     move || {

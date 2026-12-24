@@ -3093,15 +3093,7 @@ fn mode_with_pending(
     guide: bool,
     pending_caps: Option<Signal<bool>>,
 ) -> View {
-    let t = theme();
     let labels = ["按一下", if guide { "按住说话" } else { "按住" }];
-    let active_idx = computed(move || {
-        if pending_caps.is_some_and(|pc| pc.get()) {
-            return 0;
-        }
-        s.prefs
-            .with(|p| usize::from(p.shortcuts.0.get(i).is_some_and(|b| b.hold)))
-    });
     let mac_caps = computed(move || {
         cfg!(target_os = "macos")
             && (pending_caps.is_some_and(|pc| pc.get())
@@ -3112,68 +3104,26 @@ fn mode_with_pending(
                         .is_some_and(|b| is_capslock_shortcut(&b.key))
                 }))
     });
-    view()
-        .role(AccessibilityRole::Radiogroup)
-        .label(crate::i18n::t("触发方式").into_owned())
-        .flex_row()
-        .h(px(30.))
-        .p(px(2.))
-        .rounded(px(7.))
-        .bg(rgb(t.well))
-        .w(px(if guide { 146. } else { 130. }))
-        .children(labels.into_iter().enumerate().map(move |(idx, lbl)| {
-            dynamic(move || {
-                let is_mac_caps = idx == 1 && mac_caps.get();
-                let selected = move || active_idx.get() == idx;
-                let disabled = move || idx == 1 && mac_caps.get();
-                action(lbl, move || {
-                    if disabled() {
-                        return;
-                    }
-                    set_binding(s, i, |b| b.hold = idx == 1);
-                })
-                .role(AccessibilityRole::Radio)
-                .accessibility_state(move || AccessibilityState {
-                    checked: Some(if selected() && !disabled() {
-                        nsh_core::Checked::True
-                    } else {
-                        nsh_core::Checked::False
-                    }),
-                    disabled: disabled(),
-                    ..Default::default()
-                })
-                .disabled(disabled)
-                .when(is_mac_caps, |v| {
-                    v.tooltip(tip("macOS 上 CapsLock 仅支持按一下开关模式"))
-                })
-                .flex_1()
-                .h_full()
-                .rounded(px(5.))
-                .justify_center()
-                .bg(move || {
-                    if selected() && !disabled() {
-                        t.surface_bg()
-                    } else {
-                        rgba(0)
-                    }
-                })
-                .opacity(move || if disabled() { 0.45_f32 } else { 1.0_f32 })
-                .child(
-                    text(crate::i18n::t(lbl).into_owned())
-                        .font_family(FONT)
-                        .text_size(px(12.5))
-                        .text_color(move || {
-                            rgb(if disabled() {
-                                t.muted
-                            } else if selected() {
-                                t.fg
-                            } else {
-                                t.subtle
-                            })
-                        }),
-                )
-            })
-        }))
+    segments_with(
+        &labels,
+        move || {
+            if pending_caps.is_some_and(|pc| pc.get()) {
+                0
+            } else {
+                s.prefs
+                    .with(|p| usize::from(p.shortcuts.0.get(i).is_some_and(|b| b.hold)))
+            }
+        },
+        move |idx| {
+            set_binding(s, i, |b| b.hold = idx == 1);
+        },
+        move |idx| idx == 1 && mac_caps.get(),
+        move |idx| {
+            (idx == 1 && mac_caps.get()).then(|| "macOS 上 CapsLock 仅支持按一下开关模式".into())
+        },
+    )
+    .label(crate::i18n::t("触发方式").into_owned())
+    .w(px(if guide { 146. } else { 130. }))
 }
 
 pub fn rows(s: Studio) -> View {

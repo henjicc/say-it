@@ -3167,6 +3167,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                     .border_1()
                                     .border_color(rgb(t.edge))
                                     .bg(t.surface_bg())
+                                    .shadow(control_shadow())
                                     .justify_between()
                                     .child(
                                         view()
