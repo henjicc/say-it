@@ -78,6 +78,8 @@ pub struct HotkeyBinding {
     pub mods: u8,
     pub profile_id: Option<String>,
     pub press_hold_mode: bool,
+    #[cfg(target_os = "macos")]
+    pub short_press_ms: u32,
 }
 
 #[derive(Clone, Default)]
@@ -126,8 +128,26 @@ struct FnAssistantBinding {
 }
 
 #[cfg(target_os = "macos")]
+struct SidePress {
+    down_ns: u64,
+    cancellation: Arc<crate::application::dictation::StartCancellation>,
+}
+
+#[cfg(target_os = "macos")]
+fn side_press_enabled(vk: u16, ms: u32, paired: bool, active: bool) -> bool {
+    matches!(vk, VK_MOUSE_X1 | VK_MOUSE_X2) && ms > 0 && !paired && !active
+}
+
+#[cfg(target_os = "macos")]
+fn should_replay_side_press(down_ns: u64, up_ns: u64, ms: u32) -> bool {
+    up_ns.checked_sub(down_ns).is_some_and(|elapsed| elapsed < u64::from(ms) * 1_000_000)
+}
+
+#[cfg(target_os = "macos")]
 #[derive(Clone)]
 struct MouseSideDictationGroup {
+    short_press_ms: u32,
+    short_press: Arc<Mutex<Option<SidePress>>>,
     vk: u16,
     mods: u8,
     toggle_profile_id: Option<Option<String>>,
@@ -177,7 +197,7 @@ static FN_ACTIVE_ASSISTANT: OnceLock<
 #[cfg(target_os = "macos")]
 static MOUSE_SIDE_DICTATION_GROUPS: OnceLock<Mutex<Vec<MouseSideDictationGroup>>> = OnceLock::new();
 #[cfg(target_os = "macos")]
-static MOUSE_SIDE_ACTIVE_DICTATION: OnceLock<Mutex<Option<(u16, u8)>>> = OnceLock::new();
+static MOUSE_SIDE_ACTIVE_DICTATION: OnceLock<Mutex<Vec<(u16, u8)>>> = OnceLock::new();
 #[cfg(target_os = "macos")]
 static NATIVE_TAP_ASSISTANT_BINDINGS: OnceLock<Mutex<Vec<NativeTapAssistantBinding>>> =
     OnceLock::new();
@@ -214,7 +234,7 @@ pub fn init(app: AppHandle) {
         let _ = FN_ACTIVE_DICTATION.set(Mutex::new(None));
         let _ = FN_ACTIVE_ASSISTANT.set(Mutex::new(None));
         let _ = MOUSE_SIDE_DICTATION_GROUPS.set(Mutex::new(Vec::new()));
-        let _ = MOUSE_SIDE_ACTIVE_DICTATION.set(Mutex::new(None));
+        let _ = MOUSE_SIDE_ACTIVE_DICTATION.set(Mutex::new(Vec::new()));
         let _ = NATIVE_TAP_ASSISTANT_BINDINGS.set(Mutex::new(Vec::new()));
         let _ = NATIVE_TAP_ACTIVE_ASSISTANT.set(Mutex::new(None));
         let _ = NATIVE_TAP_SUBTITLE_BINDING.set(Mutex::new(None));
@@ -333,7 +353,7 @@ fn dispatch_dictation_group_key(
         }
         if toggle_profile_id.is_none() {
             press_state.started.store(true, Ordering::SeqCst);
-            crate::application::dictation::request_start_with_profile(app.clone(), profile_id);
+            crate::application::dictation::request_toggle_with_profile(app.clone(), profile_id);
             return;
         }
         let delayed_app = app.clone();
@@ -344,7 +364,7 @@ fn dispatch_dictation_group_key(
                 && delayed_state.sequence.load(Ordering::SeqCst) == sequence
             {
                 delayed_state.started.store(true, Ordering::SeqCst);
-                crate::application::dictation::request_start_with_profile(delayed_app, profile_id);
+                crate::application::dictation::request_toggle_with_profile(delayed_app, profile_id);
             }
         });
     } else {
@@ -421,6 +441,8 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
                 group
             } else {
                 mouse_side_groups.push(MouseSideDictationGroup {
+                    short_press_ms: 0,
+                    short_press: Arc::new(Mutex::new(None)),
                     vk: binding.vk,
                     mods: binding.mods,
                     toggle_profile_id: None,
@@ -430,6 +452,7 @@ fn register_bindings(app: &AppHandle, bindings: &[HotkeyBinding]) -> Result<Vec<
                 mouse_side_groups.last_mut().expect("mouse side dictation group")
             };
             let target = if binding.press_hold_mode {
+                group.short_press_ms = binding.short_press_ms;
                 &mut group.press_hold_profile_id
             } else {
                 &mut group.toggle_profile_id
@@ -769,7 +792,7 @@ fn clear_active_fn_state() {
     }
     if let Some(slot) = MOUSE_SIDE_ACTIVE_DICTATION.get() {
         if let Ok(mut active) = slot.lock() {
-            *active = None;
+            active.clear();
         }
     }
     if let Some(slot) = NATIVE_TAP_ACTIVE_ASSISTANT.get() {
@@ -939,7 +962,7 @@ fn configure_native_subtitle_binding(binding: Option<(u16, u8)>) -> Result<(), S
 fn configure_mouse_side_dictation(groups: Vec<MouseSideDictationGroup>) -> Result<(), String> {
     if let Some(slot) = MOUSE_SIDE_ACTIVE_DICTATION.get() {
         if let Ok(mut active) = slot.lock() {
-            *active = None;
+            active.clear();
         }
     }
     let storage = MOUSE_SIDE_DICTATION_GROUPS
@@ -1227,6 +1250,8 @@ unsafe extern "C" fn handle_mouse_side_event(
     vk: u16,
     pressed: bool,
     flags: u64,
+    timestamp_ns: u64,
+    replay: *mut bool,
 ) -> bool {
     if CAPTURING.load(Ordering::SeqCst) {
         if pressed {
@@ -1260,11 +1285,8 @@ unsafe extern "C" fn handle_mouse_side_event(
             .get()
             .and_then(|slot| slot.lock().ok())
             .and_then(|mut slot| {
-                if slot.is_some_and(|(active_vk, _)| active_vk == vk) {
-                    slot.take()
-                } else {
-                    None
-                }
+                let index = slot.iter().position(|&(active_vk, _)| active_vk == vk)?;
+                Some(slot.swap_remove(index))
             });
         if let Some((active_vk, active_mods)) = active {
             let group = MOUSE_SIDE_DICTATION_GROUPS
@@ -1277,6 +1299,24 @@ unsafe extern "C" fn handle_mouse_side_event(
                         .cloned()
                 });
             if let (Some(group), Some(app)) = (group, APP.get()) {
+                let press = group.short_press.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(press) = press {
+                    if !press.cancellation.follow_up
+                        && should_replay_side_press(press.down_ns, timestamp_ns, group.short_press_ms)
+                    {
+                        if press.cancellation.cancel() {
+                            crate::application::dictation::request_cancel_started(
+                                app.clone(), press.cancellation,
+                            );
+                        }
+                        if let Some(output) = unsafe { replay.as_mut() } {
+                            *output = true;
+                        }
+                    } else {
+                        crate::application::dictation::request_stop(app.clone());
+                    }
+                    return true;
+                }
                 dispatch_dictation_group_key(
                     app,
                     false,
@@ -1333,15 +1373,35 @@ unsafe extern "C" fn handle_mouse_side_event(
             .get()
             .and_then(|slot| slot.lock().ok())
             .is_some_and(|mut active| {
-                if active.is_some_and(|(active_vk, _)| active_vk == group.vk) {
+                if active.iter().any(|&(active_vk, _)| active_vk == group.vk) {
                     true
                 } else {
-                    *active = Some((group.vk, group.mods));
+                    active.push((group.vk, group.mods));
                     false
                 }
             });
         if !already_down {
             if let Some(app) = APP.get() {
+                if side_press_enabled(
+                    group.vk,
+                    group.short_press_ms,
+                    group.toggle_profile_id.is_some(),
+                    DICTATION_ACTIVE.load(Ordering::SeqCst),
+                ) {
+                    if let (Some(profile), Ok(mut slot)) =
+                        (group.press_hold_profile_id.clone(), group.short_press.lock())
+                    {
+                        let cancellation = Arc::new(crate::application::dictation::StartCancellation::new(
+                            crate::desktop::native_answer::hotkey_follows_up(),
+                        ));
+                        *slot = Some(SidePress { down_ns: timestamp_ns, cancellation: cancellation.clone() });
+                        drop(slot);
+                        crate::application::dictation::request_start_with_profile_guarded(
+                            app.clone(), profile, cancellation,
+                        );
+                        return true;
+                    }
+                }
                 dispatch_dictation_group_key(
                     app,
                     true,
@@ -1522,6 +1582,26 @@ fn unregister(slot: Option<&Mutex<Option<String>>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn side_button_replay_respects_each_binding_and_native_timestamps() {
+        for vk in [VK_MOUSE_X1, VK_MOUSE_X2] {
+            assert!(side_press_enabled(vk, 500, false, false));
+            assert!(!side_press_enabled(vk, 0, false, false));
+            assert!(!side_press_enabled(vk, 500, true, false));
+            assert!(!side_press_enabled(vk, 500, false, true));
+        }
+        for vk in [VK_MOUSE_MIDDLE, VK_MOUSE_X3, VK_MOUSE_X4, VK_VOLUME_UP] {
+            assert!(!side_press_enabled(vk, 500, false, false));
+        }
+        let down = 1_000_000_000;
+        assert!(should_replay_side_press(down, down + 499_999_999, 500));
+        assert!(!should_replay_side_press(down, down + 500_000_000, 500));
+        assert!(should_replay_side_press(down, down + 500_000_000, 800));
+        assert!(!should_replay_side_press(down, down + 800_000_000, 800));
+        assert!(!should_replay_side_press(down, down - 1, 500));
+    }
 
     #[test]
     fn browser_key_codes_convert_to_portable_accelerators() {

@@ -19,6 +19,7 @@ export {
   isCapturing,
   setInjectMethod,
   setPressHoldMode,
+  setShortPressSettings,
   setMainShortcut,
   updateExtraShortcuts,
   loadDictationSettings,

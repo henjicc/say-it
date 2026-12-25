@@ -9,7 +9,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -20,15 +20,16 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+    MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, HC_ACTION,
     KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 
 pub const MOD_CTRL: u8 = 1;
@@ -87,6 +88,8 @@ pub struct HotkeyBinding {
     pub mods: u8,
     pub profile_id: Option<String>,
     pub press_hold_mode: bool,
+    /// 长按模式下短按取消本次听写并补发按键原本的鼠标功能，仅鼠标侧键 X1/X2 有效。
+    pub short_press_ms: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +126,9 @@ static TRIGGERED: [AtomicBool; MAX_DICTATION_BINDINGS] =
     [const { AtomicBool::new(false) }; MAX_DICTATION_BINDINGS];
 static BINDING_PRESS_HOLD: [AtomicBool; MAX_DICTATION_BINDINGS] =
     [const { AtomicBool::new(false) }; MAX_DICTATION_BINDINGS];
+/// 长按模式下短按取消听写并补发原鼠标功能，逐绑定开关，默认关闭。
+static BINDING_SHORT_PRESS_MS: [AtomicU32; MAX_DICTATION_BINDINGS] =
+    [const { AtomicU32::new(0) }; MAX_DICTATION_BINDINGS];
 static PRESS_HOLD_STARTED: [AtomicBool; MAX_DICTATION_BINDINGS] =
     [const { AtomicBool::new(false) }; MAX_DICTATION_BINDINGS];
 static PRESS_HOLD_START_MS: AtomicU32 = AtomicU32::new(260);
@@ -198,6 +204,10 @@ enum PressSignal {
     End {
         hotkey: HotkeySignal,
     },
+    QuickRelease {
+        hotkey: HotkeySignal,
+        vk: u16,
+    },
 }
 
 enum AssistantSignal {
@@ -227,6 +237,7 @@ static ASSISTANT_TX: OnceLock<Mutex<Sender<AssistantSignal>>> = OnceLock::new();
 static CAPTURE_TX: OnceLock<Mutex<Sender<(u16, bool, u8)>>> = OnceLock::new();
 static CONTEXT_DEBUG_TX: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
 static LOCK_KEY_TX: OnceLock<Mutex<Sender<LockKeyCommand>>> = OnceLock::new();
+static MOUSE_SIDE_BUTTON_TX: OnceLock<Mutex<Sender<u16>>> = OnceLock::new();
 static DICTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ESCAPE_TRIGGERED: AtomicBool = AtomicBool::new(false);
 
@@ -268,14 +279,73 @@ pub fn init(app: AppHandle) {
     let (press_tx, press_rx) = channel::<PressSignal>();
     let _ = PRESS_TX.set(Mutex::new(press_tx));
     std::thread::spawn(move || {
+        let mut start_cancellations: [Option<(
+            u32,
+            u32,
+            Arc<crate::application::dictation::StartCancellation>,
+        )>; MAX_DICTATION_BINDINGS] = std::array::from_fn(|_| None);
         while let Ok(signal) = press_rx.recv() {
             match signal {
                 PressSignal::Start {
                     hotkey,
                     delay_ms,
                     mask_modifier,
-                } => emit_press_start(hotkey, delay_ms, mask_modifier),
-                PressSignal::End { hotkey } => emit_press_end(hotkey),
+                } => {
+                    if let Some(cancellation) =
+                        emit_press_start(hotkey, delay_ms, mask_modifier)
+                    {
+                        start_cancellations[hotkey.slot as usize] = Some((
+                            hotkey.sequence,
+                            hotkey.generation,
+                            cancellation,
+                        ));
+                    }
+                }
+                PressSignal::End { hotkey } => {
+                    let slot = hotkey.slot as usize;
+                    if slot < MAX_DICTATION_BINDINGS
+                        && start_cancellations[slot].as_ref().is_some_and(
+                            |(sequence, generation, _)| {
+                                *sequence == hotkey.sequence && *generation == hotkey.generation
+                            },
+                        )
+                    {
+                        start_cancellations[slot] = None;
+                    }
+                    emit_press_end(hotkey);
+                }
+                PressSignal::QuickRelease { hotkey, vk } => {
+                    let slot = hotkey.slot as usize;
+                    let cancellation = if slot < MAX_DICTATION_BINDINGS
+                        && start_cancellations[slot].as_ref().is_some_and(
+                            |(sequence, generation, _)| {
+                                *sequence == hotkey.sequence && *generation == hotkey.generation
+                            },
+                        )
+                    {
+                        start_cancellations[slot]
+                            .take()
+                            .map(|(_, _, cancellation)| cancellation)
+                    } else {
+                        None
+                    };
+                    // 回答窗的语音追问仍由松开键发送，不补发导航键。
+                    if cancellation.as_ref().is_some_and(|c| c.follow_up) {
+                        emit_press_end(hotkey);
+                        continue;
+                    }
+                    let started = cancellation
+                        .as_ref()
+                        .is_some_and(|cancellation| cancellation.cancel());
+                    if HOTKEY_GENERATION.load(Ordering::SeqCst) == hotkey.generation {
+                        if started {
+                            if let Some(cancellation) = cancellation {
+                                emit_cancel_started(cancellation);
+                            }
+                        }
+                        emit_replay_mouse_side_button(vk);
+                    }
+                }
             }
         }
     });
@@ -356,6 +426,14 @@ pub fn init(app: AppHandle) {
                     crate::dlog!("[hotkey] 已拦截锁定键 ({reason}, vk={vk:#04x})");
                 }
             }
+        }
+    });
+
+    let (mouse_side_button_tx, mouse_side_button_rx) = channel::<u16>();
+    let _ = MOUSE_SIDE_BUTTON_TX.set(Mutex::new(mouse_side_button_tx));
+    std::thread::spawn(move || {
+        while let Ok(vk) = mouse_side_button_rx.recv() {
+            unsafe { replay_mouse_side_button(vk) };
         }
     });
 
@@ -440,10 +518,26 @@ fn signal_press_end(hotkey: HotkeySignal) {
     }
 }
 
+fn signal_quick_release(hotkey: HotkeySignal, vk: u16) {
+    if let Some(lock) = PRESS_TX.get() {
+        if let Ok(tx) = lock.lock() {
+            let _ = tx.send(PressSignal::QuickRelease { hotkey, vk });
+        }
+    }
+}
+
 fn signal_cancel() {
     if let Some(lock) = CANCEL_TX.get() {
         if let Ok(tx) = lock.lock() {
             let _ = tx.send(());
+        }
+    }
+}
+
+fn signal_replay_mouse_side_button(vk: u16) {
+    if let Some(lock) = MOUSE_SIDE_BUTTON_TX.get() {
+        if let Ok(tx) = lock.lock() {
+            let _ = tx.send(vk);
         }
     }
 }
@@ -542,6 +636,7 @@ pub fn set_hotkeys(bindings: &[HotkeyBinding]) -> Result<(), String> {
         TARGET_VKS[slot].store(0, Ordering::SeqCst);
         TARGET_MODS[slot].store(0, Ordering::SeqCst);
         BINDING_PRESS_HOLD[slot].store(false, Ordering::SeqCst);
+        BINDING_SHORT_PRESS_MS[slot].store(0, Ordering::SeqCst);
         TRIGGERED[slot].store(false, Ordering::SeqCst);
         PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
         PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
@@ -556,6 +651,8 @@ pub fn set_hotkeys(bindings: &[HotkeyBinding]) -> Result<(), String> {
     for (slot, binding) in bindings.iter().enumerate() {
         TARGET_MODS[slot].store(binding.mods, Ordering::SeqCst);
         BINDING_PRESS_HOLD[slot].store(binding.press_hold_mode, Ordering::SeqCst);
+        BINDING_SHORT_PRESS_MS[slot]
+            .store(binding.short_press_ms, Ordering::SeqCst);
         TARGET_VKS[slot].store(binding.vk, Ordering::SeqCst);
         if is_lock_key(binding.vk) && !binding.press_hold_mode {
             signal_lock_key(LockKeyCommand::ForceOff(binding.vk));
@@ -795,6 +892,32 @@ unsafe fn tap_key(vk: u16) {
     SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
 }
 
+unsafe fn replay_mouse_side_button(vk: u16) {
+    let xbutton = if vk == VK_XBUTTON2 { XBUTTON2 } else { XBUTTON1 };
+    let input = |flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: u32::from(xbutton),
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: INTERNAL_EXTRA_INFO,
+            },
+        },
+    };
+    let inputs = [input(MOUSEEVENTF_XDOWN), input(MOUSEEVENTF_XUP)];
+    let size = std::mem::size_of::<INPUT>() as i32;
+    let sent = SendInput(&inputs, size);
+    if sent != 2 {
+        if sent == 1 {
+            SendInput(&inputs[1..], size);
+        }
+        crate::dlog!("[hotkey] 侧键补发未完整送达 (vk={vk}, sent={sent})");
+    }
+}
+
 /// 未分配的虚拟键，前台程序收到也不会做任何事。
 const VK_MASK: u16 = 0xE8;
 
@@ -817,6 +940,20 @@ fn force_lock_off(vk: u16) -> bool {
 /// 按住时长短于人手可能达到的下限，说明是程序模拟的点击。`time` 为系统毫秒时间戳，会回绕。
 fn is_synthetic_tap(down_time: u32, up_time: u32) -> bool {
     up_time.wrapping_sub(down_time) < MIN_HUMAN_PRESS_MS
+}
+
+fn is_short_press_cancel(
+    vk: u16,
+    threshold_ms: u32,
+    has_paired_toggle: bool,
+    stops_active: bool,
+    down_time: u32,
+    up_time: u32,
+) -> bool {
+    matches!(vk, VK_XBUTTON1 | VK_XBUTTON2)
+        && !has_paired_toggle
+        && !stops_active
+        && up_time.wrapping_sub(down_time) < threshold_ms
 }
 
 fn key_down(vk: u16) -> bool {
@@ -959,13 +1096,17 @@ fn press_hold_delay_ms(vk: u16, mods: u8, has_paired_toggle: bool) -> u32 {
     }
 }
 
-fn emit_press_start(signal: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
+fn emit_press_start(
+    signal: HotkeySignal,
+    delay_ms: u32,
+    mask_modifier: bool,
+) -> Option<Arc<crate::application::dictation::StartCancellation>> {
     if delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(u64::from(delay_ms)));
     }
     let slot = signal.slot as usize;
     if !press_still_current(signal) || !TRIGGERED[slot].load(Ordering::SeqCst) {
-        return;
+        return None;
     }
     PRESS_HOLD_STARTED[slot].store(true, Ordering::SeqCst);
     if mask_modifier {
@@ -973,8 +1114,23 @@ fn emit_press_start(signal: HotkeySignal, delay_ms: u32, mask_modifier: bool) {
     }
     crate::dlog!("[hotkey] 触发长按开始 (slot={slot})");
     if let (Some(app), Some(profile_id)) = (APP.get(), profile_for_signal(signal)) {
-        crate::application::dictation::request_start_with_profile(app.clone(), profile_id);
+        if !matches!(TARGET_VKS[slot].load(Ordering::SeqCst), VK_XBUTTON1 | VK_XBUTTON2)
+            || BINDING_SHORT_PRESS_MS[slot].load(Ordering::SeqCst) == 0
+        {
+            crate::application::dictation::request_toggle_with_profile(app.clone(), profile_id);
+            return None;
+        }
+        let cancellation = Arc::new(crate::application::dictation::StartCancellation::new(
+            crate::desktop::native_answer::hotkey_follows_up(),
+        ));
+        crate::application::dictation::request_start_with_profile_guarded(
+            app.clone(),
+            profile_id,
+            cancellation.clone(),
+        );
+        return Some(cancellation);
     }
+    None
 }
 
 fn emit_press_end(signal: HotkeySignal) {
@@ -991,6 +1147,18 @@ fn emit_cancel() {
     if let Some(app) = APP.get() {
         crate::application::dictation::request_cancel(app.clone());
     }
+}
+
+fn emit_cancel_started(cancellation: Arc<crate::application::dictation::StartCancellation>) {
+    crate::dlog!("[hotkey] 短按取消本次听写");
+    if let Some(app) = APP.get() {
+        crate::application::dictation::request_cancel_started(app.clone(), cancellation);
+    }
+}
+
+fn emit_replay_mouse_side_button(vk: u16) {
+    crate::dlog!("[hotkey] 短按取消并补发鼠标侧键原功能");
+    signal_replay_mouse_side_button(vk);
 }
 
 fn emit_subtitle_toggle(sequence: u32, delay_ms: u32, mask_modifier: bool) {
@@ -1101,15 +1269,31 @@ fn mark_capslock_chord_used() {
 /// 释放 CapsLock 时，若仍有带 `MOD_CAPSLOCK` 的长按绑定处于按下状态，一并结束。
 fn release_active_capslock_press_hold(generation: u32, now_ms: u32) {
     for slot in 0..MAX_DICTATION_BINDINGS {
-        if TARGET_VKS[slot].load(Ordering::SeqCst) == 0
-            || (TARGET_MODS[slot].load(Ordering::SeqCst) & MOD_CAPSLOCK) == 0
+        let target_vk = TARGET_VKS[slot].load(Ordering::SeqCst);
+        let mods = TARGET_MODS[slot].load(Ordering::SeqCst);
+        if target_vk == 0
+            || (mods & MOD_CAPSLOCK) == 0
             || !BINDING_PRESS_HOLD[slot].load(Ordering::SeqCst)
-            || !TRIGGERED[slot].swap(false, Ordering::SeqCst)
+            || !TRIGGERED[slot].load(Ordering::SeqCst)
         {
             continue;
         }
-        let target_vk = TARGET_VKS[slot].load(Ordering::SeqCst);
-        let mods = TARGET_MODS[slot].load(Ordering::SeqCst);
+        // 侧键的短按时长以自己的抬起为准。配对单击和停止已有听写仍按组合键处理。
+        if matches!(target_vk, VK_XBUTTON1 | VK_XBUTTON2)
+            && BINDING_SHORT_PRESS_MS[slot].load(Ordering::SeqCst) > 0
+            && !PRESS_STOPS_ACTIVE[slot].load(Ordering::SeqCst)
+            && !(0..MAX_DICTATION_BINDINGS).any(|other| {
+                TARGET_VKS[other].load(Ordering::SeqCst) == target_vk
+                    && TARGET_MODS[other].load(Ordering::SeqCst) == mods
+                    && !BINDING_PRESS_HOLD[other].load(Ordering::SeqCst)
+                    && TRIGGERED[other].load(Ordering::SeqCst)
+            })
+        {
+            continue;
+        }
+        if !TRIGGERED[slot].swap(false, Ordering::SeqCst) {
+            continue;
+        }
         let paired_toggle = (0..MAX_DICTATION_BINDINGS).find(|candidate| {
             TARGET_VKS[*candidate].load(Ordering::SeqCst) == target_vk
                 && TARGET_MODS[*candidate].load(Ordering::SeqCst) == mods
@@ -1755,10 +1939,30 @@ fn handle_binding_event(
                     handled_toggle_slots[toggle_slot] = true;
                 }
                 let stops_active = PRESS_STOPS_ACTIVE[slot].swap(false, Ordering::SeqCst);
+                let down_time = PRESS_DOWN_TIME[slot].load(Ordering::SeqCst);
+                if is_short_press_cancel(
+                    vk,
+                    BINDING_SHORT_PRESS_MS[slot].load(Ordering::SeqCst),
+                    paired_toggle.is_some(),
+                    stops_active,
+                    down_time,
+                    now_ms,
+                ) {
+                    PRESS_HOLD_STARTED[slot].store(false, Ordering::SeqCst);
+                    signal_quick_release(
+                        HotkeySignal {
+                            slot: slot as u8,
+                            generation,
+                            sequence: PRESS_SEQUENCE[slot].load(Ordering::SeqCst),
+                        },
+                        vk,
+                    );
+                    continue;
+                }
                 if is_rejected_synthetic_tap(
                     vk,
                     is_injected,
-                    PRESS_DOWN_TIME[slot].load(Ordering::SeqCst),
+                    down_time,
                     now_ms,
                 ) {
                     PRESS_SEQUENCE[slot].fetch_add(1, Ordering::SeqCst);
@@ -2148,12 +2352,14 @@ mod tests {
                 mods: MOD_CTRL,
                 profile_id: None,
                 press_hold_mode: false,
+                short_press_ms: 0,
             },
             HotkeyBinding {
                 vk: 0x79,
                 mods: MOD_SHIFT,
                 profile_id: Some("smart".into()),
                 press_hold_mode: true,
+                short_press_ms: 0,
             },
         ])
         .unwrap();
@@ -2185,6 +2391,7 @@ mod tests {
                 mods: 0,
                 profile_id: None,
                 press_hold_mode: false,
+                short_press_ms: 0,
             })
             .collect::<Vec<_>>();
         assert!(set_hotkeys(&bindings).is_err());
@@ -2201,6 +2408,7 @@ mod tests {
             mods: 0,
             profile_id: None,
             press_hold_mode: true,
+            short_press_ms: 0,
         }])
         .unwrap();
         assert!(!should_swallow_injected_key(VK_CAPITAL, 0));
@@ -2210,6 +2418,7 @@ mod tests {
             mods: 0,
             profile_id: None,
             press_hold_mode: false,
+            short_press_ms: 0,
         }])
         .unwrap();
         assert!(should_swallow_injected_key(VK_CAPITAL, 0));
@@ -2236,6 +2445,7 @@ mod tests {
             mods: 0,
             profile_id: None,
             press_hold_mode: false,
+            short_press_ms: 0,
         }])
         .unwrap();
         set_assistant_hotkeys(&[AssistantHotkeyBinding {
@@ -2293,5 +2503,48 @@ mod tests {
     #[test]
     fn internal_extra_info_fits_low_level_mouse_hook_bits() {
         assert!(INTERNAL_EXTRA_INFO <= u32::MAX as usize);
+    }
+
+    #[test]
+    fn capslock_release_leaves_short_press_decision_to_side_button() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        for vk in [VK_XBUTTON1, VK_XBUTTON2] {
+            for ms in [0, 500] {
+                set_hotkeys(&[HotkeyBinding {
+                    vk,
+                    mods: MOD_CAPSLOCK,
+                    profile_id: None,
+                    press_hold_mode: true,
+                    short_press_ms: ms,
+                }]).unwrap();
+                TRIGGERED[0].store(true, Ordering::SeqCst);
+                PRESS_DOWN_TIME[0].store(1000, Ordering::SeqCst);
+                release_active_capslock_press_hold(0, 1100);
+                assert_eq!(TRIGGERED[0].load(Ordering::SeqCst), ms > 0);
+            }
+        }
+        set_hotkeys(&[]).unwrap();
+    }
+
+    #[test]
+    fn quick_release_requires_option_and_covers_both_side_buttons() {
+        // 开关关闭时，短按侧键一律按原样走长按听写，不会取消。
+        assert!(!is_short_press_cancel(VK_XBUTTON1, 0, false, false, 1000, 1200));
+        assert!(!is_short_press_cancel(VK_XBUTTON2, 0, false, false, 1000, 1200));
+        // 开关打开：X1 与 X2 的短按都取消并补发各自的原功能。
+        assert!(is_short_press_cancel(VK_XBUTTON1, 500, false, false, 1000, 1499));
+        assert!(is_short_press_cancel(VK_XBUTTON2, 500, false, false, 1000, 1499));
+        // 满 500ms 视为长按，正常结束听写。
+        assert!(!is_short_press_cancel(VK_XBUTTON1, 500, false, false, 1000, 1500));
+        // 已有听写在进行中（短按用于停止）时不取消。
+        assert!(!is_short_press_cancel(VK_XBUTTON1, 500, false, true, 1000, 1200));
+        // 同一组合还有单击绑定时不抢它。
+        assert!(!is_short_press_cancel(VK_XBUTTON1, 500, true, false, 1000, 1200));
+        // 非侧键的绑定即使打开开关也不生效。
+        assert!(!is_short_press_cancel(0x41, 500, false, false, 1000, 1200));
+        assert!(is_short_press_cancel(VK_XBUTTON2, 650, false, false, 1000, 1649));
+        assert!(!is_short_press_cancel(VK_XBUTTON2, 650, false, false, 1000, 1650));
+        // 系统毫秒时间戳回绕。
+        assert!(is_short_press_cancel(VK_XBUTTON1, 500, false, false, u32::MAX - 100, 300));
     }
 }
