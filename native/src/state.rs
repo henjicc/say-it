@@ -2935,6 +2935,7 @@ impl Studio {
             && !self.downloads.any_active_untracked()
         {
             crate::engine::bench::shutdown_ft_local_server();
+            crate::history_db::release_cached_connection();
             nsh_core::element::desktop::quit()
         }
     }

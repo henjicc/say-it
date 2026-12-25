@@ -19,6 +19,12 @@ const STARTUP_WARMUP_DELAY: Duration = Duration::from_secs(3);
 /// Windows DXGI 事件唤醒后的最小评估节流间隔，避免游戏加载资源时高频刷屏争锁。
 #[cfg(windows)]
 const WATCHER_MIN_EVAL_INTERVAL: Duration = Duration::from_secs(1);
+/// Windows 后台空闲巡检 `sayit-llm` 是否被 WDDM 换出到共享内存的最小间隔。
+#[cfg(windows)]
+const VRAM_HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// 触发 WDDM 换出自动重建后的冷却期，防止极端驱动行为下反复重启震荡。
+#[cfg(windows)]
+const VRAM_DEMOTION_RECOVER_COOLDOWN: Duration = Duration::from_secs(120);
 
 use crate::providers::local_llm::ENGINE as LLM_ENGINE;
 include!("model_residency_policy.rs");
@@ -48,6 +54,10 @@ struct ResidencyRuntime {
     generation: AtomicU64,
     warmup_ready: AtomicBool,
     watcher_started: AtomicBool,
+    #[cfg(windows)]
+    last_vram_probe: Mutex<Option<Instant>>,
+    #[cfg(windows)]
+    last_vram_recover: Mutex<Option<Instant>>,
 }
 
 fn runtime() -> &'static ResidencyRuntime {
@@ -58,6 +68,10 @@ fn runtime() -> &'static ResidencyRuntime {
         generation: AtomicU64::new(0),
         warmup_ready: AtomicBool::new(false),
         watcher_started: AtomicBool::new(false),
+        #[cfg(windows)]
+        last_vram_probe: Mutex::new(None),
+        #[cfg(windows)]
+        last_vram_recover: Mutex::new(None),
     })
 }
 
@@ -177,7 +191,7 @@ pub(crate) fn sync_models(
         HashSet::new()
     };
 
-    let (gen, decision, polish, recognizers, has_auto) = {
+    let (gen, decision, polish, recognizers, needs_watcher) = {
         let mut ctrl = rt
             .controller
             .lock()
@@ -185,8 +199,12 @@ pub(crate) fn sync_models(
         let decision = ctrl.set_targets(pinned, auto, &snapshot, &loaded_ids, Instant::now(), warmup_ready);
         let (polish, recognizers) = ctrl.effective_resident_specs();
         let has_auto = ctrl.has_auto_models();
+        #[cfg(windows)]
+        let needs_watcher = has_auto || polish.is_some();
+        #[cfg(not(windows))]
+        let needs_watcher = has_auto;
         let gen = rt.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        (gen, decision, polish, recognizers, has_auto)
+        (gen, decision, polish, recognizers, needs_watcher)
     };
 
     apply_decision(app, gen, decision, polish, recognizers, &snapshot)?;
@@ -194,7 +212,7 @@ pub(crate) fn sync_models(
     if !warmup_ready {
         ensure_startup_warmup_scheduled(app.clone());
     }
-    if has_auto {
+    if needs_watcher {
         ensure_watcher_started(app.clone());
     }
     Ok(())
@@ -261,17 +279,151 @@ fn ensure_watcher_started(app: AppHandle) {
     }
 }
 
-fn run_evaluation_tick(app: &AppHandle) -> bool {
+#[cfg(windows)]
+fn snapshot_after_reclaiming_local_vram(
+    snapshot: &ResourceSnapshot,
+    reclaimable_local_mb: u64,
+) -> ResourceSnapshot {
+    let mut adjusted = snapshot.clone();
+    if let Some(avail) = adjusted.gpu_available_mb {
+        let cap = adjusted.gpu_memory_mb;
+        let next = avail.saturating_add(reclaimable_local_mb);
+        adjusted.gpu_available_mb = Some(if cap > 0 { next.min(cap) } else { next });
+    }
+    adjusted
+}
+
+#[cfg(windows)]
+fn maybe_recover_demoted_polish_vram(
+    app: &AppHandle,
+    polish: Option<LocalModelSpec>,
+    expected_gen: u64,
+    snapshot: Option<&ResourceSnapshot>,
+    pipeline_idle: bool,
+) {
+    let Some(spec) = polish else {
+        return;
+    };
+    if !pipeline_idle || !crate::providers::local_llm::has_loaded_plugin(&spec.plugin_id) {
+        return;
+    }
     let rt = runtime();
-    let probe_specs = rt
-        .controller
+    let now = Instant::now();
+    if rt
+        .last_vram_recover
         .lock()
         .ok()
-        .filter(|ctrl| ctrl.has_auto_models())
-        .map(|ctrl| ctrl.pinned.iter().chain(ctrl.auto.iter()).cloned().collect::<Vec<_>>());
-    let Some(probe_specs) = probe_specs else {
-        return false;
+        .is_some_and(|g| g.is_some_and(|t| now.duration_since(t) < VRAM_DEMOTION_RECOVER_COOLDOWN))
+    {
+        return;
+    }
+    let urgent = crate::providers::local_llm::take_vram_demoted_flag();
+    let due_for_probe = urgent
+        || rt
+            .last_vram_probe
+            .lock()
+            .ok()
+            .is_none_or(|g| g.is_none_or(|t| now.duration_since(t) >= VRAM_HEALTH_PROBE_INTERVAL));
+    if !due_for_probe {
+        return;
+    }
+    if let Ok(mut guard) = rt.last_vram_probe.lock() {
+        *guard = Some(now);
+    }
+    let Some(reclaimable_local_mb) =
+        crate::providers::local_llm::probe_vram_demoted_if_idle(&spec.plugin_id)
+    else {
+        return;
     };
+    let fresh_snapshot;
+    let snap = match snapshot {
+        Some(existing) => existing,
+        None => {
+            fresh_snapshot = ResourceSnapshot::capture();
+            &fresh_snapshot
+        }
+    };
+    if snap.gpu_memory_mb < MIN_DISCRETE_VRAM_MB {
+        return;
+    }
+    let fp = model_footprint(&spec.plugin_id, &spec.engine);
+    // 重建前会先结束旧子进程并归还其专用显存占用，需把这部分可回收显存计入重装预算。
+    let after_release = snapshot_after_reclaiming_local_vram(snap, reclaimable_local_mb);
+    if !after_release.can_fit(fp, 0, 0, true) {
+        return;
+    }
+    // 持 apply_lock 复查 generation、挂起/停用状态、当前驻留清单与管线空闲态，杜绝与迁移/卸载竞态。
+    let Ok(_apply_guard) = rt.apply_lock.lock() else {
+        return;
+    };
+    if expected_gen != rt.generation.load(Ordering::Acquire) {
+        return;
+    }
+    let still_active = rt.controller.lock().ok().is_some_and(|ctrl| {
+        !ctrl.disabled_until_restart
+            && ctrl.all_suspended == 0
+            && !ctrl.is_blocked(&spec.plugin_id)
+            && ctrl
+                .effective_resident_specs()
+                .0
+                .as_ref()
+                .is_some_and(|p| p.plugin_id == spec.plugin_id)
+    });
+    if !still_active || !crate::application::idle_reclaim::pipeline_is_idle(&app.state()) {
+        return;
+    }
+    if let Ok(mut guard) = rt.last_vram_recover.lock() {
+        *guard = Some(now);
+    }
+    if crate::providers::local_llm::reload_resident_if_idle(spec.clone(), app) {
+        crate::application::diagnostics::event(
+            "info",
+            "localModel.vramDemotedRecover",
+            json!({
+                "pluginId": spec.plugin_id,
+                "reclaimableLocalMb": reclaimable_local_mb,
+                "gpuAvailableMb": snap.gpu_available_mb,
+                "memoryAvailableMb": snap.memory_available_mb,
+            }),
+        );
+    }
+}
+
+fn run_evaluation_tick(app: &AppHandle) -> bool {
+    let rt = runtime();
+    let (has_auto, probe_specs, resident_polish, current_gen) = match rt.controller.lock() {
+        Ok(ctrl) => {
+            if ctrl.disabled_until_restart || ctrl.all_suspended > 0 {
+                return false;
+            }
+            let has_auto = ctrl.has_auto_models();
+            let specs = ctrl
+                .pinned
+                .iter()
+                .chain(ctrl.auto.iter())
+                .cloned()
+                .collect::<Vec<_>>();
+            let (polish, _) = ctrl.effective_resident_specs();
+            (has_auto, specs, polish, rt.generation.load(Ordering::Acquire))
+        }
+        Err(_) => return false,
+    };
+    if !has_auto {
+        #[cfg(windows)]
+        if let Some(polish_spec) = resident_polish {
+            let pipeline_idle = crate::application::idle_reclaim::pipeline_is_idle(&app.state());
+            maybe_recover_demoted_polish_vram(
+                app,
+                Some(polish_spec),
+                current_gen,
+                None,
+                pipeline_idle,
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = (resident_polish, current_gen);
+        return false;
+    }
     if !rt.warmup_ready.load(Ordering::Acquire) {
         return false;
     }
@@ -295,12 +447,23 @@ fn run_evaluation_tick(app: &AppHandle) -> bool {
         return false;
     };
     let fast_recheck = decision.fast_recheck;
-    if decision.sync_needed
+    let changed = decision.sync_needed
         || decision.release_polish_id.is_some()
-        || !decision.evict_lingering_asr_ids.is_empty()
-    {
+        || !decision.evict_lingering_asr_ids.is_empty();
+    let polish_for_health = (!changed).then(|| polish.clone()).flatten();
+    if changed {
         let _ = apply_decision(app, gen, decision, polish, recognizers, &snapshot);
     }
+    #[cfg(windows)]
+    maybe_recover_demoted_polish_vram(
+        app,
+        polish_for_health,
+        gen,
+        Some(&snapshot),
+        pipeline_idle,
+    );
+    #[cfg(not(windows))]
+    let _ = polish_for_health;
     fast_recheck
 }
 
@@ -791,5 +954,20 @@ mod tests {
         assert!(d.release_polish_id.is_some());
         let (polish_after_yield, _) = ctrl.effective_resident_specs();
         assert!(polish_after_yield.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn demoted_vram_recovery_budget_accounts_for_reclaimable_local_vram() {
+        // 8GB 独显（可用 7300 MB）：1.7B ASR 占 1800 MB，4B 润色（3500 MB）被换出 1000 MB 后旧子进程仍占 2500 MB，
+        // 主进程实测 gpu_available_mb = 3000 MB；不加回旧子进程 2500 MB 会误拦自愈，加回后 5500 >= 3500 + 1500 放行。
+        let snap = snap_8g(Some(3000), 12000);
+        let fp_4b = model_footprint("official.llama-polish-4b", crate::providers::local_llm::ENGINE);
+        assert!(!snap.can_fit(fp_4b, 0, 0, true));
+        let adjusted = snapshot_after_reclaiming_local_vram(&snap, 2500);
+        assert!(adjusted.can_fit(fp_4b, 0, 0, true));
+        // 若显存真被外部重负载吃紧（即使回收旧子进程 2500 MB 也仅剩 3500 MB < 5000 MB），仍应拦截防震荡。
+        let tight = snap_8g(Some(1000), 12000);
+        assert!(!snapshot_after_reclaiming_local_vram(&tight, 2500).can_fit(fp_4b, 0, 0, true));
     }
 }

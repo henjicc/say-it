@@ -1051,6 +1051,7 @@ fn handle_exit_events(app: &tauri::AppHandle, event: tauri::RunEvent) {
             ime::shutdown(app);
             application::model_residency::disable_until_restart();
             providers::local_llm::release(None);
+            application::history::close_wal_anchor();
             app.state::<RuntimeState>().acp_runtime.shutdown_all();
             #[cfg(debug_assertions)]
             application::dev_local_model::shutdown();

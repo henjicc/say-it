@@ -1507,8 +1507,10 @@ pub(crate) fn reset_isolated_test_data(
         probe_dir_writable(&canon_active)?;
     }
     crate::mcp::revoke_dir(&canon_default)?;
+    crate::history_db::wal_checkpoint_truncate(&canon_default);
     if !path_eq(&canon_active, &canon_default) {
         crate::mcp::revoke_dir(&canon_active)?;
+        crate::history_db::wal_checkpoint_truncate(&canon_active);
         clean_whitelisted_entries(&canon_active, false)?;
     }
     clean_whitelisted_entries(&canon_default, true)?;

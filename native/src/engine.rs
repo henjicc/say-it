@@ -4692,6 +4692,29 @@ static LAST_LOCAL_LLM_LOAD: std::sync::LazyLock<Mutex<Option<LocalLlmLoadStat>>>
     std::sync::LazyLock::new(|| Mutex::new(None));
 static RECENT_LOCAL_LLM_RUNS: std::sync::LazyLock<Mutex<std::collections::VecDeque<LocalLlmRunStat>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::VecDeque::with_capacity(10)));
+/// Windows WDDM 将常驻 `sayit-llm` 专用显存换出到共享内存的一次性加急唤醒标记。
+#[cfg(windows)]
+static LOCAL_LLM_VRAM_DEMOTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+const LOCAL_LLM_DRAFT_TOKENS: u64 = 15;
+#[cfg(not(target_os = "macos"))]
+const LOCAL_LLM_DRAFT_TOKENS: u64 = 7;
+
+fn local_llm_threads() -> usize {
+    let logical = std::thread::available_parallelism().map_or(4, usize::from);
+    (logical / 2).clamp(2, 8)
+}
+
+#[cfg(windows)]
+pub(crate) fn consume_local_llm_vram_demoted_flag() -> bool {
+    LOCAL_LLM_VRAM_DEMOTED.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_local_llm_vram_demoted_flag() {
+    LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
+}
 
 pub fn last_local_llm_load_stat() -> Option<LocalLlmLoadStat> {
     LAST_LOCAL_LLM_LOAD.lock().ok().and_then(|g| g.clone())
@@ -4719,6 +4742,21 @@ fn record_local_llm_load(model: &Path, reply: &Value, elapsed_ms: u64) {
     let load_ms = reply["loadMs"].as_u64().unwrap_or(elapsed_ms);
     let gpu_total_mb = reply["gpuTotalMb"].as_u64().unwrap_or(0);
     let gpu_free_mb = reply["gpuFreeMb"].as_u64().unwrap_or(0);
+    let gpu_local_used_mb = reply["gpuLocalUsedMb"].as_u64().unwrap_or(0);
+    let gpu_non_local_used_mb = reply["gpuNonLocalUsedMb"].as_u64().unwrap_or(0);
+    let vram_reserved_mb = reply["vramReservedMb"].as_u64().unwrap_or(0);
+    #[cfg(windows)]
+    LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
+    crate::dlog!(
+        "[local-llm] loaded {} gpu={} device={} loadMs={} local={}MB nonLocal={}MB reserved={}MB",
+        model_name,
+        on_gpu,
+        device_name,
+        load_ms,
+        gpu_local_used_mb,
+        gpu_non_local_used_mb,
+        vram_reserved_mb
+    );
     if let Ok(mut guard) = LAST_LOCAL_LLM_LOAD.lock() {
         *guard = Some(LocalLlmLoadStat {
             model_name,
@@ -4734,6 +4772,16 @@ fn record_local_llm_load(model: &Path, reply: &Value, elapsed_ms: u64) {
 fn record_local_llm_run(reply: &Value, elapsed_ms: u64) {
     if reply["cancelled"] == true {
         return;
+    }
+    #[cfg(windows)]
+    if reply["vramDemoted"].as_bool() == Some(true) {
+        LOCAL_LLM_VRAM_DEMOTED.store(true, Ordering::Release);
+        crate::dlog!(
+            "[local-llm] 检测到显存被系统换出到共享内存 (local={}MB, nonLocal={}MB)，空闲时将自动重建",
+            reply["gpuLocalUsedMb"].as_u64().unwrap_or(0),
+            reply["gpuNonLocalUsedMb"].as_u64().unwrap_or(0)
+        );
+        residency::notify_vram_demoted();
     }
     let output_tokens = reply["outputTokens"].as_u64().unwrap_or(0);
     let generate_ms = reply["generateMs"].as_f64().unwrap_or(elapsed_ms as f64);
@@ -4766,6 +4814,8 @@ struct ModelProcess {
     stdin: tokio::process::ChildStdin,
     lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
     id: u64,
+    #[cfg(windows)]
+    on_gpu: bool,
 }
 
 impl Drop for ModelProcess {
@@ -4779,6 +4829,70 @@ impl Drop for ModelProcess {
             }
         }
     }
+}
+
+/// 空闲时非阻塞探测已驻留 `sayit-llm` 是否被 Windows WDDM 将显存降级换出到共享内存；
+/// 确认换出时返回可随重建归还的当前 `gpuLocalUsedMb`，否则返回 `None` 并清零换出标记。
+#[cfg(windows)]
+pub(crate) fn probe_local_llm_vram_demoted(model: &Path) -> Option<u64> {
+    let Some(cell) = residency::TEXT.loaded(model) else {
+        LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
+        return None;
+    };
+    let Ok(rt) = model_runtime() else {
+        return None;
+    };
+    rt.block_on(async {
+        use tokio::io::AsyncWriteExt;
+        let Ok(mut lease) = cell.try_lock() else {
+            return None;
+        };
+        let Some(io) = lease.as_mut() else {
+            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
+            return None;
+        };
+        if !io.on_gpu || !matches!(io.process.try_wait(), Ok(None)) {
+            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
+            return None;
+        }
+        io.id += 1;
+        let req_id = io.id;
+        let req = format!("{{\"op\":\"health\",\"id\":{req_id}}}\n");
+        if io.stdin.write_all(req.as_bytes()).await.is_err() {
+            *lease = None;
+            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
+            return None;
+        }
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_millis(1_000), io.lines.next_line()).await
+        else {
+            // 未收齐 health 响应时断开脏连接，防止后续请求回复错位。
+            *lease = None;
+            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
+            return None;
+        };
+        let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+            *lease = None;
+            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
+            return None;
+        };
+        if reply["id"].as_u64() != Some(req_id) {
+            *lease = None;
+            LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
+            return None;
+        }
+        if reply["vramDemoted"].as_bool() == Some(true) {
+            let local_used_mb = reply["gpuLocalUsedMb"].as_u64().unwrap_or(0);
+            crate::dlog!(
+                "[local-llm] 空闲巡检发现显存已换出到共享内存 (local={}MB, nonLocal={}MB)",
+                local_used_mb,
+                reply["gpuNonLocalUsedMb"].as_u64().unwrap_or(0)
+            );
+            return Some(local_used_mb);
+        }
+        LOCAL_LLM_VRAM_DEMOTED.store(false, Ordering::Release);
+        None
+    })
 }
 
 struct LocalModel<'a> {
@@ -4829,17 +4943,32 @@ impl<'a> LocalModel<'a> {
                 .kill_on_drop(true)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| e.to_string())?
         };
         let stdin = child.stdin.take().ok_or("整理引擎未启动")?;
         let lines = BufReader::new(child.stdout.take().ok_or("整理引擎没有输出")?).lines();
+        if let Some(stderr) = child.stderr.take()
+            && let Ok(rt) = model_runtime()
+        {
+            rt.spawn(async move {
+                let mut err_lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = err_lines.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        crate::dlog!("[local-llm] {}", redact_paths(trimmed));
+                    }
+                }
+            });
+        }
         *lease = Some(ModelProcess {
             process: child,
             stdin,
             lines,
             id: 0,
+            #[cfg(windows)]
+            on_gpu: false,
         });
         let mut client = Self {
             lease,
@@ -4847,7 +4976,20 @@ impl<'a> LocalModel<'a> {
             ready: false,
         };
         let load_started = Instant::now();
-        let load_reply = client.exchange(json!({"op":"load","model":model,"gpu":true,"threads":4,"contextTokens":8192,"draftTokens":7})).await?;
+        let load_reply = client
+            .exchange(json!({
+                "op": "load",
+                "model": model,
+                "gpu": true,
+                "threads": local_llm_threads(),
+                "contextTokens": 8192,
+                "draftTokens": LOCAL_LLM_DRAFT_TOKENS,
+            }))
+            .await?;
+        #[cfg(windows)]
+        if let Some(proc) = client.lease.as_mut() {
+            proc.on_gpu = load_reply["gpu"].as_bool().unwrap_or(false);
+        }
         record_local_llm_load(&model, &load_reply, load_started.elapsed().as_millis() as u64);
         Ok(client)
     }

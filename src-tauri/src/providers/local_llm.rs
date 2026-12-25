@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -680,6 +680,8 @@ struct Runtime {
     ime_arbiter: PriorityArbiter,
     asr_gpu: Mutex<AsrGpu>,
     metrics: Mutex<DiagnosticMetrics>,
+    /// 进程内标记：最近一次推理或健康探针发现 Windows WDDM 将专用显存换出到了共享系统内存。
+    vram_demoted: AtomicBool,
 }
 
 const MAX_RUN_SAMPLES: usize = 10;
@@ -817,6 +819,7 @@ fn runtime() -> &'static Runtime {
         ime_arbiter: PriorityArbiter::default(),
         asr_gpu: Mutex::default(),
         metrics: Mutex::default(),
+        vram_demoted: AtomicBool::new(false),
     })
 }
 
@@ -1289,8 +1292,12 @@ async fn spawn_process(
     let gpu_device = loaded["gpuDevice"].as_str().map(str::to_string);
     let gpu_total_mb = loaded["gpuTotalMb"].as_u64().unwrap_or(0);
     let gpu_free_mb = loaded["gpuFreeMb"].as_u64().unwrap_or(0);
+    let gpu_local_used_mb = loaded["gpuLocalUsedMb"].as_u64().unwrap_or(0);
+    let gpu_non_local_used_mb = loaded["gpuNonLocalUsedMb"].as_u64().unwrap_or(0);
+    let vram_reserved_mb = loaded["vramReservedMb"].as_u64().unwrap_or(0);
     let load_ms = loaded["loadMs"].as_u64().unwrap_or(0);
     if log_event == "localLlm.loaded" {
+        runtime().vram_demoted.store(false, Ordering::Release);
         if let Ok(mut metrics) = runtime().metrics.lock() {
             metrics.last_load = Some(LoadSample {
                 plugin_id: plugin_id.clone(),
@@ -1313,6 +1320,9 @@ async fn spawn_process(
             "gpuDevice": gpu_device,
             "gpuTotalMb": gpu_total_mb,
             "gpuFreeMb": gpu_free_mb,
+            "gpuLocalUsedMb": gpu_local_used_mb,
+            "gpuNonLocalUsedMb": gpu_non_local_used_mb,
+            "vramReservedMb": vram_reserved_mb,
         }),
     );
     Ok(Process {
@@ -1512,6 +1522,20 @@ async fn run(
     let forward_passes = reply["forwardPasses"].as_u64().unwrap_or(0);
     let prompt_ms = reply["promptMs"].as_f64().unwrap_or(0.0);
     let generate_ms = reply["generateMs"].as_f64().unwrap_or(0.0);
+    let vram_demoted = reply["vramDemoted"].as_bool() == Some(true);
+    if vram_demoted {
+        runtime().vram_demoted.store(true, Ordering::Release);
+        crate::application::diagnostics::event(
+            "warn",
+            "localLlm.vramDemoted",
+            json!({
+                "pluginId": spec.plugin_id,
+                "gpuLocalUsedMb": reply["gpuLocalUsedMb"].as_u64().unwrap_or(0),
+                "gpuNonLocalUsedMb": reply["gpuNonLocalUsedMb"].as_u64().unwrap_or(0),
+                "generateMs": generate_ms,
+            }),
+        );
+    }
     crate::application::diagnostics::event(
         "info",
         "localLlm.run",
@@ -1525,6 +1549,7 @@ async fn run(
             "promptMs": prompt_ms,
             "generateMs": generate_ms,
             "previousChars": previous.chars().count(),
+            "vramDemoted": vram_demoted,
         }),
     );
     if !speculative {
@@ -1782,6 +1807,95 @@ pub(crate) fn has_loaded_plugin(plugin_id: &str) -> bool {
     })
 }
 
+/// 消费一次推理期触发的 WDDM 显存换出加急标志（非阻塞），避免持续打穿 30 秒探针节流。
+#[cfg(windows)]
+pub(crate) fn take_vram_demoted_flag() -> bool {
+    runtime().vram_demoted.swap(false, Ordering::AcqRel)
+}
+
+/// 在空闲状态下向已驻留的 GPU `sayit-llm` 子进程发送轻量 `health` 探针，实时核验是否仍处于
+/// Windows WDDM 共享内存换出态；确认换出时返回当前可随重启归还的 `gpuLocalUsedMb`。
+/// 绝不阻塞在途推理，也不刷新 `last_used` 闲置计时。
+#[cfg(windows)]
+pub(crate) fn probe_vram_demoted_if_idle(plugin_id: &str) -> Option<u64> {
+    if is_busy() {
+        return None;
+    }
+    let link = {
+        let Ok(mut slot) = runtime().process.try_lock() else {
+            return None;
+        };
+        let Some(process) = slot.as_mut() else {
+            runtime().vram_demoted.store(false, Ordering::Release);
+            return None;
+        };
+        if process.plugin_id != plugin_id
+            || !process.on_gpu
+            || !matches!(process.child.try_wait(), Ok(None))
+        {
+            runtime().vram_demoted.store(false, Ordering::Release);
+            return None;
+        }
+        process.link.clone()
+    };
+    let reply = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(
+            Duration::from_millis(1_000),
+            send(&link, json!({"op": "health"})),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    })?;
+    if reply["vramDemoted"].as_bool() == Some(true) {
+        let local_used_mb = reply["gpuLocalUsedMb"].as_u64().unwrap_or(0);
+        crate::application::diagnostics::event(
+            "warn",
+            "localLlm.vramDemoted",
+            json!({
+                "pluginId": plugin_id,
+                "source": "healthProbe",
+                "gpuLocalUsedMb": local_used_mb,
+                "gpuNonLocalUsedMb": reply["gpuNonLocalUsedMb"].as_u64().unwrap_or(0),
+            }),
+        );
+        return Some(local_used_mb);
+    }
+    runtime().vram_demoted.store(false, Ordering::Release);
+    None
+}
+
+/// 空闲时仅在目标模型进程实际存活且被释放后才重建该常驻进程，绝不复活已被卸载/停用的模型。
+#[cfg(windows)]
+pub(crate) fn reload_resident_if_idle(spec: LocalModelSpec, app: &tauri::AppHandle) -> bool {
+    if runtime().arbiter.active_dictation.load(Ordering::Acquire) > 0 {
+        return false;
+    }
+    let process = match runtime().process.try_lock() {
+        Ok(mut slot) => {
+            let live_match = slot.as_mut().is_some_and(|process| {
+                process.plugin_id == spec.plugin_id
+                    && process.on_gpu
+                    && matches!(process.child.try_wait(), Ok(None))
+            });
+            live_match.then(|| slot.take()).flatten()
+        }
+        Err(_) => return false,
+    };
+    let Some(process) = process else {
+        return false;
+    };
+    runtime().vram_demoted.store(false, Ordering::Release);
+    terminate_process_sync(Some(process));
+    if let Ok(mut resident) = runtime().resident.lock() {
+        if resident.plugin_id.as_deref() == Some(&spec.plugin_id) {
+            *resident = Resident::default();
+        }
+    }
+    set_resident(Some(spec), app);
+    true
+}
+
 /// 仅在当前无活跃推理且未在加载中时结束指定模型子进程，返回是否已确认处于释放状态。
 pub(crate) fn release_if_idle(plugin_id: &str) -> bool {
     if runtime().arbiter.active_dictation.load(Ordering::Acquire) > 0 {
@@ -1796,6 +1910,9 @@ pub(crate) fn release_if_idle(plugin_id: &str) -> bool {
         }
         Err(_) => return false,
     };
+    if process.is_some() {
+        runtime().vram_demoted.store(false, Ordering::Release);
+    }
     terminate_process_sync(process);
     true
 }
@@ -1932,6 +2049,9 @@ pub(crate) fn release(plugin_id: Option<&str>) {
             .ok()
             .flatten()
     });
+    if process.is_some() || plugin_id.is_none() {
+        runtime().vram_demoted.store(false, Ordering::Release);
+    }
     terminate_process_sync(process);
 }
 

@@ -196,6 +196,16 @@ static SUSPENDED_PACKS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(
 static RELEASE_ACKS: LazyLock<Mutex<Vec<std::sync::mpsc::SyncSender<()>>>> =
     LazyLock::new(Default::default);
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+#[cfg(windows)]
+const VRAM_HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+#[cfg(windows)]
+const VRAM_DEMOTION_RECOVER_COOLDOWN: Duration = Duration::from_secs(120);
+
+#[cfg(windows)]
+pub(crate) fn notify_vram_demoted() {
+    FAST_RECHECK.store(true, Ordering::Release);
+    WAKE.notify_one();
+}
 
 fn is_pack_suspended(id: &str) -> bool {
     SUSPENDED_PACKS
@@ -613,6 +623,85 @@ struct Plan {
     extra_failed: HashSet<String>,
     extra_releases: Vec<String>,
     had_extra_polish: bool,
+    #[cfg(windows)]
+    last_vram_probe: Option<Instant>,
+    #[cfg(windows)]
+    last_vram_recover: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl Plan {
+    /// 空闲时检查已常驻的润色模型是否被 Windows WDDM 换出到共享内存；
+    /// 确认换出且计入旧子进程可归还显存后余量充裕时，静默重建子进程以恢复满速推理。
+    /// 返回重建（或跳过）后该润色模型当前是否处于已加载就绪态。
+    fn maybe_recover_demoted_polish(
+        &mut self,
+        plugin_id: &str,
+        engine: &str,
+        path: &Path,
+        snapshot: &ResourceSnapshot,
+        busy: bool,
+    ) -> bool {
+        if busy
+            || STOP.load(Ordering::Acquire)
+            || is_pack_suspended(plugin_id)
+            || snapshot.gpu_memory_mb < MIN_DISCRETE_VRAM_MB
+        {
+            return true;
+        }
+        let now = Instant::now();
+        if self
+            .last_vram_recover
+            .is_some_and(|t| now.duration_since(t) < VRAM_DEMOTION_RECOVER_COOLDOWN)
+        {
+            return true;
+        }
+        let urgent = super::consume_local_llm_vram_demoted_flag();
+        let due = urgent
+            || self
+                .last_vram_probe
+                .is_none_or(|t| now.duration_since(t) >= VRAM_HEALTH_PROBE_INTERVAL);
+        if !due {
+            return true;
+        }
+        self.last_vram_probe = Some(now);
+        let Some(reclaimable_local_mb) = super::probe_local_llm_vram_demoted(path) else {
+            return true;
+        };
+        let fp = model_footprint(plugin_id, engine);
+        let mut after_release = snapshot.clone();
+        if let Some(avail) = after_release.gpu_available_mb {
+            let cap = after_release.gpu_memory_mb;
+            let next = avail.saturating_add(reclaimable_local_mb);
+            after_release.gpu_available_mb = Some(if cap > 0 { next.min(cap) } else { next });
+        }
+        if !after_release.can_fit(fp, 0, 0, true) {
+            return true;
+        }
+        if STOP.load(Ordering::Acquire) || is_pack_suspended(plugin_id) {
+            return true;
+        }
+        self.last_vram_recover = Some(now);
+        crate::dlog!(
+            "[resident] 检测到润色模型 {plugin_id} 显存被换出到共享内存且当前显存充裕（可回收 {reclaimable_local_mb}MB），正在自动重建子进程"
+        );
+        TEXT.select(None);
+        super::clear_local_llm_vram_demoted_flag();
+        if STOP.load(Ordering::Acquire) || is_pack_suspended(plugin_id) {
+            return false;
+        }
+        TEXT.select(Some(path));
+        if let Err(err) = model_runtime()
+            .and_then(|rt| rt.block_on(LocalModel::open(path.to_path_buf(), &STOP)).map(drop))
+        {
+            crate::dlog!(
+                "[resident] 自动重建润色模型 {plugin_id} 失败：{}",
+                super::redact_paths(&err)
+            );
+            return false;
+        }
+        true
+    }
 }
 
 fn loaded(pack: Package, path: &Path) -> bool {
@@ -806,6 +895,17 @@ impl Plan {
                     }
                 }
             }
+        }
+        #[cfg(windows)]
+        if !busy
+            && !has_extra_polish
+            && let Some((pack, path)) = active
+                .iter()
+                .find(|(pack, path)| matches!(pack, Package::Text(_)) && loaded(*pack, path))
+                .cloned()
+        {
+            let m = pack.manifest();
+            self.maybe_recover_demoted_polish(&m.id, &m.data.engine, &path, &snapshot, busy);
         }
         let builtin_ready: Vec<String> = active
             .iter()
@@ -1127,6 +1227,26 @@ impl Plan {
                 }
             }
         }
+        #[cfg(windows)]
+        if !busy
+            && let Some(extra) = extras.iter().find(|e| {
+                e.kind() == crate::packs::ExtraPackKind::Polish
+                    && resident_ids.contains(&e.manifest.id)
+                    && loaded_ids.contains(&e.manifest.id)
+            })
+            && let Ok(file) = extra.model_file()
+        {
+            let still_loaded = self.maybe_recover_demoted_polish(
+                &extra.manifest.id,
+                &extra.manifest.data.engine,
+                &file,
+                &snap,
+                busy,
+            );
+            if !still_loaded {
+                loaded_ids.remove(&extra.manifest.id);
+            }
+        }
         if let Ok(mut ready) = READY.lock() {
             ready.retain(|id| {
                 Package::ALL.iter().any(|pack| pack.manifest().id == *id)
@@ -1414,6 +1534,8 @@ pub(crate) fn watch(s: Studio) {
 
 pub(crate) fn release() {
     select(&[], false);
+    #[cfg(windows)]
+    super::clear_local_llm_vram_demoted_flag();
     recognition::select_extra(&[]);
     READY.lock().expect("驻留诊断锁").clear();
     if let Ok(mut guard) = EXTRA_STATUSES.lock() {

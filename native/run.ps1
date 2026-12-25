@@ -69,6 +69,18 @@ try {
         if (!(Test-Path -LiteralPath $mcpDest) -or (Get-Item -LiteralPath $mcpBin).LastWriteTimeUtc -ne (Get-Item -LiteralPath $mcpDest).LastWriteTimeUtc) {
             Copy-Item -LiteralPath $mcpBin -Destination $mcpDest
         }
+        # 确保 sayit-llm.exe 与当前检出/worktree 的 src-tauri/llm-engine 源码同步（源码未变时毫秒级跳过）。
+        $checkoutRoot = Split-Path $PSScriptRoot
+        $llmBuilder = Join-Path $checkoutRoot 'scripts/build-llm-engine.mjs'
+        if (Test-Path -LiteralPath $llmBuilder) {
+            Push-Location $checkoutRoot
+            try {
+                node $llmBuilder
+                if ($LASTEXITCODE -ne 0) { throw 'LLM engine build failed.' }
+            } finally {
+                Pop-Location
+            }
+        }
     }
 } finally {
     $env:CARGO_TARGET_DIR = $previousTarget
@@ -77,14 +89,23 @@ try {
 $libraries = @('sherpa-onnx-c-api.dll','onnxruntime.dll','onnxruntime_providers_shared.dll','sayit-llm.exe','transcribe.dll','ggml.dll','ggml-base.dll')
 if (!$asrRuntime) { throw 'Cannot find the compiled transcribe.cpp runtime.' }
 $libraries += Get-ChildItem -LiteralPath $asrRuntime -Filter 'ggml-*.dll' -File | Where-Object Name -ne 'ggml-base.dll' | Select-Object -ExpandProperty Name
+$checkoutRoot = Split-Path $PSScriptRoot
+$llmCandidates = @(
+    (Join-Path $checkoutRoot 'src-tauri/binaries/sayit-llm-x86_64-pc-windows-msvc.exe'),
+    (Join-Path $root 'src-tauri/binaries/sayit-llm-x86_64-pc-windows-msvc.exe'),
+    (Join-Path $root 'src-tauri/target/release/sayit-llm.exe'),
+    (Join-Path $runtime 'sayit-llm.exe')
+)
 foreach ($name in $libraries) {
     $source = if ($name -eq 'transcribe.dll' -or $name -like 'ggml*.dll') {
         Join-Path $asrRuntime $name
+    } elseif ($name -eq 'sayit-llm.exe') {
+        ($llmCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1)
     } else {
         Join-Path $runtime $name
     }
     $dest = Join-Path $dir $name
-    if (Test-Path -LiteralPath $source) {
+    if ($source -and (Test-Path -LiteralPath $source)) {
         if (!(Test-Path -LiteralPath $dest) -or (Get-Item -LiteralPath $source).LastWriteTimeUtc -ne (Get-Item -LiteralPath $dest).LastWriteTimeUtc) {
             Copy-Item -LiteralPath $source -Destination $dest
         }

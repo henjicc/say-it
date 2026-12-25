@@ -297,6 +297,7 @@ fn shutdown_runtimes_before_restart(app: &AppHandle, shutdown_ime: bool) {
         crate::ime::shutdown(app);
     }
     crate::providers::local_llm::release(None);
+    crate::application::history::close_wal_anchor();
     app.state::<crate::state::RuntimeState>()
         .acp_runtime
         .shutdown_all();
@@ -609,15 +610,13 @@ fn migrate_blocking(app: &AppHandle, target: &str) -> Result<(), String> {
 
     let live_switch = can_switch_immediately(app);
     if live_switch {
-        // 首次引导尚未加载任何插件/模型，指针生效后立刻切换进程数据根并恢复历史写入，
-        // 后续在引导内下载的模型包直接落在新目录。
+        // 首次引导尚未加载任何插件/模型，指针生效后立刻切换进程数据根，
+        // 历史写入与锚点连接等旧目录清理完毕后再恢复，避免并发读把旧库句柄插回锚点。
         set_active_data_root(target.clone())?;
         crate::providers::model_download::remember_hashes_in(target.join("model-file-hashes.json"));
         if let Err(error) = crate::application::dev_trace::rebind_data_root(&target) {
             eprintln!("[data-root] 更新开发追踪目录失败：{error}");
         }
-        crate::application::history::resume_after_data_root_migration();
-        crate::ime::restore_after_failed_migration(app, ime_was_active);
     } else {
         crate::application::model_residency::disable_until_restart();
         crate::providers::local_asr::cache::disable_until_restart()?;
@@ -625,7 +624,12 @@ fn migrate_blocking(app: &AppHandle, target: &str) -> Result<(), String> {
     }
 
     // 旧数据删除失败不回滚迁移（指针已切换），仅提示手动清理。
-    if let Err(warning) = remove_migratable_entries(&current) {
+    let cleanup_res = remove_migratable_entries(&current);
+    if live_switch {
+        crate::application::history::resume_after_data_root_migration();
+        crate::ime::restore_after_failed_migration(app, ime_was_active);
+    }
+    if let Err(warning) = cleanup_res {
         eprintln!("[data-root] 旧数据清理未完全成功：{warning}");
         return Err(format!(
             "迁移已完成并已切换到新目录，但旧数据清理未完全成功，可手动删除旧目录残留：{warning}"
