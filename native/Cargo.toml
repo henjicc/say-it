@@ -73,8 +73,8 @@ debug = 1
 split-debuginfo = "packed"
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
@@ -147,10 +147,13 @@ opt-level = 3
 [profile.release.package.sha2]
 opt-level = 3
 
-[profile.release.package.sayit-overlay-core]
+[profile.release.package.rquickjs-sys]
 opt-level = 3
 
-[profile.release.package.sayit-sdk-host]
+[profile.release.package.nsh-engine]
+opt-level = 3
+
+[profile.release.package.taffy]
 opt-level = 3
 
 [profile.release.package.msime-engine]

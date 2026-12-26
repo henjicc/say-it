@@ -2130,7 +2130,12 @@ pub(super) mod tests {
 
     #[test]
     fn minimal_llm_fixture_matches_v5_sdk_contract() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugin-llm-v5");
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = if cfg!(sayit_sdk_host) {
+            manifest_dir.join("../../tests/fixtures/plugin-llm-v5")
+        } else {
+            manifest_dir.join("tests/fixtures/plugin-llm-v5")
+        };
         let manifest = validate_plugin_dir(&root).unwrap();
         assert_eq!(manifest.api_version, PLUGIN_API_VERSION);
         assert_eq!(manifest.capabilities[0].kind, "llm");

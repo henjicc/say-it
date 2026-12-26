@@ -23,7 +23,14 @@ pub mod local_asr {
         }
 
         pub fn supports_residency(engine: &str) -> bool {
-            engine == crate::providers::local_llm::ENGINE
+            matches!(
+                engine,
+                "sherpa-onnx-offline"
+                    | "transcribe-cpp"
+                    | "sherpa-onnx-online"
+                    | "sherpa-onnx-punctuation"
+                    | crate::providers::local_llm::ENGINE
+            )
         }
 
         pub fn status(
