@@ -5,6 +5,11 @@ import { pathToFileURL } from "node:url";
 
 const DOC_ONLY_EXTS = new Set([".md", ".txt"]);
 const DOC_ONLY_FILES = new Set(["LICENSE", ".gitignore", ".gitattributes", "CHANGELOG.md"]);
+const SCRIPT_TEST_OVERRIDES = {
+  "scripts/run-native-tests.mjs": "scripts/package-native.test.mjs",
+  "scripts/package-native-windows.mjs": "scripts/package-native.test.mjs",
+  "scripts/package-native-macos.mjs": "scripts/package-native.test.mjs",
+};
 
 function normalizePath(filePath) {
   return filePath.replace(/\\/g, "/").replace(/^\.\//, "").trim();
@@ -59,6 +64,51 @@ export function rustModuleFilterForFile(rel, platform = process.platform) {
       isModFile: false,
       dir: parts.slice(0, -1).join("/"),
     };
+  }
+  return {
+    filter: parts.join("::"),
+    isModFile: false,
+    dir: parts.slice(0, -1).join("/"),
+  };
+}
+
+function isMacOnlyNativeRust(rel) {
+  return rel.includes("_macos.rs") || rel.endsWith("/macos.rs");
+}
+
+const WINDOWS_ONLY_NATIVE_FILES = new Set([
+  "native/src/win_hotkey.rs",
+  "native/src/context_probe.rs",
+  "native/src/ime_candidate.rs",
+  "native/src/ime_panel.rs",
+  "native/src/texture.rs",
+  "native/src/pointer.rs",
+  "native/src/screenshot.rs",
+]);
+
+function isWindowsOnlyNativeRust(rel) {
+  return (
+    rel.startsWith("native/windows/") ||
+    WINDOWS_ONLY_NATIVE_FILES.has(rel) ||
+    rel.includes("_windows.rs") ||
+    rel.endsWith("/windows.rs")
+  );
+}
+
+/** 把 `native/src/.../*.rs` 转为 `native:test` 可匹配的模块过滤词。 */
+export function nativeRustModuleFilterForFile(rel, platform = process.platform) {
+  if (!rel.startsWith("native/src/") || !rel.endsWith(".rs")) return null;
+  if (platform === "win32" && isMacOnlyNativeRust(rel)) return null;
+  if (platform === "darwin" && isWindowsOnlyNativeRust(rel)) return null;
+
+  const inner = rel.slice("native/src/".length, -".rs".length);
+  if (inner === "main" || inner === "lib") return null;
+
+  const parts = inner.split("/");
+  if (parts[parts.length - 1] === "mod") {
+    parts.pop();
+    if (parts.length === 0) return null;
+    return { filter: `${parts.join("::")}::`, isModFile: true, dir: parts.join("/") };
   }
   return {
     filter: parts.join("::"),
@@ -140,7 +190,8 @@ export function planChecks(rawFiles, { platform = process.platform, rootDir = pr
       if (rel.endsWith(".test.mjs")) {
         if (existsSync(path.resolve(rootDir, rel))) scriptTests.add(rel);
       } else {
-        const candidate = rel.replace(/\.mjs$/, ".test.mjs");
+        const override = SCRIPT_TEST_OVERRIDES[rel];
+        const candidate = override ?? rel.replace(/\.mjs$/, ".test.mjs");
         if (existsSync(path.resolve(rootDir, candidate))) scriptTests.add(candidate);
       }
     }
@@ -175,6 +226,13 @@ export function planChecks(rawFiles, { platform = process.platform, rootDir = pr
         args: ["run", "check:mac-overlay"],
       });
     }
+  }
+  if (meaningful.some((rel) => rel.startsWith("src-tauri/crates/sayit-sdk-host/"))) {
+    steps.push({
+      label: "sayit-sdk-host 单测",
+      command: "npm",
+      args: ["run", "test:rust", "--", "-p", "sayit-sdk-host"],
+    });
   }
   if (meaningful.some((rel) => rel.startsWith("src-tauri/llm-engine/"))) {
     steps.push({
@@ -228,6 +286,34 @@ export function planChecks(rawFiles, { platform = process.platform, rootDir = pr
         label: "Rust 主包编译检查",
         command: "cargo",
         args: ["check", "--manifest-path", "src-tauri/Cargo.toml", "--bin", "say-it"],
+      });
+    }
+  }
+
+  // 7. 原生桌面端（native/ 或 shared/）：仅单文件 native/src/*.rs 改动时收敛到对应模块，否则跑完整 native:test
+  const nativeFiles = meaningful.filter((rel) => {
+    if (rel.startsWith("shared/")) return true;
+    if (!rel.startsWith("native/")) return false;
+    if (platform === "win32" && isMacOnlyNativeRust(rel)) return false;
+    if (platform === "darwin" && isWindowsOnlyNativeRust(rel)) return false;
+    return true;
+  });
+  if (nativeFiles.length > 0) {
+    const singleFilter =
+      nativeFiles.length === 1
+        ? nativeRustModuleFilterForFile(nativeFiles[0], platform)?.filter ?? null
+        : null;
+    if (singleFilter) {
+      steps.push({
+        label: `原生端单测 (${singleFilter})`,
+        command: "npm",
+        args: ["run", "native:test", "--", singleFilter],
+      });
+    } else {
+      steps.push({
+        label: "原生端单测",
+        command: "npm",
+        args: ["run", "native:test"],
       });
     }
   }

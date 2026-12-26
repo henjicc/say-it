@@ -1,0 +1,446 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  buildMacNativeTestEnv,
+  parseNativeTestArgs,
+  resolveWindowsRuntimeCandidateDirs,
+} from "./run-native-tests.mjs";
+import {
+  buildSayitMcpCargoSpec as buildWindowsSayitMcpCargoSpec,
+  buildWindowsNsisScript,
+  collectWindowsStagePlan,
+  formatNsisFourPartVersion,
+  parseWindowsPackageArgs,
+  validateWindowsStageEntries,
+} from "./package-native-windows.mjs";
+import {
+  buildMacInfoPlist,
+  buildSayitMcpCargoSpec as buildMacSayitMcpCargoSpec,
+  collectMacStagePlan,
+  extractPlistUsageDescriptions,
+  parseMacPackageArgs,
+  validateMacStageEntries,
+} from "./package-native-macos.mjs";
+
+function touch(filePath, content = "stub") {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, "utf8");
+}
+
+function createFakeWindowsFixtures(root) {
+  touch(path.join(root, "native/target/release/sayit-nsh.exe"));
+  touch(path.join(root, "src-tauri/target/release/sayit-mcp.exe"));
+  touch(path.join(root, "src-tauri/binaries/sayit-llm-x86_64-pc-windows-msvc.exe"));
+  touch(path.join(root, "src-tauri/binaries/context-probe-x86_64-pc-windows-msvc.exe"));
+  for (const dll of [
+    "onnxruntime.dll",
+    "onnxruntime_providers_shared.dll",
+    "sherpa-onnx-c-api.dll",
+    "sherpa-onnx-cxx-api.dll",
+    "transcribe.dll",
+    "ggml.dll",
+    "ggml-base.dll",
+    "ggml-cpu-x64.dll",
+    "ggml-vulkan.dll",
+  ]) {
+    touch(path.join(root, "native/target/release/runtime-libs", dll));
+  }
+  touch(path.join(root, "src-tauri/resources/ocr/PP-OCRv6_tiny_det.mnn"));
+  touch(path.join(root, "src-tauri/resources/licenses/GPL-3.0.txt"));
+}
+
+function createFakeMacFixtures(root) {
+  touch(path.join(root, "native/target/release/sayit-nsh"));
+  touch(path.join(root, "src-tauri/target/release/sayit-mcp"));
+  touch(path.join(root, "src-tauri/binaries/sayit-llm-aarch64-apple-darwin"));
+  touch(path.join(root, "src-tauri/binaries/sayit-apple-speech-aarch64-apple-darwin"));
+  touch(path.join(root, "native/target/release/runtime-libs/libsherpa-onnx-c-api.dylib"));
+  touch(path.join(root, "native/target/release/runtime-libs/libonnxruntime.dylib"));
+  touch(path.join(root, "src-tauri/icons/icon.icns"));
+  touch(path.join(root, "src-tauri/resources/licenses/GPL-3.0.txt"));
+}
+
+test("parseNativeTestArgs 默认附加 --test-threads=4 并正确拆分 Cargo 与 libtest 参数", () => {
+  const empty = parseNativeTestArgs([]);
+  assert.deepEqual(empty.cargoArgs, []);
+  assert.deepEqual(empty.harnessArgs, ["--test-threads=4"]);
+  assert.equal(empty.profile, "debug");
+  assert.equal(empty.noRun, false);
+  assert.deepEqual(empty.cargoTestArgs, [
+    "test",
+    "--manifest-path",
+    "native/Cargo.toml",
+    "--",
+    "--test-threads=4",
+  ]);
+
+  const filtered = parseNativeTestArgs(["--features", "beta-isolated", "--release", "identity"]);
+  assert.deepEqual(filtered.cargoArgs, ["--features", "beta-isolated", "--release"]);
+  assert.deepEqual(filtered.harnessArgs, ["identity", "--test-threads=4"]);
+  assert.equal(filtered.profile, "release");
+
+  const customThreadsEq = parseNativeTestArgs(["--", "mcp", "--test-threads=1", "--nocapture"]);
+  assert.deepEqual(customThreadsEq.harnessArgs, ["mcp", "--test-threads=1", "--nocapture"]);
+
+  const customThreadsSplit = parseNativeTestArgs(["--", "--test-threads", "2"]);
+  assert.deepEqual(customThreadsSplit.harnessArgs, ["--test-threads", "2"]);
+
+  const noRun = parseNativeTestArgs(["--no-run", "--lib"]);
+  assert.equal(noRun.noRun, true);
+  assert.deepEqual(noRun.cargoTestArgs, [
+    "test",
+    "--manifest-path",
+    "native/Cargo.toml",
+    "--no-run",
+    "--lib",
+  ]);
+
+  const doc = parseNativeTestArgs(["--doc"]);
+  assert.equal(doc.noRun, false);
+  assert.deepEqual(doc.cargoTestArgs, [
+    "test",
+    "--manifest-path",
+    "native/Cargo.toml",
+    "--doc",
+    "--",
+    "--test-threads=4",
+  ]);
+});
+
+test("buildMacNativeTestEnv 与 resolveWindowsRuntimeCandidateDirs 按 profile 隔离查找 runtime-libs", () => {
+  const env = buildMacNativeTestEnv(
+    { DYLD_LIBRARY_PATH: "/custom/lib" },
+    { repoRoot: "/tmp/example-repo", profile: "debug" },
+  );
+  const entries = env.DYLD_LIBRARY_PATH.split(":");
+  assert.equal(entries[0], "/tmp/example-repo/native/target/debug/runtime-libs");
+  assert.ok(entries.includes("/tmp/example-repo/native/target/debug"));
+  assert.ok(!entries.includes("/tmp/example-repo/native/target/runtime-libs"));
+  assert.equal(entries.at(-1), "/custom/lib");
+
+  const fakeRepo = path.join(os.tmpdir(), "example-repo");
+  const fakeTranscribe = path.join(fakeRepo, "transcribe-out");
+  const winDirs = resolveWindowsRuntimeCandidateDirs({
+    repoRoot: fakeRepo,
+    nativeTargetRoot: path.join(fakeRepo, "native", "target"),
+    profile: "release",
+    transcribeRuntimeDir: fakeTranscribe,
+  });
+  assert.equal(winDirs[0], path.join(fakeRepo, "native/target/release/runtime-libs"));
+  assert.equal(winDirs[1], fakeTranscribe);
+  assert.equal(winDirs[2], path.join(fakeRepo, "native/target/release"));
+  assert.equal(winDirs[3], path.join(fakeRepo, "src-tauri/target/runtime-libs"));
+  assert.ok(!winDirs.includes(path.join(fakeRepo, "native/target/runtime-libs")));
+});
+
+test("双平台 sayit-mcp 构建规格禁用默认 custom-protocol 并清除 Tauri bundle 校验", () => {
+  for (const buildSpec of [buildWindowsSayitMcpCargoSpec, buildMacSayitMcpCargoSpec]) {
+    const spec = buildSpec({ PATH: "/usr/bin" });
+    assert.ok(spec.args.includes("--no-default-features"));
+    assert.ok(spec.args.includes("--release"));
+    assert.ok(spec.args.includes("--locked"));
+    assert.ok(spec.args.includes("sayit-mcp"));
+    assert.deepEqual(JSON.parse(spec.env.TAURI_CONFIG), {
+      bundle: { active: false, externalBin: [] },
+    });
+    assert.equal(spec.env.PATH, "/usr/bin");
+  }
+});
+
+test("collectWindowsStagePlan 校验必需二进制与运行库并拒绝 sayit-sdk.exe", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sayit-win-stage-"));
+  try {
+    createFakeWindowsFixtures(tmpRoot);
+    const plan = collectWindowsStagePlan({ repoRoot: tmpRoot });
+    const dests = plan.files.map((item) => item.destRel);
+    assert.ok(dests.includes("SayIt.exe"));
+    assert.ok(dests.includes("sayit-mcp.exe"));
+    assert.ok(dests.includes("sayit-llm.exe"));
+    assert.ok(dests.includes("context-probe.exe"));
+    assert.ok(dests.includes("onnxruntime.dll"));
+    assert.ok(dests.includes("onnxruntime_providers_shared.dll"));
+    assert.ok(dests.includes("sherpa-onnx-c-api.dll"));
+    assert.ok(dests.includes("sherpa-onnx-cxx-api.dll"));
+    assert.ok(dests.includes("transcribe.dll"));
+    assert.ok(dests.includes("ggml.dll"));
+    assert.ok(dests.includes("resources/ocr/PP-OCRv6_tiny_det.mnn"));
+    assert.ok(dests.includes("resources/licenses/GPL-3.0.txt"));
+    assert.ok(!dests.some((name) => name.toLowerCase().includes("sayit-sdk")));
+
+    // 显式注入 sayit-sdk.exe 时必须报错拒绝
+    const fakeSdk = path.join(tmpRoot, "sayit-sdk.exe");
+    touch(fakeSdk);
+    assert.throws(
+      () =>
+        collectWindowsStagePlan({
+          repoRoot: tmpRoot,
+          extraEntries: [{ src: fakeSdk, destRel: "sayit-sdk.exe" }],
+        }),
+      /sayit-sdk\.exe/i,
+    );
+
+    // 缺少任一必需二进制或运行库时必须报错，且不得回退到 debug 或未隔离的 target/runtime-libs
+    fs.rmSync(path.join(tmpRoot, "native/target/release/runtime-libs/transcribe.dll"));
+    touch(path.join(tmpRoot, "native/target/runtime-libs/transcribe.dll"));
+    touch(path.join(tmpRoot, "native/target/debug/runtime-libs/transcribe.dll"));
+    assert.throws(() => collectWindowsStagePlan({ repoRoot: tmpRoot }), /transcribe\.dll/);
+
+    // release/runtime-libs 应优先于 release 根目录中的同名 DLL
+    touch(path.join(tmpRoot, "native/target/release/transcribe.dll"), "from-release-root");
+    touch(path.join(tmpRoot, "native/target/release/runtime-libs/transcribe.dll"), "from-release-runtime-libs");
+    const priorityPlan = collectWindowsStagePlan({ repoRoot: tmpRoot });
+    const stagedTranscribe = priorityPlan.files.find((item) => item.destRel === "transcribe.dll");
+    assert.equal(
+      stagedTranscribe.src,
+      path.resolve(tmpRoot, "native/target/release/runtime-libs/transcribe.dll"),
+    );
+
+    fs.rmSync(path.join(tmpRoot, "src-tauri/target/release/sayit-mcp.exe"));
+    assert.throws(() => collectWindowsStagePlan({ repoRoot: tmpRoot }), /sayit-mcp\.exe/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("buildWindowsNsisScript 生成完整自包含安装脚本且不含 sayit-sdk.exe", () => {
+  const stagedFiles = [
+    "SayIt.exe",
+    "sayit-mcp.exe",
+    "sayit-llm.exe",
+    "context-probe.exe",
+    "onnxruntime.dll",
+    "onnxruntime_providers_shared.dll",
+    "sherpa-onnx-c-api.dll",
+    "sherpa-onnx-cxx-api.dll",
+    "transcribe.dll",
+    "ggml.dll",
+    "ggml-base.dll",
+    "resources/ocr/PP-OCRv6_tiny_det.mnn",
+  ];
+  const script = buildWindowsNsisScript({
+    version: "2.3.0-beta.1",
+    stageDir: "C:\\Users\\example\\stage",
+    outFile: "C:\\Users\\example\\out\\SayIt_2.3.0-beta.1_x64-setup.exe",
+    iconPath: "C:\\Users\\example\\icon.ico",
+    stagedFiles,
+  });
+
+  assert.equal(formatNsisFourPartVersion("2.3.0-beta.1"), "2.3.0.0");
+  assert.ok(script.includes('!define INSTALLDIRNAME "say-it"'));
+  assert.ok(script.includes('!define DEFAULT_INSTALL_DIR "$LOCALAPPDATA\\${INSTALLDIRNAME}"'));
+  assert.ok(script.includes('InstallDir "${DEFAULT_INSTALL_DIR}"'));
+  assert.ok(script.includes('!define MAINBINARYNAME "SayIt"'));
+  assert.ok(script.includes('"/oname=SayIt.exe"'));
+  assert.ok(script.includes('"/oname=sayit-mcp.exe"'));
+  assert.ok(script.includes('"/oname=sayit-llm.exe"'));
+  assert.ok(script.includes('"/oname=context-probe.exe"'));
+  assert.ok(script.includes('VIProductVersion "${VERSIONWITHBUILD}"'));
+  assert.ok(script.includes('!define VERSIONWITHBUILD "2.3.0.0"'));
+  assert.ok(script.includes('Software\\Classes\\.sayit'));
+  assert.ok(script.includes("SHChangeNotify"));
+  assert.ok(script.includes('WriteUninstaller "$INSTDIR\\uninstall.exe"'));
+  assert.ok(script.includes("Section Uninstall"));
+  assert.ok(script.includes("--ime-unregister"));
+  assert.ok(script.includes("target\\release\\"));
+  assert.ok(!script.toLowerCase().includes("sayit-sdk.exe"));
+
+  // 进程树与辅助进程强制清理
+  assert.ok(script.includes('taskkill /F /T /IM "${MAINBINARYNAME}.exe"'));
+  assert.ok(script.includes('taskkill /F /T /IM "sayit-llm.exe"'));
+  assert.ok(script.includes('taskkill /F /T /IM "context-probe.exe"'));
+  assert.ok(script.includes('taskkill /F /T /IM "sayit-mcp.exe"'));
+
+  // 保留 /D= 显式目录，且仅在 UninstallString 非空时跳过目录选择页
+  assert.ok(script.includes('${If} $INSTDIR == "${DEFAULT_INSTALL_DIR}"'));
+  assert.ok(script.includes('ReadRegStr $5 HKCU "${UNINSTKEY}" "UninstallString"'));
+  assert.ok(
+    script.includes(
+      'ReadRegStr $5 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\说吧！" "UninstallString"',
+    ),
+  );
+  assert.ok(script.includes("StrCpy $UpgradeInPlace 1"));
+  assert.doesNotMatch(
+    script,
+    /StrCpy \$INSTDIR \$4\r?\n\s*StrCpy \$UpgradeInPlace 1/,
+  );
+
+  // 迁移「说吧!」与「说吧！」自启项到 "${MAINBINARYNAME}" 并删除两个旧键
+  assert.ok(
+    script.includes(
+      'ReadRegStr $R1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${PRODUCTNAME}"',
+    ),
+  );
+  assert.ok(
+    script.includes(
+      'ReadRegStr $R1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "说吧！"',
+    ),
+  );
+  assert.ok(
+    script.includes(
+      'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${MAINBINARYNAME}" $R1',
+    ),
+  );
+  assert.ok(
+    script.includes(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${PRODUCTNAME}"',
+    ),
+  );
+  assert.ok(
+    script.includes(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "说吧！"',
+    ),
+  );
+
+  // 删除旧全角快捷方式时就地补建新版快捷方式，避免 /UPDATE 丢失入口
+  assert.ok(
+    script.includes(
+      'Delete "$DESKTOP\\说吧！.lnk"\r\n    ${IfNot} ${FileExists} "$DESKTOP\\${PRODUCTNAME}.lnk"\r\n      CreateShortcut "$DESKTOP\\${PRODUCTNAME}.lnk"',
+    ),
+  );
+  assert.ok(
+    script.includes(
+      'Delete "$SMPROGRAMS\\说吧！.lnk"\r\n    ${IfNot} ${FileExists} "$SMPROGRAMS\\${PRODUCTNAME}.lnk"\r\n      CreateShortcut "$SMPROGRAMS\\${PRODUCTNAME}.lnk"',
+    ),
+  );
+
+  // 卸载注册表视图恢复使用 default，而非回切到 64 位的 lastused
+  assert.ok(script.includes("SetRegView default"));
+  assert.ok(!script.includes("SetRegView lastused"));
+
+  assert.throws(
+    () =>
+      validateWindowsStageEntries([
+        ...stagedFiles,
+        "sayit-sdk.exe",
+      ]),
+    /sayit-sdk\.exe/i,
+  );
+});
+
+test("parseWindowsPackageArgs 解析打包参数并拦截未知参数", () => {
+  const parsed = parseWindowsPackageArgs([
+    "--stage-only",
+    "--skip-build",
+    "--output-dir",
+    "out/nsis",
+    "--stage-dir=out/stage",
+  ]);
+  assert.deepEqual(parsed, {
+    stageOnly: true,
+    skipBuild: true,
+    outputDir: "out/nsis",
+    stageDir: "out/stage",
+  });
+  assert.throws(() => parseWindowsPackageArgs(["--unknown"]), /未知参数/);
+});
+
+test("buildMacInfoPlist 输出完整正式元数据、权限说明与 .sayit UTI", () => {
+  const usage = extractPlistUsageDescriptions(`
+    <plist><dict>
+      <key>NSMicrophoneUsageDescription</key>
+      <string>自定义麦克风说明</string>
+    </dict></plist>
+  `);
+  assert.equal(usage.NSMicrophoneUsageDescription, "自定义麦克风说明");
+  assert.ok(usage.NSScreenCaptureUsageDescription.includes("说吧!"));
+
+  const plist = buildMacInfoPlist({
+    version: "2.3.0",
+    usageDescriptions: usage,
+  });
+  assert.ok(plist.includes("<key>CFBundleIdentifier</key>\n  <string>com.henjicc.sayit</string>"));
+  assert.ok(plist.includes("<key>CFBundleName</key>\n  <string>SayIt</string>"));
+  assert.ok(plist.includes("<key>CFBundleDisplayName</key>\n  <string>说吧!</string>"));
+  assert.ok(plist.includes("<key>CFBundleExecutable</key>\n  <string>SayIt</string>"));
+  assert.ok(plist.includes("<key>CFBundleShortVersionString</key>\n  <string>2.3.0</string>"));
+  assert.ok(plist.includes("<key>LSMinimumSystemVersion</key>\n  <string>15.5</string>"));
+  assert.ok(plist.includes("<key>NSMicrophoneUsageDescription</key>"));
+  assert.ok(plist.includes("<key>NSSpeechRecognitionUsageDescription</key>"));
+  assert.ok(plist.includes("<key>NSScreenCaptureUsageDescription</key>"));
+  assert.ok(plist.includes("<key>CFBundleDocumentTypes</key>"));
+  assert.ok(plist.includes("<key>UTExportedTypeDeclarations</key>"));
+  assert.ok(plist.includes("<string>com.henjicc.sayit.sayit</string>"));
+  assert.ok(plist.includes("<string>application/x-sayit-package</string>"));
+});
+
+test("collectMacStagePlan 校验全部二进制与 Frameworks dylib 并拒绝 sayit-sdk", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sayit-mac-stage-"));
+  try {
+    createFakeMacFixtures(tmpRoot);
+    const plan = collectMacStagePlan({ repoRoot: tmpRoot });
+    const dests = plan.files.map((item) => item.destRel);
+    assert.ok(dests.includes("Contents/MacOS/SayIt"));
+    assert.ok(dests.includes("Contents/MacOS/sayit-mcp"));
+    assert.ok(dests.includes("Contents/MacOS/sayit-llm"));
+    assert.ok(dests.includes("Contents/MacOS/sayit-apple-speech"));
+    assert.ok(dests.includes("Contents/Frameworks/libsherpa-onnx-c-api.dylib"));
+    assert.ok(dests.includes("Contents/Frameworks/libonnxruntime.dylib"));
+    assert.ok(dests.includes("Contents/Resources/icon.icns"));
+    assert.ok(dests.includes("Contents/Resources/resources/licenses/GPL-3.0.txt"));
+    assert.ok(!dests.some((name) => name.toLowerCase().includes("sayit-sdk")));
+
+    const fakeSdk = path.join(tmpRoot, "sayit-sdk");
+    touch(fakeSdk);
+    assert.throws(
+      () =>
+        collectMacStagePlan({
+          repoRoot: tmpRoot,
+          extraEntries: [{ src: fakeSdk, destRel: "Contents/MacOS/sayit-sdk", executable: true }],
+        }),
+      /sayit-sdk/i,
+    );
+
+    assert.throws(
+      () => validateMacStageEntries(["Contents/MacOS/SayIt", "Contents/MacOS/sayit-sdk"]),
+      /sayit-sdk/i,
+    );
+
+    // 仅从 release profile 隔离目录读取 dylib，不回退到未隔离 target/runtime-libs 或 debug 目录
+    fs.rmSync(path.join(tmpRoot, "native/target/release/runtime-libs/libonnxruntime.dylib"));
+    touch(path.join(tmpRoot, "native/target/runtime-libs/libonnxruntime.dylib"));
+    touch(path.join(tmpRoot, "native/target/debug/runtime-libs/libonnxruntime.dylib"));
+    assert.throws(() => collectMacStagePlan({ repoRoot: tmpRoot }), /libonnxruntime\.dylib/);
+
+    touch(path.join(tmpRoot, "native/target/release/libonnxruntime.dylib"), "from-release-root");
+    touch(
+      path.join(tmpRoot, "native/target/release/runtime-libs/libonnxruntime.dylib"),
+      "from-release-runtime-libs",
+    );
+    const priorityPlan = collectMacStagePlan({ repoRoot: tmpRoot });
+    const stagedOrt = priorityPlan.files.find(
+      (item) => item.destRel === "Contents/Frameworks/libonnxruntime.dylib",
+    );
+    assert.equal(
+      stagedOrt.src,
+      path.resolve(tmpRoot, "native/target/release/runtime-libs/libonnxruntime.dylib"),
+    );
+
+    fs.rmSync(path.join(tmpRoot, "src-tauri/binaries/sayit-apple-speech-aarch64-apple-darwin"));
+    assert.throws(() => collectMacStagePlan({ repoRoot: tmpRoot }), /sayit-apple-speech/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("parseMacPackageArgs 解析打包参数并拦截未知参数", () => {
+  const parsed = parseMacPackageArgs([
+    "--stage-only",
+    "--skip-build",
+    "--require-actool",
+    "--output-dir",
+    "out/dmg",
+    "--app-dir=out/macos",
+  ]);
+  assert.deepEqual(parsed, {
+    stageOnly: true,
+    skipBuild: true,
+    requireActool: true,
+    outputDir: "out/dmg",
+    appDir: "out/macos",
+  });
+  assert.throws(() => parseMacPackageArgs(["--unknown"]), /未知参数/);
+});

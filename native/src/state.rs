@@ -1986,7 +1986,11 @@ impl Studio {
                 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
                 cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
             }
+            #[cfg(target_os = "macos")]
+            crate::release_macos_instance_lock();
             if let Err(e) = cmd.spawn() {
+                #[cfg(target_os = "macos")]
+                let _ = crate::acquire_macos_instance_lock();
                 self.message.set(format!("重启应用失败：{e}"));
                 return;
             }

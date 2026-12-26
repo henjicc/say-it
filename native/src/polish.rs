@@ -11,7 +11,7 @@ pub const LIMIT: usize = 50;
 fn defaults() -> &'static [Template] {
     static TEMPLATES: OnceLock<Vec<Template>> = OnceLock::new();
     TEMPLATES.get_or_init(|| {
-        serde_json::from_str(include_str!("../../ui/src/store/smart-templates.json"))
+        serde_json::from_str(include_str!("../../shared/smart-templates.json"))
             .expect("内置润色模板")
     })
 }

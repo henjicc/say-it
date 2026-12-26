@@ -206,6 +206,91 @@ fn studio_default_size() -> Size<Points> {
 }
 
 #[cfg(target_os = "macos")]
+static MACOS_INSTANCE_LOCK: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+fn macos_instance_lock_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .map(|home| {
+            home.join("Library")
+                .join("Application Support")
+                .join(identity::PRODUCT_ID)
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join(identity::PRODUCT_ID))
+}
+
+#[cfg(target_os = "macos")]
+fn acquire_macos_instance_lock_in(
+    dir: &std::path::Path,
+    slot: &std::sync::Mutex<Option<std::fs::File>>,
+) -> Result<(), ()> {
+    use fs2::FileExt;
+    let mut guard = match slot.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.is_some() {
+        return Ok(());
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return Ok(());
+    }
+    let path = dir.join(".sayit-instance.lock");
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+    else {
+        return Ok(());
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            *guard = Some(file);
+            Ok(())
+        }
+        Err(err)
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+        {
+            Err(())
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn release_macos_instance_lock_from(slot: &std::sync::Mutex<Option<std::fs::File>>) {
+    use fs2::FileExt;
+    let file = match slot.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    if let Some(file) = file {
+        let _ = file.unlock();
+        drop(file);
+    }
+}
+
+/// 获取 macOS 单实例排他锁；已有实例持有锁时返回 `Err(())`，
+/// 使用 `--data-dir` / `SAYIT_DATA_DIR` 隔离模式时跳过加锁并返回 `Ok(())`。
+#[cfg(target_os = "macos")]
+pub fn acquire_macos_instance_lock() -> Result<(), ()> {
+    if identity::cli_or_env_data_dir().is_some() {
+        return Ok(());
+    }
+    acquire_macos_instance_lock_in(&macos_instance_lock_dir(), &MACOS_INSTANCE_LOCK)
+}
+
+/// 释放 macOS 单实例排他锁（应用内重启拉起新实例前与进程退出时调用）。
+#[cfg(target_os = "macos")]
+pub fn release_macos_instance_lock() {
+    release_macos_instance_lock_from(&MACOS_INSTANCE_LOCK);
+}
+
+#[cfg(target_os = "macos")]
 fn set_macos_dock_visibility(visible: bool) {
     // AppKit NSApplication.setActivationPolicy 必须在主线程调用，禁止在引擎线程直接发送 ObjC 消息。
     let _ = nsh_core::element::run_on_main_thread(move || {
@@ -327,6 +412,88 @@ fn studio_attributes() -> WindowAttributes {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+const MIC_POLL_FOREGROUND: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(any(windows, target_os = "macos"))]
+const MIC_POLL_BACKGROUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(any(windows, target_os = "macos"))]
+fn mic_poll_interval(foreground: bool) -> std::time::Duration {
+    if foreground {
+        MIC_POLL_FOREGROUND
+    } else {
+        MIC_POLL_BACKGROUND
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn should_idle_reclaim(exiting: bool, audio_busy: bool, file_busy: bool) -> bool {
+    !exiting && !audio_busy && !file_busy
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn idle_reclaim_blocking() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
+        // SAFETY: 仅整理当前进程默认堆并回收空闲堆段，不触碰活跃分配也不强制换出常驻模型物理页。
+        unsafe {
+            if let Ok(heap) = GetProcessHeap() {
+                let _ = HeapCompact(heap, HEAP_FLAGS(0));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: 传入 NULL/0 通知 libmalloc 回收各分配区空闲页，线程安全且不触碰活跃对象。
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// 主窗口收起到托盘或隐藏后在阻塞线程池归还空闲堆块：
+/// 退出中或音频/文件任务活跃时跳过，避免阻塞 UI 线程或影响前台后台识别延迟。
+#[cfg(any(windows, target_os = "macos"))]
+fn idle_reclaim(s: Studio) {
+    let exiting = s.exiting.try_with(|v| *v).unwrap_or(true);
+    if exiting {
+        return;
+    }
+    if !should_idle_reclaim(
+        false,
+        s.audio_busy_untracked(),
+        s.file_busy.get_untracked().is_some(),
+    ) {
+        return;
+    }
+    static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let _ = nsh_core::element::blocking(|| {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = Reset;
+        idle_reclaim_blocking();
+    });
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn studio_window(s: Studio) {
     if s.preview {
         return;
@@ -362,12 +529,24 @@ fn studio_window(s: Studio) {
         })
         .content(move || {
             engine::residency::studio_opened();
+            // 使用独立于 reactive owner 生命周期的原子标志去重，确保 cleanup 在 owner 释放子节点后
+            // 仍可安全读取且单次窗口关闭（visible: true->false 与 cleanup）最多触发一次回收。
+            let was_visible = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let was_visible_cleanup = was_visible.clone();
             effect(move || {
+                let state = desk::window_state();
+                let visible = state.as_ref().is_some_and(|w| w.visible);
                 s.foreground
-                    .set(desk::window_state().is_some_and(|w| w.visible && w.focused))
+                    .set(visible && state.as_ref().is_some_and(|w| w.focused));
+                if was_visible.swap(visible, std::sync::atomic::Ordering::AcqRel) && !visible {
+                    idle_reclaim(s);
+                }
             });
             cleanup(move || {
                 s.foreground.try_set(false);
+                if was_visible_cleanup.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    idle_reclaim(s);
+                }
             });
             workspace::workspace(s)
         });
@@ -507,6 +686,9 @@ fn desktop_app() -> AnyElement {
     let tray_mics = signal(Vec::<String>::new());
     let last_mic_scan = stored(None::<std::time::Instant>);
     let refresh_tray_mics = move || {
+        if s.audio_busy_untracked() {
+            return;
+        }
         if last_mic_scan
             .get()
             .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1200))
@@ -514,9 +696,6 @@ fn desktop_app() -> AnyElement {
             return;
         }
         last_mic_scan.replace(Some(std::time::Instant::now()));
-        if s.audio_busy_untracked() {
-            return;
-        }
         spawn(async move {
             if let Ok(Ok(list)) = nsh_core::element::blocking(|| engine::devices(false)).await {
                 let names: Vec<String> = list
@@ -533,14 +712,18 @@ fn desktop_app() -> AnyElement {
         });
     };
     refresh_tray_mics();
-    // NSH 托盘 API 不提供右键菜单弹出前/悬停回调，后台空闲时按 5 秒（含 1.2s 节流）同步麦克风热插拔，仅在列表变化时更新菜单。
+    // NSH 托盘 API 不提供右键菜单弹出前/悬停回调：主窗口隐藏或后台驻留时放缓至 30 秒轮询，
+    // 仅在窗口可见且聚焦时按 10 秒同步麦克风热插拔；音频占用期间始终跳过设备枚举。
     spawn(async move {
         loop {
-            nsh_core::prelude::timer(std::time::Duration::from_secs(5)).await;
-            if s.exiting.get() {
+            let interval = mic_poll_interval(s.foreground.try_get().unwrap_or(false));
+            nsh_core::prelude::timer(interval).await;
+            if s.exiting.try_with(|v| *v).unwrap_or(true) {
                 break;
             }
-            refresh_tray_mics();
+            if !s.audio_busy_untracked() {
+                refresh_tray_mics();
+            }
         }
     });
     effect(move || {
@@ -862,8 +1045,49 @@ mod orb_menu;
 
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod studio_window_tests {
-    use super::{studio_attributes, studio_attributes_for};
+    use super::{
+        MIC_POLL_BACKGROUND, MIC_POLL_FOREGROUND, mic_poll_interval, should_idle_reclaim,
+        studio_attributes, studio_attributes_for,
+    };
     use nsh_core::desktop::{Backdrop, TitleBarStyle};
+
+    #[test]
+    fn mic_poll_interval_backs_off_when_backgrounded() {
+        assert_eq!(mic_poll_interval(true), MIC_POLL_FOREGROUND);
+        assert_eq!(mic_poll_interval(false), MIC_POLL_BACKGROUND);
+        assert!(mic_poll_interval(false) > mic_poll_interval(true));
+    }
+
+    #[test]
+    fn idle_reclaim_skips_when_exiting_or_busy() {
+        assert!(should_idle_reclaim(false, false, false));
+        assert!(!should_idle_reclaim(true, false, false));
+        assert!(!should_idle_reclaim(false, true, false));
+        assert!(!should_idle_reclaim(false, false, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_instance_lock_prevents_duplicate_instances() {
+        use super::{acquire_macos_instance_lock_in, release_macos_instance_lock_from};
+
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-macos-lock-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let first_slot = std::sync::Mutex::new(None);
+        let second_slot = std::sync::Mutex::new(None);
+        assert!(acquire_macos_instance_lock_in(&dir, &first_slot).is_ok());
+        assert!(first_slot.lock().unwrap().is_some());
+        assert!(acquire_macos_instance_lock_in(&dir, &first_slot).is_ok());
+        assert!(acquire_macos_instance_lock_in(&dir, &second_slot).is_err());
+        assert!(second_slot.lock().unwrap().is_none());
+        release_macos_instance_lock_from(&first_slot);
+        assert!(first_slot.lock().unwrap().is_none());
+        assert!(acquire_macos_instance_lock_in(&dir, &second_slot).is_ok());
+        release_macos_instance_lock_from(&second_slot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn studio_attributes_preserve_native_caption_buttons_and_map_backdrop() {

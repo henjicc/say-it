@@ -1943,7 +1943,7 @@ pub fn subtitles(s: Studio) -> View {
     let running =
         s.busy.get() == Some((Page::Captions, Activity::Mic)) || s.interpreting.sync.get();
     let floating = s.floating.get();
-    let backdrop = include_bytes!("../../ui/public/subtitle-preview-backdrop.webp");
+    let backdrop = include_bytes!("../../shared/subtitle-preview-backdrop.webp");
     let src = format!("data:image/webp;base64,{}", STANDARD.encode(backdrop));
     let stage = view()
         .relative()

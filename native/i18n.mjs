@@ -1,32 +1,16 @@
-import { build } from "esbuild";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-// 在构建期合并官方三语词表与原生界面补充词表，按 UTF-8 字节序生成静态二分表。
-const { outputFiles } = await build({
-  stdin: {
-    resolveDir: process.cwd(),
-    contents: `export { zhMessages, zhHantMessages, enMessages } from "@/i18n/locales";`,
-  },
-  bundle: true,
-  format: "esm",
-  write: false,
-  alias: { "@": resolve("../ui/src") },
-});
-
-const { zhMessages, zhHantMessages, enMessages } = await import(
-  "data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64")
-);
-
+// 在构建期合并共享三语词表（shared/i18n-catalog.json）与原生界面补充词表（i18n_extra.json），
+// 按 UTF-8 字节序生成静态二分表，零前端目录与 esbuild 依赖。
 const entries = new Map();
-for (const [key, zh] of Object.entries(zhMessages)) {
+const sharedCatalog = JSON.parse(readFileSync(resolve("../shared/i18n-catalog.json"), "utf8"));
+for (const [zh, pair] of Object.entries(sharedCatalog)) {
   if (typeof zh !== "string" || zh.length === 0) continue;
-  const hant = zhHantMessages[key];
-  const en = enMessages[key];
-  if (typeof hant !== "string" || typeof en !== "string") continue;
-  if (!entries.has(zh)) {
-    entries.set(zh, [hant, en]);
+  if (!Array.isArray(pair) || pair.length !== 2) {
+    throw new Error(`shared/i18n-catalog.json 词条格式错误：${zh}`);
   }
+  entries.set(zh, [String(pair[0]), String(pair[1])]);
 }
 
 const extra = JSON.parse(readFileSync(resolve("i18n_extra.json"), "utf8"));

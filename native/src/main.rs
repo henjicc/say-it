@@ -4,19 +4,6 @@
 fn main() {}
 
 #[cfg(windows)]
-fn embedded_icon_path() -> Option<std::path::PathBuf> {
-    static ICON_BYTES: &[u8] = include_bytes!("../../src-tauri/icons/icon.ico");
-    let path = std::env::temp_dir().join("sayit-nsh-icon-v1.ico");
-    let needs_write = std::fs::metadata(&path)
-        .map(|m| m.len() != ICON_BYTES.len() as u64)
-        .unwrap_or(true);
-    if needs_write {
-        let _ = std::fs::write(&path, ICON_BYTES);
-    }
-    path.is_file().then_some(path)
-}
-
-#[cfg(windows)]
 fn adaptive_initial_size() -> (i32, i32) {
     use windows::Win32::{
         Foundation::RECT,
@@ -102,7 +89,8 @@ fn main() -> std::process::ExitCode {
                     sayit_nsh::identity::APP_TITLE,
                 )
                 .into_owned(),
-                icon: embedded_icon_path(),
+                // 可执行文件已通过 build.rs 生成的 Windows 资源嵌入 PE 图标资源 ID 1，nsh-platform-windows 会自动加载。
+                icon: None,
                 data_dir: sayit_nsh::identity::initial_data_dir(),
                 single_instance: sayit_nsh::identity::cli_or_env_data_dir().is_none(),
                 file_types: sayit_file_types(),
@@ -115,8 +103,14 @@ fn main() -> std::process::ExitCode {
     #[cfg(target_os = "macos")]
     {
         // `nsh-macos-app 0.9.0` 仅暴露 `run_rust(root)`，不接受自定义 `AppOptions::data_dir`；
-        // macOS 下 `--data-dir` / `SAYIT_DATA_DIR` 隔离由 `settings.rs` 与 `settings_ext.rs` 直接落盘保障。
-        nsh_macos_app::run_rust(root)
+        // macOS 下 `--data-dir` / `SAYIT_DATA_DIR` 隔离由 `settings.rs` 与 `settings_ext.rs` 直接落盘保障，
+        // 常规启动则通过数据目录排他锁防止多开重复创建状态栏图标与全局热键监听。
+        if sayit_nsh::acquire_macos_instance_lock().is_err() {
+            return std::process::ExitCode::SUCCESS;
+        }
+        let code = nsh_macos_app::run_rust(root);
+        sayit_nsh::release_macos_instance_lock();
+        code
     }
 }
 
