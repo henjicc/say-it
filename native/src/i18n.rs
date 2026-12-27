@@ -3313,6 +3313,7 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ("读取字幕失败：", "讀取字幕失敗：", "Failed to load subtitles: "),
         ("无法创建日志目录：", "無法建立日誌目錄：", "Failed to create logs folder: "),
         ("无法打开日志目录：", "無法開啟日誌目錄：", "Failed to open logs folder: "),
+        ("无法打开数据目录：", "無法開啟資料目錄：", "Failed to open data folder: "),
         ("写入诊断包失败：", "寫入診斷包失敗：", "Failed to write diagnostic archive: "),
         ("无法打开录音文件夹：", "無法開啟錄音資料夾：", "Failed to open recordings folder: "),
         ("在线润色失败，已使用识别结果：", "線上潤飾失敗，已使用辨識結果：", "Cloud polish failed; raw transcript used: "),
@@ -3831,6 +3832,78 @@ mod tests {
         assert_eq!(
             t_for(Locale::En, "后台听写任务异常中止"),
             "Background dictation task aborted unexpectedly"
+        );
+        // 跨代防双开与首次升级落地提示卡三语回归断言
+        assert_eq!(
+            t_for(
+                Locale::ZhHant,
+                "检测到旧版「说吧！」仍在运行，请先从系统托盘退出旧版后再启动新版，以避免数据冲突。"
+            ),
+            "偵測到舊版「說吧！」仍在執行，請先從系統匣結束舊版後再啟動新版，以避免資料衝突。"
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "检测到旧版「说吧！」仍在运行，请先从系统托盘退出旧版后再启动新版，以避免数据冲突。"
+            ),
+            "An older version of SayIt is still running. Please quit it from the system tray before launching the new version to avoid data conflicts."
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "检测到旧版「说吧！」仍在运行，请先从状态栏退出旧版后再启动新版，以避免数据冲突。"
+            ),
+            "An older version of SayIt is still running. Please quit it from the menu bar before launching the new version to avoid data conflicts."
+        );
+        assert_eq!(
+            t_for(Locale::ZhHant, "已无损升级至全新原生版「说吧！」"),
+            "已無損升級至全新原生版「說吧！」"
+        );
+        assert_eq!(
+            t_for(Locale::En, "已无损升级至全新原生版「说吧！」"),
+            "Seamlessly upgraded to the new native SayIt"
+        );
+        assert_eq!(
+            t_for(
+                Locale::ZhHant,
+                "你的设置、密钥与历史记录已自动承接，并在升级前保留了完整备份。若遇到任何异常，欢迎随时反馈。"
+            ),
+            "你的設定、金鑰與歷史紀錄已自動承接，並在升級前保留了完整備份。若遇到任何異常，歡迎隨時回饋。"
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "你的设置、密钥与历史记录已自动承接，并在升级前保留了完整备份。若遇到任何异常，欢迎随时反馈。"
+            ),
+            "Your settings, API keys, and history have been carried over with a full pre-upgrade backup. Let us know if anything looks off."
+        );
+        assert_eq!(
+            t_for(
+                Locale::ZhHant,
+                "升级为原生应用后，macOS 需重新确认一次辅助功能权限"
+            ),
+            "升級為原生應用後，macOS 需重新確認一次輔助使用權限"
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "升级为原生应用后，macOS 需重新确认一次辅助功能权限"
+            ),
+            "After upgrading to the native app, macOS requires re-confirming Accessibility permission once"
+        );
+        assert_eq!(t_for(Locale::ZhHant, "重置并重新授权"), "重設並重新授權");
+        assert_eq!(t_for(Locale::En, "重置并重新授权"), "Reset & Re-authorize");
+        assert_eq!(t_for(Locale::ZhHant, "打开备份目录"), "開啟備份目錄");
+        assert_eq!(t_for(Locale::En, "打开备份目录"), "Open Backup Folder");
+        assert_eq!(t_for(Locale::ZhHant, "反馈与诊断"), "回饋與診斷");
+        assert_eq!(t_for(Locale::En, "反馈与诊断"), "Feedback & Diagnostics");
+        assert_eq!(
+            t_for(Locale::ZhHant, "无法打开数据目录：权限不足"),
+            "無法開啟資料目錄：權限不足"
+        );
+        assert_eq!(
+            t_for(Locale::En, "无法打开数据目录：权限不足"),
+            "Failed to open data folder: Permission denied"
         );
         // 未知用户内容原样保留
         assert_eq!(

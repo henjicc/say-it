@@ -214,7 +214,7 @@ impl Target {
         self.ensure_foreground(false).map_err(String::from)?;
         crate::indicator::hide_before_inject();
         let value = paste_value_macos(text).map_err(String::from)?;
-        if job.settings.paste {
+        if super::should_use_paste_for_delivery(job.settings.paste, &value) {
             macos_native::paste_text(&value)?;
         } else {
             macos_native::type_text(&value)?;
@@ -357,7 +357,8 @@ pub(crate) fn reinject_text(
     paste_mode: bool,
     expected_app: &str,
 ) -> Result<(), String> {
-    if text.trim().is_empty() {
+    let delivered = delivered_text(text);
+    if delivered.trim().is_empty() {
         return Err("这条记录没有可重试注入的结果".into());
     }
     std::thread::sleep(Duration::from_millis(250));
@@ -382,8 +383,8 @@ pub(crate) fn reinject_text(
     };
     let check = probe_target_mac(target).map_err(String::from)?;
     validate_injection_target(check).map_err(String::from)?;
-    let value = paste_value_macos(text).map_err(String::from)?;
-    if paste_mode {
+    let value = paste_value_macos(delivered).map_err(String::from)?;
+    if super::should_use_paste_for_delivery(paste_mode, &value) {
         macos_native::paste_text(&value)
     } else {
         macos_native::type_text(&value)
@@ -407,7 +408,7 @@ pub(crate) fn inject_raw_fallback(
                 .is_some_and(|chk| validate_injection_target(chk).is_ok())
     });
     if can_inject && let Ok(value) = paste_value_macos(delivered) {
-        let ok = if paste_mode {
+        let ok = if super::should_use_paste_for_delivery(paste_mode, &value) {
             macos_native::paste_text(&value).is_ok()
         } else {
             macos_native::type_text(&value).is_ok()

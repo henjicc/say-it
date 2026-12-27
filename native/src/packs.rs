@@ -65,7 +65,21 @@ pub struct Capability {
 }
 impl Manifest {
     pub fn word_timing(&self) -> bool {
-        self.models.iter().any(|m| m.supports_alignment_timestamps)
+        if !self.models.is_empty() {
+            return self.models.iter().any(|m| m.supports_alignment_timestamps);
+        }
+        if let Some(flag) = self
+            .data
+            .params
+            .get("wordTimestamps")
+            .and_then(serde_json::Value::as_bool)
+        {
+            return flag;
+        }
+        self.data
+            .engine
+            .trim()
+            .eq_ignore_ascii_case("sherpa-onnx-offline")
     }
     pub fn hotwords(&self) -> bool {
         self.models.iter().any(|m| m.supports_vocabulary)

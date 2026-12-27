@@ -4889,6 +4889,183 @@ fn close_update_dialog_if_empty(s: Studio) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReleaseNoteBlock {
+    Heading { level: u8, text: String },
+    Bullet { indent: usize, text: String },
+    Paragraph(String),
+    Blank,
+}
+
+fn strip_inline_markdown(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`'
+            && let Some(rel_end) = raw[i + 1..].find('`')
+        {
+            out.push_str(&raw[i + 1..i + 1 + rel_end]);
+            i += rel_end + 2;
+            continue;
+        }
+        if raw[i..].starts_with("**")
+            && let Some(rel_end) = raw[i + 2..].find("**")
+            && rel_end > 0
+        {
+            let inner = &raw[i + 2..i + 2 + rel_end];
+            out.push_str(&strip_inline_markdown(inner));
+            i += rel_end + 4;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_release_notes(body: &str) -> Vec<ReleaseNoteBlock> {
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut blocks = Vec::new();
+    for line in normalized.lines() {
+        let trimmed_end = line.trim_end();
+        let trimmed = trimmed_end.trim();
+        if trimmed.is_empty() {
+            if !blocks.is_empty() && !matches!(blocks.last(), Some(ReleaseNoteBlock::Blank)) {
+                blocks.push(ReleaseNoteBlock::Blank);
+            }
+            continue;
+        }
+        let heading = [
+            ("#### ", 4u8),
+            ("### ", 3u8),
+            ("## ", 2u8),
+            ("# ", 1u8),
+        ]
+        .into_iter()
+        .find_map(|(prefix, level)| {
+            trimmed.strip_prefix(prefix).map(|rest| (level, rest.trim()))
+        });
+        if let Some((level, rest)) = heading {
+            let text = strip_inline_markdown(rest);
+            if !text.is_empty() {
+                blocks.push(ReleaseNoteBlock::Heading { level, text });
+            }
+            continue;
+        }
+        let leading_spaces: usize = trimmed_end
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .map(|c| if c == '\t' { 2 } else { 1 })
+            .sum();
+        let after_indent = trimmed_end.trim_start();
+        if let Some(rest) = after_indent
+            .strip_prefix("- ")
+            .or_else(|| after_indent.strip_prefix("* "))
+        {
+            let text = strip_inline_markdown(rest.trim());
+            if !text.is_empty() {
+                blocks.push(ReleaseNoteBlock::Bullet {
+                    indent: (leading_spaces / 2).min(2),
+                    text,
+                });
+            }
+            continue;
+        }
+        let text = strip_inline_markdown(trimmed);
+        if !text.is_empty() {
+            blocks.push(ReleaseNoteBlock::Paragraph(text));
+        }
+    }
+    while matches!(blocks.last(), Some(ReleaseNoteBlock::Blank)) {
+        blocks.pop();
+    }
+    blocks
+}
+
+fn render_release_notes(body: &str, t: Theme) -> View {
+    let blocks = parse_release_notes(body);
+    if blocks.is_empty() {
+        return view().child(
+            text(crate::i18n::t("暂无文字更新说明，可前往发布页查看完整变更。").into_owned())
+                .font_family(FONT)
+                .text_size(px(13.))
+                .line_height(nsh_core::LineHeight::Multiple(1.6))
+                .text_color(rgb(t.muted)),
+        );
+    }
+    let mut container = view().gap(px(5.));
+    let mut prev_blank = false;
+    for (idx, block) in blocks.into_iter().enumerate() {
+        match block {
+            ReleaseNoteBlock::Heading { level, text: title } => {
+                let size = if level <= 2 { 13.5 } else { 13. };
+                let top_pad = if idx > 0 && !prev_blank { 6. } else { 0. };
+                container = container.child(
+                    view().when(top_pad > 0., |v| v.pt(px(top_pad))).child(
+                        text(title)
+                            .font_family(FONT)
+                            .text_size(px(size))
+                            .line_height(nsh_core::LineHeight::Multiple(1.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.fg)),
+                    ),
+                );
+                prev_blank = false;
+            }
+            ReleaseNoteBlock::Bullet { indent, text: item } => {
+                let dot_col_w = 10. + (indent as f32) * 14.;
+                container = container.child(
+                    view()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(
+                            view()
+                                .w(px(dot_col_w))
+                                .flex_none()
+                                .items_end()
+                                .pt(px(8.5))
+                                .child(
+                                    view()
+                                        .w(px(4.))
+                                        .h(px(4.))
+                                        .rounded_full()
+                                        .bg(rgb(t.subtle)),
+                                ),
+                        )
+                        .child(
+                            text(item)
+                                .font_family(FONT)
+                                .text_size(px(13.))
+                                .line_height(nsh_core::LineHeight::Multiple(1.6))
+                                .text_color(rgb(t.muted))
+                                .flex_1()
+                                .min_w(px(0.)),
+                        ),
+                );
+                prev_blank = false;
+            }
+            ReleaseNoteBlock::Paragraph(para) => {
+                container = container.child(
+                    text(para)
+                        .font_family(FONT)
+                        .text_size(px(13.))
+                        .line_height(nsh_core::LineHeight::Multiple(1.6))
+                        .text_color(rgb(t.muted)),
+                );
+                prev_blank = false;
+            }
+            ReleaseNoteBlock::Blank => {
+                container = container.child(view().h(px(4.)));
+                prev_blank = true;
+            }
+        }
+    }
+    container
+}
+
 pub fn update_dialog(s: Studio) -> View {
     let t = theme();
     let version = app_version();
@@ -5022,17 +5199,7 @@ pub fn update_dialog(s: Studio) -> View {
                             v.child(line(format!("源：{src}"), 12., t.faint))
                         }),
                 )
-                .child(
-                    text(if rel.body.is_empty() {
-                        crate::i18n::t("暂无文字更新说明，可前往发布页查看完整变更。").into_owned()
-                    } else {
-                        rel.body
-                    })
-                    .font_family(FONT)
-                    .text_size(px(13.))
-                    .line_height(nsh_core::LineHeight::Multiple(1.6))
-                    .text_color(rgb(t.muted)),
-                );
+                .child(render_release_notes(&rel.body, t));
 
             if snap.downloading {
                 let ratio = if snap.total_bytes > 0 {
@@ -6794,6 +6961,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                         s.history.reset_all();
                                         // 先清空内存中的初始化错误与旧偏好再解除只读保护，避免解冻瞬间触发的 effect 将旧配置回写磁盘。
                                         s.init_error.replace(None);
+                                        s.upgrade_notice.set(false);
                                         s.prefs.set(fresh.clone());
                                         crate::settings::set_storage_corrupt_readonly(false);
                                         s.can_save.set(true);
@@ -7821,5 +7989,40 @@ mod tests {
         assert!(!is_effective_beta_channel("auto", "2.3.0"));
         assert!(is_effective_beta_channel("", "2.3.0-rc.1"));
         assert!(!is_effective_beta_channel("", "2.3.0"));
+    }
+
+    #[test]
+    fn parse_release_notes_formats_headings_bullets_inline_and_paragraphs() {
+        let md = "\r\n## v2.3.0 架构大升级\r\n\r\n### **核心亮点**\r\n- **原生渲染**：全面迁移至 `nsh` 引擎，修复 `INTERNAL_EXTRA_INFO` 截断\r\n  * 子项：支持 **多屏 `DPI`** 自适应\r\n\r\n\r\n普通段落保留**加粗**文字与未闭合 **标记。\r\n\r\n";
+        let blocks = parse_release_notes(md);
+        assert_eq!(
+            blocks,
+            vec![
+                ReleaseNoteBlock::Heading {
+                    level: 2,
+                    text: "v2.3.0 架构大升级".into(),
+                },
+                ReleaseNoteBlock::Blank,
+                ReleaseNoteBlock::Heading {
+                    level: 3,
+                    text: "核心亮点".into(),
+                },
+                ReleaseNoteBlock::Bullet {
+                    indent: 0,
+                    text: "原生渲染：全面迁移至 nsh 引擎，修复 INTERNAL_EXTRA_INFO 截断".into(),
+                },
+                ReleaseNoteBlock::Bullet {
+                    indent: 1,
+                    text: "子项：支持 多屏 DPI 自适应".into(),
+                },
+                ReleaseNoteBlock::Blank,
+                ReleaseNoteBlock::Paragraph("普通段落保留加粗文字与未闭合 **标记。".into()),
+            ]
+        );
+        assert!(parse_release_notes("  \r\n \n ").is_empty());
+        assert_eq!(
+            strip_inline_markdown("保留 `a**b**c` 与 **粗体 `code`**"),
+            "保留 a**b**c 与 粗体 code"
+        );
     }
 }

@@ -683,6 +683,15 @@ fn delivered_text(text: &str) -> &str {
     text.trim_end_matches(['\r', '\n'])
 }
 
+fn multiline(text: &str) -> bool {
+    text.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+}
+
+/// 逐字注入模式遇到包含换行/行分隔符的多行文本时自动改走粘贴，避免向微信/飞书/钉钉/ChatGPT 等输入框发出回车导致误发送或吞换行。
+pub(crate) fn should_use_paste_for_delivery(paste_mode: bool, text: &str) -> bool {
+    paste_mode || multiline(text)
+}
+
 #[cfg(windows)]
 fn field_value(field: &IUIAutomationElement, max_chars: usize) -> Option<String> {
     unsafe {
@@ -1140,7 +1149,8 @@ impl Previous {
 }
 #[cfg(windows)]
 fn remember(job: &Job, target: Target, anchor: Option<Anchor>, text: &str) -> Result<(), String> {
-    if let Some(previous) = Previous::new(target, anchor, text, job.settings.paste) {
+    let use_paste = should_use_paste_for_delivery(job.settings.paste, text);
+    if let Some(previous) = Previous::new(target, anchor, text, use_paste) {
         job.tx
             .send(Event::Delivered(Some(previous)))
             .map_err(|e| e.to_string())?;
@@ -3445,7 +3455,8 @@ impl Target {
         if text.trim().is_empty() {
             return Err("没有可输入的文字".into());
         }
-        self.prepare_for_injection(allow_reactivate, !job.settings.paste, &job.cancel)?;
+        let use_paste = should_use_paste_for_delivery(job.settings.paste, text);
+        self.prepare_for_injection(allow_reactivate, !use_paste, &job.cancel)?;
         // 与正式版对齐：注入前同步收起胶囊，避免文字已上屏后胶囊残留；注入失败时剪贴板兜底会重新弹出提示。
         crate::indicator::hide_before_inject();
         // 轨道 A：前台仍处于原绑定的非密码框说吧输入法会话且为单行文本时，直接原生 Commit 上屏（不动剪贴板）；
@@ -3459,7 +3470,7 @@ impl Target {
                 .send(Event::Delivered(None))
                 .map_err(|e| e.to_string());
         }
-        if job.settings.paste {
+        if use_paste {
             let value = paste_value(text)?;
             // 对齐正式版 commands::dictation::inject_text_inner：使用异步恢复的 paste_text，
             // 避免 checked=true 阻塞 1.5s 或在 Ctrl+V 已发出后因目标未读完误报失败。
@@ -3484,7 +3495,7 @@ impl Target {
         if text.trim().is_empty() {
             return Err("没有可输入的文字".into());
         }
-        if job.settings.paste {
+        if should_use_paste_for_delivery(job.settings.paste, text) {
             let value = paste_value(text)?;
             crate::windows_native::paste_text_checked(&value, Some(&verify))?;
             job.tx
@@ -3556,17 +3567,14 @@ fn return_events() -> [INPUT; 2] {
         },
     })
 }
-fn multiline(text: &str) -> bool {
-    text.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
-}
-
 #[cfg(windows)]
 pub(crate) fn reinject_text(
     text: &str,
     paste_mode: bool,
     expected_app: &str,
 ) -> Result<(), String> {
-    if text.trim().is_empty() {
+    let delivered = delivered_text(text);
+    if delivered.trim().is_empty() {
         return Err("这条记录没有可重试注入的结果".into());
     }
     // 给系统留出时间将焦点从已隐藏的主窗口交还给先前应用窗口（对齐主分支 history.rs:1581 的 250ms）。
@@ -3599,14 +3607,14 @@ pub(crate) fn reinject_text(
     }
     let (check, _) = probe_target_uia(target).map_err(String::from)?;
     validate_injection_target(check).map_err(String::from)?;
-    if paste_mode {
-        let value = paste_value(text)?;
+    if should_use_paste_for_delivery(paste_mode, delivered) {
+        let value = paste_value(delivered)?;
         crate::windows_native::paste_text(&value)?;
         Ok(())
     } else {
         let cancel = crate::cancellation::CancellationFlag::new(false);
         wait_modifiers_released(&cancel, true).map_err(String::from)?;
-        let events = unicode_events(text)?;
+        let events = unicode_events(delivered)?;
         if events.is_empty() {
             return Ok(());
         }
@@ -3630,11 +3638,12 @@ pub(crate) fn inject_raw_fallback(
     }
     // 浮窗已隐藏，留出 120ms 给系统交还焦点并主动激活原目标窗（对齐主分支 dictation.rs::use_pending_fallback）。
     std::thread::sleep(Duration::from_millis(120));
+    let use_paste = should_use_paste_for_delivery(paste_mode, delivered);
     let cancel = crate::cancellation::CancellationFlag::new(false);
     let can_inject = target
-        .is_some_and(|t| t.prepare_for_injection(true, !paste_mode, &cancel).is_ok());
+        .is_some_and(|t| t.prepare_for_injection(true, !use_paste, &cancel).is_ok());
     if can_inject {
-        if paste_mode {
+        if use_paste {
             if let Ok(value) = paste_value(delivered)
                 && crate::windows_native::paste_text(&value).is_ok()
             {
@@ -4150,6 +4159,22 @@ mod tests {
         assert!(multiline(&value));
         assert!(multiline("文\u{2028}字"));
         assert!(paste_value("前\0后").is_err());
+    }
+    #[test]
+    fn should_use_paste_for_delivery_switches_multiline_to_paste_in_typing_mode() {
+        assert!(should_use_paste_for_delivery(true, "单行文本"));
+        assert!(should_use_paste_for_delivery(true, "第一行\n第二行"));
+        assert!(!should_use_paste_for_delivery(false, "单行文本"));
+        assert!(!should_use_paste_for_delivery(false, "含\t制表符的单行"));
+        assert!(!should_use_paste_for_delivery(
+            false,
+            delivered_text("单行末尾换行\r\n")
+        ));
+        assert!(should_use_paste_for_delivery(false, "第一行\n第二行"));
+        assert!(should_use_paste_for_delivery(false, "第一行\r\n第二行"));
+        assert!(should_use_paste_for_delivery(false, "第一行\r第二行"));
+        assert!(should_use_paste_for_delivery(false, "第一行\u{2028}第二行"));
+        assert!(should_use_paste_for_delivery(false, "第一行\u{2029}第二行"));
     }
     #[cfg(windows)]
     #[test]

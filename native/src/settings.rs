@@ -763,7 +763,8 @@ fn reset_storage_file_for_factory_reset(path: &std::path::Path) -> Result<(), St
     {
         let removed_prefs = map.remove("preferences").is_some();
         let removed_pending = map.remove("formal_pending_plugin_routes_v1").is_some();
-        if !removed_prefs && !removed_pending {
+        let removed_notice = map.remove("native_upgrade_notice_pending_v1").is_some();
+        if !removed_prefs && !removed_pending && !removed_notice {
             return Ok(());
         }
         return write_storage_map_atomic(path, &map);
@@ -785,6 +786,7 @@ pub(crate) fn reset_storage_for_factory_reset() -> Result<(), String> {
     }
     let _ = Storage::remove_item("preferences");
     let _ = Storage::remove_item("formal_pending_plugin_routes_v1");
+    let _ = Storage::remove_item("native_upgrade_notice_pending_v1");
     Ok(())
 }
 
@@ -1192,15 +1194,20 @@ mod storage_guard_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("storage.json");
 
-        // 1. 正常 storage.json 重置：仅移除 preferences 与 formal_pending_plugin_routes_v1，保留其他键。
+        // 1. 正常 storage.json 重置：仅移除 preferences、pending 路由与一次性升级提示键，保留迁移标记等其他键。
         write_storage_item_atomic(&path, "preferences", "{}").unwrap();
         write_storage_item_atomic(&path, "formal_pending_plugin_routes_v1", "{\"ocr\":null}")
             .unwrap();
+        write_storage_item_atomic(&path, "native_upgrade_notice_pending_v1", "1").unwrap();
         write_storage_item_atomic(&path, "keep_marker", "v20").unwrap();
         reset_storage_file_for_factory_reset(&path).unwrap();
         assert_eq!(read_storage_item(&path, "preferences").unwrap(), None);
         assert_eq!(
             read_storage_item(&path, "formal_pending_plugin_routes_v1").unwrap(),
+            None
+        );
+        assert_eq!(
+            read_storage_item(&path, "native_upgrade_notice_pending_v1").unwrap(),
             None
         );
         assert_eq!(

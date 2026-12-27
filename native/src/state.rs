@@ -60,6 +60,8 @@ pub struct Recording {
     pub raw_file_finals: Vec<(Cue, Vec<Cue>)>,
     /// 字幕导出附加后缀（如 `_aligned` / `_optimized`）。
     pub export_suffix: Option<&'static str>,
+    /// 用户执行过文稿对齐或手动修改字幕后置位，防止后续 AI 优化或重排用原始 `raw_file_finals` 覆盖用户文稿。
+    pub custom_script: bool,
     /// 记录产出本稿件时所用识别模型是否提供词级时间戳，供转写导出菜单按文档自身能力决定是否显示 SRT/VTT/LRC。
     pub has_alignment_timestamps: bool,
 }
@@ -480,6 +482,7 @@ pub struct Studio {
     /// 通用 Toast 动作回调 `(关联消息文本, 按钮文案, 回调)`，替代硬编码的撤销状态。
     pub toast_action: Stored<Option<(String, String, Arc<dyn Fn() + Send + Sync>)>>,
     pub init_error: Stored<Option<String>>,
+    pub upgrade_notice: Signal<bool>,
     pub pending_ocr_switch: Signal<Option<(String, String, String)>>,
     pub renaming_speaker: Signal<Option<String>>,
     pub active_custom_provider: Signal<Option<String>>,
@@ -622,6 +625,71 @@ const CAPTION_TRANSCRIPT_MAX_ENTRIES: usize = 10_000;
 const REPLACE_CONTINUE_GAP_MS: u64 = 2500;
 const REPLACE_MAX_CHARS: usize = 1800;
 const LIVE_HISTORY_THROTTLE_MS: u64 = 1000;
+
+fn should_reuse_raw_finals_for_optimize(recording: &Recording, user_edited: bool) -> bool {
+    !user_edited
+        && !recording.custom_script
+        && recording.export_suffix != Some("_aligned")
+        && recording
+            .raw_file_finals
+            .iter()
+            .any(|(_, w)| !w.is_empty())
+        && (recording.export_suffix == Some("_optimized")
+            || !recording.words.iter().any(|v| !v.is_empty()))
+}
+
+fn build_optimize_input(
+    track: &[Cue],
+    edited_text: &str,
+    recording: &Recording,
+    user_edited: bool,
+) -> Result<String, String> {
+    let has_doc_words = recording.words.iter().any(|v| !v.is_empty());
+    let has_raw_words = recording
+        .raw_file_finals
+        .iter()
+        .any(|(_, w)| !w.is_empty());
+    if !has_doc_words && !has_raw_words {
+        return Err("当前转写结果缺少逐字时间戳，无法执行字幕 AI 优化".into());
+    }
+    if should_reuse_raw_finals_for_optimize(recording, user_edited) {
+        let raw_track: Vec<Cue> = recording
+            .raw_file_finals
+            .iter()
+            .map(|(c, _)| c.clone())
+            .collect();
+        let raw_words: Vec<Vec<Cue>> = recording
+            .raw_file_finals
+            .iter()
+            .map(|(_, w)| w.clone())
+            .collect();
+        let raw_text = Document::track_text(&raw_track);
+        return crate::application::subtitle_lines::annotated(
+            &raw_track,
+            &raw_words,
+            &raw_text,
+            &recording.peaks,
+            recording.duration,
+            recording.offset_ms,
+        );
+    }
+    if has_doc_words {
+        return crate::application::subtitle_lines::annotated(
+            track,
+            &recording.words,
+            edited_text,
+            &recording.peaks,
+            recording.duration,
+            recording.offset_ms,
+        );
+    }
+    let lines = crate::application::edited_track(track, edited_text)?;
+    Ok(lines
+        .into_iter()
+        .map(|c| c.text)
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
 
 fn combine_live_dictation_text(cues: &[Cue], partial: &str) -> String {
     let confirmed = cues
@@ -1431,6 +1499,10 @@ impl Studio {
             text_engine: false,
         });
         let downloads = crate::packs::Manager::new(persist, installed, prefs);
+        let show_upgrade_notice = persist
+            && can_save.get_untracked()
+            && !prefs.with_untracked(|p| p.needs_setup)
+            && crate::formal_migration::has_pending_upgrade_notice();
         let s = Self {
             width: signal(1060.),
             layout: signal(Layout::default().resolve(
@@ -1470,6 +1542,7 @@ impl Studio {
             message_seq: signal(0),
             toast_action: stored(None),
             init_error: stored(init_error),
+            upgrade_notice: signal(show_upgrade_notice),
             pending_ocr_switch: signal(None),
             renaming_speaker: signal(None),
             active_custom_provider: signal(None),
@@ -3707,6 +3780,7 @@ impl Studio {
                 doc.recording.update(|r| {
                     r.raw_file_finals = finals;
                     r.export_suffix = None;
+                    r.custom_script = false;
                 });
             }
             Update::PreserveSelection => {
@@ -4366,17 +4440,9 @@ impl Studio {
                         doc.replace(String::new());
                         let file_has_word_timing = page == Page::Transcript
                             && (!words.is_empty()
-                                || self.prefs.with_untracked(|p| {
-                                    match p.online_asr(Recognition::File) {
-                                        Ok(Some(m)) => m.supports_alignment_timestamps,
-                                        Err(_) => false,
-                                        Ok(None) => crate::packs::Pack::Speech(
-                                            p.speech_model(Recognition::File),
-                                        )
-                                        .manifest()
-                                        .word_timing(),
-                                    }
-                                }));
+                                || self
+                                    .prefs
+                                    .with_untracked(|p| p.file_asr_supports_word_timing()));
                         doc.recording.update(|r| {
                             r.file = self.source_file.get();
                             r.has_alignment_timestamps = file_has_word_timing;
@@ -4858,6 +4924,7 @@ impl Studio {
                 doc.recording.update(|r| {
                     r.raw_file_finals = finals;
                     r.export_suffix = None;
+                    r.custom_script = false;
                 });
             }
             Update::Status(label) => self.file_status.set(label.into()),
@@ -4874,17 +4941,9 @@ impl Studio {
                 if self.file_cues.with(|v| v.is_empty()) {
                     doc.replace(String::new());
                     let file_has_word_timing = !words.is_empty()
-                        || self.prefs.with_untracked(|p| {
-                            match p.online_asr(Recognition::File) {
-                                Ok(Some(m)) => m.supports_alignment_timestamps,
-                                Err(_) => false,
-                                Ok(None) => crate::packs::Pack::Speech(
-                                    p.speech_model(Recognition::File),
-                                )
-                                .manifest()
-                                .word_timing(),
-                            }
-                        });
+                        || self
+                            .prefs
+                            .with_untracked(|p| p.file_asr_supports_word_timing());
                     doc.recording.update(|r| {
                         r.file = self.file_source.get();
                         r.has_alignment_timestamps = file_has_word_timing;
@@ -5559,10 +5618,16 @@ impl Studio {
             (Page::Captions, self.captions),
             (Page::Transcript, self.transcript),
         ] {
-            let (raw, suffix) = doc
-                .recording
-                .with_untracked(|r| (r.raw_file_finals.clone(), r.export_suffix));
-            if raw.is_empty() || (page == Page::Captions && suffix.is_some()) {
+            let (raw, suffix, custom) = doc.recording.with_untracked(|r| {
+                (r.raw_file_finals.clone(), r.export_suffix, r.custom_script)
+            });
+            let user_edited = doc.can_revert(false)
+                || doc
+                    .text
+                    .with_untracked(|v| doc.original.with_untracked(|orig| orig != v));
+            if raw.is_empty()
+                || (page == Page::Captions && (suffix.is_some() || custom || user_edited))
+            {
                 continue;
             }
             match crate::application::format_file_cues(&raw, page, &prefs) {
@@ -5676,33 +5741,13 @@ impl Studio {
             return;
         }
         let doc = self.captions;
-        let source = doc.recording.with_untracked(|r| {
-            let use_raw = r.export_suffix == Some("_optimized") && !r.raw_file_finals.is_empty()
-                || (!r.words.iter().any(|v| !v.is_empty()) && !r.raw_file_finals.is_empty());
-            if use_raw {
-                let raw_track: Vec<Cue> = r.raw_file_finals.iter().map(|(c, _)| c.clone()).collect();
-                let raw_words: Vec<Vec<Cue>> =
-                    r.raw_file_finals.iter().map(|(_, w)| w.clone()).collect();
-                let raw_text = Document::track_text(&raw_track);
-                crate::application::subtitle_lines::annotated(
-                    &raw_track,
-                    &raw_words,
-                    &raw_text,
-                    &r.peaks,
-                    r.duration,
-                    r.offset_ms,
-                )
-            } else {
-                crate::application::subtitle_lines::annotated(
-                    &doc.track.get_untracked(),
-                    &r.words,
-                    &doc.text.get_untracked(),
-                    &r.peaks,
-                    r.duration,
-                    r.offset_ms,
-                )
-            }
-        });
+        let track = doc.track.get_untracked();
+        let edited_text = doc.text.get_untracked();
+        let user_edited = doc.can_revert(false)
+            || doc.original.with_untracked(|orig| orig != &edited_text);
+        let source = doc
+            .recording
+            .with_untracked(|r| build_optimize_input(&track, &edited_text, r, user_edited));
         match source {
             Ok(text) => self.start(Page::Captions, Source::Text(Task::Optimize, text)),
             Err(e) => self.message.set(e),
@@ -5726,6 +5771,7 @@ impl Studio {
         };
         let from_import = origin == Alignment::Manual && doc.track.with_untracked(Vec::is_empty);
         let input = if from_import { self.imported } else { doc };
+        let user_edited = input.can_revert(false);
         let before = input.snapshot();
         let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
         let in_file_lane = origin == Alignment::File;
@@ -5755,11 +5801,9 @@ impl Studio {
                 )
             });
             let result = nsh_core::element::blocking(move || {
-                // AI 重复优化时若已有原始词级时间戳则直接基于 raw_file_finals 重对齐（对齐主分支 store.result）。
+                // 仅在当前内容未被手动对齐或编辑时，AI 重复优化才复用原始 raw_file_finals 词级时间戳。
                 let use_raw_timing = origin == Alignment::Model
-                    && !source.recording.raw_file_finals.is_empty()
-                    && (source.recording.export_suffix == Some("_optimized")
-                        || !source.recording.words.iter().any(|w| !w.is_empty()));
+                    && should_reuse_raw_finals_for_optimize(&source.recording, user_edited);
                 if use_raw_timing {
                     let raw_track: Vec<Cue> = source
                         .recording
@@ -5829,6 +5873,9 @@ impl Studio {
                         } else {
                             "_aligned"
                         });
+                        if origin != Alignment::Model || user_edited {
+                            r.custom_script = true;
+                        }
                         r.alignment = (origin != Alignment::Model && !corrected.is_empty())
                             .then_some((0, corrected, exact_meta, corrected_meta, r.offset_ms));
                     });
@@ -7476,6 +7523,138 @@ mod tests {
                 "--data-dir",
                 "/tmp/example",
             ])
+        );
+    }
+
+    #[test]
+    fn optimize_preserves_aligned_and_manually_edited_scripts_while_reusing_raw_for_untouched_reoptimize() {
+        let raw_cue = Cue {
+            start: 0,
+            end: 2000,
+            text: "原始识别错字版本".into(),
+            speaker: None,
+        };
+        let raw_words = vec![
+            Cue {
+                start: 0,
+                end: 500,
+                text: "原始识别".into(),
+                speaker: None,
+            },
+            Cue {
+                start: 1000,
+                end: 2000,
+                text: "错字版本".into(),
+                speaker: None,
+            },
+        ];
+
+        // 1. 刚执行完「按文稿对齐」（export_suffix = "_aligned"，words 已清空）：保留对齐后文稿，绝不回退原始 ASR。
+        let aligned_track = vec![Cue {
+            start: 0,
+            end: 2000,
+            text: "用户按文稿对齐的正文".into(),
+            speaker: None,
+        }];
+        let aligned_rec = Recording {
+            raw_file_finals: vec![(raw_cue.clone(), raw_words.clone())],
+            export_suffix: Some("_aligned"),
+            custom_script: true,
+            ..Recording::default()
+        };
+        assert!(!should_reuse_raw_finals_for_optimize(&aligned_rec, false));
+        let aligned_in = build_optimize_input(
+            &aligned_track,
+            "用户按文稿对齐的正文",
+            &aligned_rec,
+            false,
+        )
+        .unwrap();
+        assert_eq!(aligned_in, "用户按文稿对齐的正文");
+
+        // 2. 用户手动修改了全部句段（words 为空，user_edited = true）：保留手动修改内容。
+        let manual_track = vec![Cue {
+            start: 0,
+            end: 2000,
+            text: "用户手动改写后的台词".into(),
+            speaker: None,
+        }];
+        let manual_rec = Recording {
+            words: vec![vec![]],
+            raw_file_finals: vec![(raw_cue.clone(), raw_words.clone())],
+            export_suffix: None,
+            ..Recording::default()
+        };
+        assert!(!should_reuse_raw_finals_for_optimize(&manual_rec, true));
+        let manual_in = build_optimize_input(
+            &manual_track,
+            "用户手动改写后的台词",
+            &manual_rec,
+            true,
+        )
+        .unwrap();
+        assert_eq!(manual_in, "用户手动改写后的台词");
+
+        // 3. 用户仅修改部分句段（保留未改动句的逐字停顿标注，且不覆盖已改动句）。
+        let partial_track = vec![
+            raw_cue.clone(),
+            Cue {
+                start: 2000,
+                end: 3500,
+                text: "第二句已手动修改".into(),
+                speaker: None,
+            },
+        ];
+        let partial_rec = Recording {
+            words: vec![raw_words.clone(), vec![]],
+            raw_file_finals: vec![(raw_cue.clone(), raw_words.clone())],
+            export_suffix: None,
+            ..Recording::default()
+        };
+        let partial_in = build_optimize_input(
+            &partial_track,
+            "原始识别错字版本\n第二句已手动修改",
+            &partial_rec,
+            true,
+        )
+        .unwrap();
+        assert!(partial_in.contains("[停顿]"));
+        assert!(partial_in.ends_with("第二句已手动修改"));
+
+        // 4. 未被对齐或手动修改过的「AI 重复优化」：复用 raw_file_finals 词级时间戳与停顿标注。
+        let reopt_rec = Recording {
+            raw_file_finals: vec![(raw_cue.clone(), raw_words.clone())],
+            export_suffix: Some("_optimized"),
+            custom_script: false,
+            ..Recording::default()
+        };
+        assert!(should_reuse_raw_finals_for_optimize(&reopt_rec, false));
+        let reopt_in =
+            build_optimize_input(&aligned_track, "上一次 AI 排版稿", &reopt_rec, false).unwrap();
+        assert!(reopt_in.contains("原始识别"));
+        assert!(reopt_in.contains("[停顿]"));
+
+        // 5. 对已优化结果手动修改过或经由对齐后再优化（custom_script = true / user_edited = true）：保留当前编辑文本。
+        assert!(!should_reuse_raw_finals_for_optimize(&reopt_rec, true));
+        let edited_after_opt =
+            build_optimize_input(&manual_track, "用户手动改写后的台词", &reopt_rec, true).unwrap();
+        assert_eq!(edited_after_opt, "用户手动改写后的台词");
+
+        let custom_opt_rec = Recording {
+            custom_script: true,
+            ..reopt_rec
+        };
+        assert!(!should_reuse_raw_finals_for_optimize(&custom_opt_rec, false));
+        let custom_after_opt =
+            build_optimize_input(&aligned_track, "用户按文稿对齐的正文", &custom_opt_rec, false)
+                .unwrap();
+        assert_eq!(custom_after_opt, "用户按文稿对齐的正文");
+
+        // 6. 既无逐句词级时间戳也无 raw_file_finals 词级时间戳时，仍返回明确错误。
+        let no_words_rec = Recording::default();
+        assert!(
+            build_optimize_input(&manual_track, "用户手动改写后的台词", &no_words_rec, false)
+                .is_err()
         );
     }
 }

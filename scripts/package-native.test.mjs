@@ -320,6 +320,62 @@ test("buildWindowsNsisScript 生成完整自包含安装脚本且不含 sayit-sd
   assert.ok(script.includes("SetRegView default"));
   assert.ok(!script.includes("SetRegView lastused"));
 
+  // 扫描 HKLM（64/32 视图）检测旧版 WiX MSI 并在覆盖安装前静默卸载
+  assert.ok(script.includes('!include "StrFunc.nsh"'));
+  assert.ok(script.includes("${StrCase}"));
+  assert.ok(script.includes("${StrLoc}"));
+  assert.ok(script.includes("Function DetectWixInstallation"));
+  assert.ok(script.includes("Call DetectWixInstallation"));
+  assert.ok(script.includes('EnumRegKey $1 HKLM "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall" $0'));
+  assert.ok(script.includes('${StrLoc} $R4 $R3 "msiexec" ">"'));
+  assert.ok(
+    script.includes(
+      'ExecShellWait "runas" "msiexec.exe" "/x $WixProductCode /qn /norestart" SW_HIDE',
+    ),
+  );
+  const wixUninstallIdx = script.indexOf("Call UninstallWixVersion");
+  const removePrevIdx = script.indexOf("Call RemovePreviousFiles");
+  assert.ok(wixUninstallIdx > 0 && removePrevIdx > wixUninstallIdx);
+
+  // 通过标准 NSIS 内置 COM 头文件为桌面与开始菜单快捷方式写入 AppUserModelId（不依赖第三方插件）
+  assert.ok(script.includes('!define BUNDLEID "com.henjicc.sayit"'));
+  assert.ok(script.includes('!include "Win\\COM.nsh"'));
+  assert.ok(script.includes('!include "Win\\Propkey.nsh"'));
+  assert.ok(script.includes("${PKEY_AppUserModel_ID}"));
+  assert.ok(script.includes('Oleaut32::SysAllocString(w "${BUNDLEID}")'));
+  assert.ok(script.includes('!insertmacro SetLnkAppUserModelId "$DESKTOP\\${PRODUCTNAME}.lnk"'));
+  assert.ok(script.includes('!insertmacro SetLnkAppUserModelId "$SMPROGRAMS\\${PRODUCTNAME}.lnk"'));
+  assert.ok(!script.includes("nsis_tauri_utils::"));
+
+  // /UPDATE 在线更新不默认勾选也不擅自重建用户已删除的桌面快捷方式，仅在首次安装或原本存在时创建/刷新
+  assert.ok(script.includes("Var HadDesktopShortcut"));
+  assert.ok(script.includes('!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowFinishPage'));
+  assert.ok(
+    script.includes(
+      '${If} ${FileExists} "$DESKTOP\\${PRODUCTNAME}.lnk"\r\n  ${OrIf} ${FileExists} "$DESKTOP\\说吧！.lnk"\r\n    StrCpy $HadDesktopShortcut 1',
+    ),
+  );
+  assert.ok(
+    script.includes(
+      "${ElseIf} $HadDesktopShortcut <> 1\r\n      ${If} $UpdateMode = 1\r\n      ${OrIf} $UpgradeInPlace = 1\r\n        SendMessage $mui.FinishPage.ShowReadme ${BM_SETCHECK} ${BST_UNCHECKED} 0",
+    ),
+  );
+  assert.ok(
+    script.includes(
+      "${If} $UpdateMode = 1\r\n  ${AndIf} $HadDesktopShortcut <> 1\r\n    Return",
+    ),
+  );
+  assert.ok(
+    script.includes(
+      "${If} $HadDesktopShortcut = 1\r\n      Call WriteDesktopShortcut",
+    ),
+  );
+  assert.ok(
+    script.includes(
+      "${OrIf} $WixMode = 1\r\n    ${OrIf} ${FileExists} \"$SMPROGRAMS\\${PRODUCTNAME}.lnk\"\r\n      Call WriteStartMenuShortcut",
+    ),
+  );
+
   assert.throws(
     () =>
       validateWindowsStageEntries([

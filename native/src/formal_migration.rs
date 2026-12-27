@@ -17,6 +17,31 @@ const ROUTES_IMPORTED: &str = "formal_preferences_import_v9";
 const BASE_IMPORTED: &str = "formal_preferences_import_v8";
 const PREVIOUS_MARKER: &str = "formal_preferences_import_v7";
 const PENDING_PLUGIN_ROUTES_KEY: &str = "formal_pending_plugin_routes_v1";
+const UPGRADE_NOTICE_KEY: &str = "native_upgrade_notice_pending_v1";
+
+static PENDING_UPGRADE_NOTICE_ON_COMMIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn should_arm_upgrade_notice(
+    is_beta: bool,
+    had_native_prefs: bool,
+    had_formal_state: bool,
+    is_first_webview_to_native: bool,
+    needs_setup: bool,
+) -> bool {
+    !is_beta && !had_native_prefs && had_formal_state && is_first_webview_to_native && !needs_setup
+}
+
+pub(crate) fn has_pending_upgrade_notice() -> bool {
+    matches!(
+        crate::settings::storage_get_item(UPGRADE_NOTICE_KEY),
+        Ok(Some(v)) if v.trim() == "1"
+    )
+}
+
+pub(crate) fn dismiss_upgrade_notice() {
+    let _ = crate::settings::storage_remove_item(UPGRADE_NOTICE_KEY);
+}
 
 const ADDABLE_OFFICIAL_ASR_PROVIDERS: [(&str, &str); 5] = [
     ("llm-deepseek", "deepseek"),
@@ -58,6 +83,7 @@ pub(crate) fn import_once(
     current: Option<&Preferences>,
     fresh: &Preferences,
 ) -> Result<Option<Preferences>, String> {
+    PENDING_UPGRADE_NOTICE_ON_COMMIT.store(false, std::sync::atomic::Ordering::Release);
     if crate::settings::storage_get_item(MARKER)?.is_some() {
         return Ok(None);
     }
@@ -233,6 +259,15 @@ pub(crate) fn import_once(
         mark_all_markers("no-compatible-settings")?;
         return Ok(None);
     }
+    if should_arm_upgrade_notice(
+        crate::identity::IS_BETA,
+        had_native_prefs,
+        true,
+        is_first_webview_to_native,
+        imported.needs_setup,
+    ) {
+        PENDING_UPGRADE_NOTICE_ON_COMMIT.store(true, std::sync::atomic::Ordering::Release);
+    }
     Ok(Some(imported))
 }
 
@@ -258,7 +293,11 @@ fn mark_all_markers(marker_value: &str) -> Result<(), String> {
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    mark_all_markers("v20")
+    mark_all_markers("v20")?;
+    if PENDING_UPGRADE_NOTICE_ON_COMMIT.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let _ = crate::settings::storage_set_item(UPGRADE_NOTICE_KEY, "1");
+    }
+    Ok(())
 }
 
 /// 在首次 `Packages::Scan` 填充 `p.extensions` 后调用，把迁移阶段暂存的插件 LLM/ASR/OCR
@@ -9908,5 +9947,22 @@ mod tests {
         assert_eq!(migrate_custom_cue_audio(&formal_root, &target_dir).unwrap(), 0);
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn upgrade_notice_only_arms_for_first_completed_webview_to_native_migration() {
+        assert_eq!(UPGRADE_NOTICE_KEY, "native_upgrade_notice_pending_v1");
+        assert!(should_arm_upgrade_notice(false, false, true, true, false));
+        // beta-isolated 隔离测试版不弹正式版升级提示
+        assert!(!should_arm_upgrade_notice(true, false, true, true, false));
+        // 全新安装（无旧正式版状态）不弹
+        assert!(!should_arm_upgrade_notice(false, false, false, true, false));
+        // 已有原生偏好不弹
+        assert!(!should_arm_upgrade_notice(false, true, true, false, false));
+        assert!(!should_arm_upgrade_notice(false, true, true, true, false));
+        // 已有早期原生迁移标记不弹
+        assert!(!should_arm_upgrade_notice(false, false, true, false, false));
+        // 旧版未完成首次设置引导（仍需引导）不弹
+        assert!(!should_arm_upgrade_notice(false, false, true, true, true));
     }
 }

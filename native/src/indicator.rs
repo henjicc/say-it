@@ -183,6 +183,7 @@ pub fn finish(notice: Option<&str>) {
         SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
         match notice {
             Some(error) => {
+                host::post_if_started::<Capsule>(Command::Prepare);
                 host::post_if_started::<Capsule>(Command::ShowNotice(truncate_notice(error)));
             }
             None if !controls.hidden_for_inject => {
@@ -197,6 +198,7 @@ pub fn finish_fallback() {
     let mut guard = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
     if guard.take().is_some() {
         let epoch = SESSION_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+        host::post_if_started::<Capsule>(Command::Prepare);
         host::post_if_started::<Capsule>(Command::SetState(IndicatorState::Fallback));
         drop(guard);
         let _ = std::thread::Builder::new()

@@ -1524,6 +1524,29 @@ impl Preferences {
             .copied()
             .unwrap_or_default()
     }
+    /// 当前「文件」识别所选模型是否支持逐字/词级对齐时间戳（统一覆盖云端 ASR、扩展本地模型包与内置本地模型）。
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn file_asr_supports_word_timing(&self) -> bool {
+        match self.online_asr(Recognition::File) {
+            Ok(Some(m)) => return m.supports_alignment_timestamps,
+            Err(_) => return false,
+            Ok(None) => {}
+        }
+        if let Some(extra_id) = self
+            .selection
+            .extra_local_asr
+            .get(&Recognition::File)
+            .map(String::as_str)
+            .filter(|id| !id.trim().is_empty())
+        {
+            return crate::packs::find_installed_extra_pack(extra_id)
+                .filter(|extra| extra.kind() == crate::packs::ExtraPackKind::Asr)
+                .is_some_and(|extra| extra.manifest.word_timing());
+        }
+        crate::packs::Pack::Speech(self.speech_model(Recognition::File))
+            .manifest()
+            .word_timing()
+    }
     pub fn upgrade_subtitle_filter(&mut self, has_config: bool) {
         if !has_config && (self.filter_captions || !self.filtered_words.trim().is_empty()) {
             self.subtitle_filter.enabled = self.filter_captions;
@@ -3750,5 +3773,78 @@ mod tests {
         local.apply_dictation_profile(&profile);
         assert_eq!(local.read_context, crate::context::Permission::WindowLocal);
         assert!(local.force_allow_blocked_context);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn file_asr_word_timing_checks_online_extra_pack_and_builtin_models() {
+        let mut p = Preferences::default();
+        // 默认内置 Paraformer 不支持词级时间戳；SenseVoice / Cohere 支持，Qwen06 不支持。
+        assert!(!p.file_asr_supports_word_timing());
+        p.select_local_asr(Recognition::File, SpeechModel::SenseVoice);
+        assert!(p.file_asr_supports_word_timing());
+        p.select_local_asr(Recognition::File, SpeechModel::Cohere);
+        assert!(p.file_asr_supports_word_timing());
+        p.select_local_asr(Recognition::File, SpeechModel::Qwen06);
+        assert!(!p.file_asr_supports_word_timing());
+
+        // 显式指向不存在的扩展包时，不回退误报内置模型能力。
+        p.select_local_asr(Recognition::File, SpeechModel::SenseVoice);
+        p.select_extra_local_asr(Recognition::File, "missing.extra.asr".into());
+        assert!(!p.file_asr_supports_word_timing());
+
+        // 纯云端未配置在线识别模型时返回 false。
+        let cloud = Preferences {
+            execution: ExecutionMode::Cloud,
+            ..Default::default()
+        };
+        assert!(!cloud.file_asr_supports_word_timing());
+
+        // 扩展包清单统一收口在 Manifest::word_timing：优先 models.supportsAlignmentTimestamps，缺失时按 wordTimestamps 与 engine 推断。
+        let with_models_true: crate::packs::Manifest = serde_json::from_str(
+            r#"{
+                "id": "extra.timed",
+                "name": "Extra Timed",
+                "version": "1.0.0",
+                "models": [{"id": "m1", "supportsAlignmentTimestamps": true}],
+                "modelPack": {"engine": "transcribe-cpp", "params": {}, "files": []}
+            }"#,
+        )
+        .unwrap();
+        assert!(with_models_true.word_timing());
+
+        let with_models_false: crate::packs::Manifest = serde_json::from_str(
+            r#"{
+                "id": "extra.untimed",
+                "name": "Extra Untimed",
+                "version": "1.0.0",
+                "models": [{"id": "m1", "supportsAlignmentTimestamps": false}],
+                "modelPack": {"engine": "sherpa-onnx-offline", "params": {"wordTimestamps": true}, "files": []}
+            }"#,
+        )
+        .unwrap();
+        assert!(!with_models_false.word_timing());
+
+        let param_fallback: crate::packs::Manifest = serde_json::from_str(
+            r#"{
+                "id": "extra.param",
+                "name": "Extra Param",
+                "version": "1.0.0",
+                "modelPack": {"engine": "transcribe-cpp", "params": {"wordTimestamps": true}, "files": []}
+            }"#,
+        )
+        .unwrap();
+        assert!(param_fallback.word_timing());
+
+        let engine_fallback: crate::packs::Manifest = serde_json::from_str(
+            r#"{
+                "id": "extra.sherpa",
+                "name": "Extra Sherpa",
+                "version": "1.0.0",
+                "modelPack": {"engine": "sherpa-onnx-offline", "params": {}, "files": []}
+            }"#,
+        )
+        .unwrap();
+        assert!(engine_fallback.word_timing());
     }
 }

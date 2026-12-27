@@ -5886,5 +5886,37 @@
   "请先结束当前录音、转写、字幕输出、输入法、插件、数据目录或下载任务后再安装更新": [
     "請先結束目前錄音、轉錄、字幕輸出、輸入法、外掛、資料目錄或下載任務後再安裝更新",
     "Finish active recording, transcription, subtitle output, IME, plugin, data directory, or download tasks before installing the update"
+  ],
+  "检测到旧版「说吧！」仍在运行，请先从系统托盘退出旧版后再启动新版，以避免数据冲突。": [
+    "偵測到舊版「說吧！」仍在執行，請先從系統匣結束舊版後再啟動新版，以避免資料衝突。",
+    "An older version of SayIt is still running. Please quit it from the system tray before launching the new version to avoid data conflicts."
+  ],
+  "检测到旧版「说吧！」仍在运行，请先从状态栏退出旧版后再启动新版，以避免数据冲突。": [
+    "偵測到舊版「說吧！」仍在執行，請先從狀態列結束舊版後再啟動新版，以避免資料衝突。",
+    "An older version of SayIt is still running. Please quit it from the menu bar before launching the new version to avoid data conflicts."
+  ],
+  "已无损升级至全新原生版「说吧！」": [
+    "已無損升級至全新原生版「說吧！」",
+    "Seamlessly upgraded to the new native SayIt"
+  ],
+  "你的设置、密钥与历史记录已自动承接，并在升级前保留了完整备份。若遇到任何异常，欢迎随时反馈。": [
+    "你的設定、金鑰與歷史紀錄已自動承接，並在升級前保留了完整備份。若遇到任何異常，歡迎隨時回饋。",
+    "Your settings, API keys, and history have been carried over with a full pre-upgrade backup. Let us know if anything looks off."
+  ],
+  "升级为原生应用后，macOS 需重新确认一次辅助功能权限": [
+    "升級為原生應用後，macOS 需重新確認一次輔助使用權限",
+    "After upgrading to the native app, macOS requires re-confirming Accessibility permission once"
+  ],
+  "重置并重新授权": [
+    "重設並重新授權",
+    "Reset & Re-authorize"
+  ],
+  "打开备份目录": [
+    "開啟備份目錄",
+    "Open Backup Folder"
+  ],
+  "反馈与诊断": [
+    "回饋與診斷",
+    "Feedback & Diagnostics"
   ]
 }

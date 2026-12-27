@@ -290,6 +290,159 @@ pub fn release_macos_instance_lock() {
     release_macos_instance_lock_from(&MACOS_INSTANCE_LOCK);
 }
 
+/// 已有正式版原生实例运行时，非阻塞激活已运行应用（触发 `on_reopen` 唤出主窗口）。
+#[cfg(target_os = "macos")]
+pub fn activate_running_macos_instance() {
+    if identity::IS_BETA {
+        return;
+    }
+    let _ = std::process::Command::new("/usr/bin/open")
+        .args(["-b", identity::PRODUCT_ID])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+#[cfg(any(target_os = "macos", all(test, any(windows, target_os = "macos"))))]
+fn is_legacy_webview_macos_socket_name(name: &str) -> bool {
+    if name == "com_henjicc_sayit_si.sock" {
+        return true;
+    }
+    let Some(mid) = name
+        .strip_prefix("com_henjicc_sayit_")
+        .and_then(|rest| rest.strip_suffix("_si.sock"))
+    else {
+        return false;
+    };
+    !mid.is_empty() && !mid.contains("nshbeta")
+}
+
+#[cfg(target_os = "macos")]
+fn has_active_legacy_webview_socket_in(dir: &std::path::Path) -> bool {
+    use std::io::Write;
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_legacy_webview_macos_socket_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_socket() {
+            continue;
+        }
+        if let Ok(mut stream) = UnixStream::connect(&path) {
+            // 旧版 tauri-plugin-single-instance 2.4.2 用 read_to_string 解析单实例载荷；
+            // 写入单字节非法 UTF-8（0xFF）会让其静默忽略本次探测连接，避免把旧版主窗口拉到前台。
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            let _ = stream.write_all(&[0xFF]);
+            drop(stream);
+            return true;
+        }
+    }
+    false
+}
+
+/// 探测 `/tmp` 下是否存在活跃监听的旧 WebView 版单实例套接字，防止新旧双进程并发写库。
+#[cfg(target_os = "macos")]
+pub fn has_active_legacy_webview_macos_instance() -> bool {
+    has_active_legacy_webview_socket_in(std::path::Path::new("/tmp"))
+}
+
+/// 检测到旧 WebView 版仍在运行时输出日志并以系统原生提醒框通知用户先退出旧版。
+#[cfg(target_os = "macos")]
+pub fn notify_legacy_webview_macos_running() {
+    use std::ffi::c_void;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_USER_NOTIFICATION_CAUTION_ALERT_LEVEL: usize = 2;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFUserNotificationDisplayAlert(
+            timeout: f64,
+            flags: usize,
+            icon_url: *const c_void,
+            sound_url: *const c_void,
+            localization_url: *const c_void,
+            alert_header: *const c_void,
+            alert_message: *const c_void,
+            default_button_title: *const c_void,
+            alternate_button_title: *const c_void,
+            other_button_title: *const c_void,
+            response_flags: *mut usize,
+        ) -> i32;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let loc = i18n::resolve("");
+    let title = i18n::t_for(loc, "说吧!");
+    let body = i18n::t_for(
+        loc,
+        "检测到旧版「说吧！」仍在运行，请先从状态栏退出旧版后再启动新版，以避免数据冲突。",
+    );
+    let ok_btn = i18n::t_for(loc, "知道了");
+    dlog!("[single-instance] {body}");
+    unsafe {
+        let make_cf = |s: &str| {
+            CFStringCreateWithBytes(
+                std::ptr::null(),
+                s.as_ptr(),
+                s.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        };
+        let cf_title = make_cf(title.as_ref());
+        let cf_body = make_cf(body.as_ref());
+        let cf_ok = make_cf(ok_btn.as_ref());
+        if !cf_title.is_null() && !cf_body.is_null() && !cf_ok.is_null() {
+            let mut response: usize = 0;
+            // CoreFoundation 系统级弹窗由 UserNotificationCenter 呈现，无需 AppKit/TTY 且置顶于所有窗口。
+            let _ = CFUserNotificationDisplayAlert(
+                15.0,
+                K_CF_USER_NOTIFICATION_CAUTION_ALERT_LEVEL,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cf_title,
+                cf_body,
+                cf_ok,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut response,
+            );
+        }
+        if !cf_title.is_null() {
+            CFRelease(cf_title);
+        }
+        if !cf_body.is_null() {
+            CFRelease(cf_body);
+        }
+        if !cf_ok.is_null() {
+            CFRelease(cf_ok);
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn set_macos_dock_visibility(visible: bool) {
     // AppKit NSApplication.setActivationPolicy 必须在主线程调用，禁止在引擎线程直接发送 ObjC 消息。
@@ -1130,6 +1283,43 @@ mod studio_window_tests {
         assert!(first_slot.lock().unwrap().is_none());
         assert!(acquire_macos_instance_lock_in(&dir, &second_slot).is_ok());
         release_macos_instance_lock_from(&second_slot);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_webview_macos_socket_name_matches_formal_only() {
+        use super::is_legacy_webview_macos_socket_name;
+
+        assert!(is_legacy_webview_macos_socket_name("com_henjicc_sayit_si.sock"));
+        assert!(is_legacy_webview_macos_socket_name("com_henjicc_sayit_2_2_si.sock"));
+        assert!(!is_legacy_webview_macos_socket_name(
+            "com_henjicc_sayit_nshbeta_si.sock"
+        ));
+        assert!(!is_legacy_webview_macos_socket_name("com_henjicc_other_si.sock"));
+        assert!(!is_legacy_webview_macos_socket_name("com_henjicc_sayit.sock"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn legacy_webview_macos_socket_probe_detects_live_listener_and_ignores_stale_file() {
+        use super::has_active_legacy_webview_socket_in;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-si-probe-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("com_henjicc_sayit_si.sock");
+        assert!(!has_active_legacy_webview_socket_in(&dir));
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        assert!(has_active_legacy_webview_socket_in(&dir));
+        drop(listener);
+
+        // 残留死套接字文件无法连接，应视为未运行而非阻塞启动。
+        assert!(sock.exists());
+        assert!(!has_active_legacy_webview_socket_in(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
