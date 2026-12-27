@@ -426,6 +426,11 @@ fn mic_poll_interval(foreground: bool) -> std::time::Duration {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
+fn is_captions_running(busy: Option<(Page, Activity)>) -> bool {
+    matches!(busy, Some((Page::Captions, Activity::Preparing | Activity::Mic)))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn should_idle_reclaim(exiting: bool, audio_busy: bool, file_busy: bool) -> bool {
     !exiting && !audio_busy && !file_busy
 }
@@ -641,9 +646,14 @@ pub(crate) fn init_sdk_host() {
                 crate::settings_ext::is_data_root_op_active,
             )),
             is_obs_port: Some(std::sync::Arc::new(|port| {
-                port == identity::OBS_PORT || port == 57321 || port == 57322
+                port == crate::broadcast::active_port()
+                    || port == identity::OBS_PORT
+                    || port == 57321
+                    || port == 57322
             })),
-            is_model_yielded: None,
+            is_model_yielded: Some(std::sync::Arc::new(
+                crate::engine::residency::is_model_yielded,
+            )),
             clear_macos_webkit_hosts,
             macos_preferred_language,
             read_clipboard: Some(std::sync::Arc::new(|| {
@@ -683,6 +693,7 @@ fn desktop_app() -> AnyElement {
     });
     shortcuts::bind(s, true);
     desk::set_quit_mode(QuitMode::Explicit);
+    desk::on_quit_request(move || s.quit());
     let tray_mics = signal(Vec::<String>::new());
     let last_mic_scan = stored(None::<std::time::Instant>);
     let refresh_tray_mics = move || {
@@ -733,8 +744,9 @@ fn desktop_app() -> AnyElement {
     });
     let tray_state = computed(move || {
         let loc = i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
-        let captions_running = s.busy.get() == Some((Page::Captions, Activity::Mic));
+        let captions_running = is_captions_running(s.busy.get());
         let mode_locked = s.mode_switch_locked();
+        let polish_locked = s.mode_locked();
         let (orb_enabled, polish, execution, mic) = s.prefs.with(|p| {
             (p.orb.enabled, p.polish, p.execution, p.mic.clone())
         });
@@ -744,9 +756,11 @@ fn desktop_app() -> AnyElement {
             let m = s.downloads.visible_update_count(p, installed);
             let pl = s.plugins.update_count(p);
             let app = usize::from(s.update_check.with(|u| {
-                u.available
-                    .as_ref()
-                    .is_some_and(|rel| p.updater.ignored_app_version != rel.version)
+                u.available.as_ref().is_some_and(|rel| {
+                    p.updater.ignored_app_version != rel.version
+                        || u.downloading
+                        || u.ready_path.is_some()
+                })
             }));
             (m, pl, app)
         });
@@ -754,6 +768,7 @@ fn desktop_app() -> AnyElement {
             loc,
             captions_running,
             mode_locked,
+            polish_locked,
             orb_enabled,
             polish,
             execution,
@@ -768,6 +783,7 @@ fn desktop_app() -> AnyElement {
             loc,
             captions_running,
             mode_locked,
+            polish_locked,
             orb_enabled,
             polish,
             execution,
@@ -875,6 +891,13 @@ fn desktop_app() -> AnyElement {
             };
             items.push(desk::MenuItem::new(label).on_select(move || {
                 studio_window(s);
+                if s.prefs.with_untracked(|p| p.needs_setup)
+                    || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
+                {
+                    s.message
+                        .set("请先完成首次设置引导后再查看更新".into());
+                    return;
+                }
                 s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
             }));
         }
@@ -887,7 +910,7 @@ fn desktop_app() -> AnyElement {
             })
             .on_select(move || {
                 refresh_tray_mics();
-                if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic)) {
+                if is_captions_running(s.busy.get_untracked()) {
                     s.stop();
                 } else if s.prefs.with_untracked(|p| p.needs_setup)
                     || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
@@ -916,15 +939,27 @@ fn desktop_app() -> AnyElement {
                 }),
             desk::MenuItem::new(tr("智能处理", "智慧處理", "Smart Polish"))
                 .checked(polish)
+                .disabled(polish_locked)
                 .on_select(move || {
-                    let blocked = s.prefs.with_untracked(|p| {
-                        !p.polish
-                            && p.execution == ExecutionMode::Cloud
-                            && p.dictation_service().is_none()
+                    if s.mode_locked() {
+                        return;
+                    }
+                    let block_reason = s.prefs.with_untracked(|p| {
+                        if !p.polish && p.dictation_service().is_none() {
+                            if p.execution == ExecutionMode::Cloud {
+                                Some("纯云端模式下请先在「模型与服务」配置在线润色模型")
+                            } else if p.dictation_route().is_some() {
+                                Some("请先选择在线润色模型")
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     });
-                    if blocked {
+                    if let Some(msg) = block_reason {
                         studio_window(s);
-                        s.message.set("纯云端模式下请先在「模型与服务」配置在线润色模型".into());
+                        s.message.set(msg.into());
                         let _ = s.try_go(Page::Models);
                         return;
                     }
@@ -1046,10 +1081,19 @@ mod orb_menu;
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod studio_window_tests {
     use super::{
-        MIC_POLL_BACKGROUND, MIC_POLL_FOREGROUND, mic_poll_interval, should_idle_reclaim,
-        studio_attributes, studio_attributes_for,
+        Activity, MIC_POLL_BACKGROUND, MIC_POLL_FOREGROUND, Page, is_captions_running,
+        mic_poll_interval, should_idle_reclaim, studio_attributes, studio_attributes_for,
     };
     use nsh_core::desktop::{Backdrop, TitleBarStyle};
+
+    #[test]
+    fn captions_running_covers_preparing_and_mic_only() {
+        assert!(is_captions_running(Some((Page::Captions, Activity::Preparing))));
+        assert!(is_captions_running(Some((Page::Captions, Activity::Mic))));
+        assert!(!is_captions_running(Some((Page::Captions, Activity::File))));
+        assert!(!is_captions_running(Some((Page::Dictation, Activity::Mic))));
+        assert!(!is_captions_running(None));
+    }
 
     #[test]
     fn mic_poll_interval_backs_off_when_backgrounded() {

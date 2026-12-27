@@ -484,6 +484,7 @@ impl Preferences {
                         m.category == "realtime"
                             || selected_id
                                 == Some(format!("custom-asr:{}:{}", cp.id, m.id).as_str())
+                            || selected_id == Some(m.id.as_str())
                     });
                 }
             }
@@ -583,9 +584,12 @@ impl Preferences {
                     )
                 })
                 .or_else(|| {
-                    self.custom_asr_choices(usage)
-                        .into_iter()
-                        .find(|c| c.id == *id)
+                    let mut custom = self.custom_asr_choices(usage);
+                    let idx = custom
+                        .iter()
+                        .position(|c| c.id == *id)
+                        .or_else(|| custom.iter().position(|c| c.model == *id))?;
+                    Some(custom.swap_remove(idx))
                 })
                 .or_else(|| self.plugin_choices(Some(usage)).find(|m| m.id == *id))
                 .map(Some)
@@ -846,6 +850,7 @@ fn acp_profile_to_host(wire: wire::AcpWireProfile) -> host::AcpProfile {
         keep_loaded: wire.keep_loaded,
         command: wire.command,
         args: wire.args,
+        acp_snapshot: wire.acp_snapshot,
     }
 }
 
@@ -936,10 +941,16 @@ fn load_customization_provider_config(
     provider: &str,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut cfg = serde_json::Map::new();
-    let prefs = nsh_core::element::data_dir()
-        .map(|d| d.join("storage.json"))
-        .and_then(|p| crate::settings::inspect_storage_preferences(&p).ok().flatten())
-        .or_else(crate::settings::persisted_for_preview);
+    let prefs = if let Some(dir) = crate::identity::cli_or_env_data_dir() {
+        crate::settings::inspect_storage_preferences(&dir.join("storage.json"))
+            .ok()
+            .flatten()
+    } else {
+        nsh_core::element::data_dir()
+            .map(|d| d.join("storage.json"))
+            .and_then(|p| crate::settings::inspect_storage_preferences(&p).ok().flatten())
+            .or_else(crate::settings::persisted_for_preview)
+    };
     let Some(prefs) = prefs else {
         return cfg;
     };
@@ -1828,24 +1839,6 @@ pub(crate) fn updater_download(
     })
 }
 
-pub(crate) fn updater_install(
-    updates_dir: PathBuf,
-    filename: String,
-    size_bytes: u64,
-    sha256: String,
-) -> Result<(), String> {
-    ensure_host_ready();
-    crate::settings_ext::validate_update_install(
-        crate::identity::PRODUCT_ID,
-        &updates_dir,
-        &filename,
-        size_bytes,
-        &sha256,
-    )?;
-    let policy = host::UpdatePolicy::for_product(crate::identity::PRODUCT_ID)?;
-    host::updater_install(&policy, &updates_dir, &filename, size_bytes, &sha256)
-}
-
 pub(crate) struct BrowserLoginHandle {
     pub(crate) plugin_id: String,
     pub(crate) digest: String,
@@ -2333,6 +2326,8 @@ enum Input {
         live: Option<LiveStream>,
         req: Request,
         preroll: std::collections::VecDeque<Vec<f32>>,
+        preroll_samples: usize,
+        preroll_has_voice: bool,
         reconnect_attempts: u32,
         connected_since: Option<Instant>,
         is_captions: bool,
@@ -2344,9 +2339,51 @@ enum Input {
     ),
     DirectFile(Request),
 }
-const MAX_PREROLL_CHUNKS: usize = 240;
+const MAX_PREROLL_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 300 / 1000;
 const MAX_RECONNECT_ATTEMPTS: u32 = 6;
 const RECONNECT_STABLE_RESET_SECS: u64 = 30;
+
+fn push_preroll(
+    preroll: &mut std::collections::VecDeque<Vec<f32>>,
+    preroll_samples: &mut usize,
+    pcm: &[f32],
+) {
+    if pcm.is_empty() {
+        return;
+    }
+    if pcm.len() >= MAX_PREROLL_SAMPLES {
+        preroll.clear();
+        preroll.push_back(pcm[pcm.len() - MAX_PREROLL_SAMPLES..].to_vec());
+        *preroll_samples = MAX_PREROLL_SAMPLES;
+        return;
+    }
+    preroll.push_back(pcm.to_vec());
+    *preroll_samples += pcm.len();
+    while *preroll_samples > MAX_PREROLL_SAMPLES {
+        let excess = *preroll_samples - MAX_PREROLL_SAMPLES;
+        let Some(front) = preroll.front_mut() else {
+            *preroll_samples = 0;
+            break;
+        };
+        if front.len() <= excess {
+            *preroll_samples -= front.len();
+            preroll.pop_front();
+        } else {
+            front.drain(..excess);
+            *preroll_samples -= excess;
+        }
+    }
+}
+
+fn clear_preroll(
+    preroll: &mut std::collections::VecDeque<Vec<f32>>,
+    preroll_samples: &mut usize,
+    preroll_has_voice: &mut bool,
+) {
+    preroll.clear();
+    *preroll_samples = 0;
+    *preroll_has_voice = false;
+}
 
 struct SilenceGate {
     threshold: f32,
@@ -2580,24 +2617,40 @@ impl Session {
                 live: None,
                 req,
                 preroll: std::collections::VecDeque::new(),
+                preroll_samples: 0,
+                preroll_has_voice: false,
                 reconnect_attempts: 0,
                 connected_since: None,
                 is_captions: job.page == Page::Captions,
             }
         } else {
-            let live = LiveStream::start_ready(
+            let is_captions = job.page == Page::Captions;
+            let live = match LiveStream::start_ready(
                 req.clone(),
                 &cancel,
-                Some(&job.stop.capture),
+                is_captions.then_some(&job.stop.capture),
                 Duration::from_secs(25),
-            )?;
+            ) {
+                Ok(live) => Some(live),
+                Err(_)
+                    if is_captions
+                        && job.stop.requested()
+                        && !cancel.load(Ordering::Acquire) =>
+                {
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+            let connected_since = live.as_ref().map(|_| Instant::now());
             Input::Live {
-                live: Some(live),
+                live,
                 req,
                 preroll: std::collections::VecDeque::new(),
+                preroll_samples: 0,
+                preroll_has_voice: false,
                 reconnect_attempts: 0,
-                connected_since: Some(Instant::now()),
-                is_captions: job.page == Page::Captions,
+                connected_since,
+                is_captions,
             }
         };
         Ok(Self {
@@ -2631,6 +2684,7 @@ impl Session {
         live: &mut Option<LiveStream>,
         req: &Request,
         preroll: &mut std::collections::VecDeque<Vec<f32>>,
+        preroll_samples: &mut usize,
         reconnect_attempts: &mut u32,
         connected_since: &mut Option<Instant>,
         silence: Option<&mut SilenceGate>,
@@ -2664,7 +2718,7 @@ impl Session {
                     Err("已取消识别".into())
                 };
             }
-            match Self::connect_live_with_stop(req, cancel, Some(stop), preroll) {
+            match Self::connect_live_with_stop(req, cancel, Some(stop), preroll, preroll_samples) {
                 Ok(reconnected) => {
                     if let Some(chunk) = resend_pcm
                         && !chunk.is_empty()
@@ -2703,11 +2757,14 @@ impl Session {
         cancel: &Arc<crate::cancellation::CancellationFlag>,
         stop: Option<&AtomicBool>,
         preroll: &mut std::collections::VecDeque<Vec<f32>>,
+        preroll_samples: &mut usize,
     ) -> Result<LiveStream, String> {
         let live = LiveStream::start_ready(req.clone(), cancel, stop, Duration::from_secs(25))?;
         while let Some(chunk) = preroll.pop_front() {
+            *preroll_samples = preroll_samples.saturating_sub(chunk.len());
             live.audio(&chunk)?;
         }
+        *preroll_samples = 0;
         Ok(live)
     }
 
@@ -2752,6 +2809,8 @@ impl Session {
                 live,
                 req,
                 preroll,
+                preroll_samples,
+                preroll_has_voice,
                 reconnect_attempts,
                 connected_since,
                 is_captions,
@@ -2793,7 +2852,7 @@ impl Session {
                                 }
                                 *live = None;
                                 *connected_since = None;
-                                preroll.clear();
+                                clear_preroll(preroll, preroll_samples, preroll_has_voice);
                                 gate.reset_silence();
                                 self.waiting_reported = true;
                                 out.waiting_for_voice = Some(true);
@@ -2803,6 +2862,7 @@ impl Session {
                                 live,
                                 req,
                                 preroll,
+                                preroll_samples,
                                 reconnect_attempts,
                                 connected_since,
                                 self.silence.as_mut(),
@@ -2831,7 +2891,7 @@ impl Session {
                             );
                         }
                         *connected_since = None;
-                        preroll.clear();
+                        clear_preroll(preroll, preroll_samples, preroll_has_voice);
                         if let Some(gate) = self.silence.as_mut() {
                             gate.reset_silence();
                         }
@@ -2850,7 +2910,7 @@ impl Session {
                                 }
                                 *live = None;
                                 *connected_since = None;
-                                preroll.clear();
+                                clear_preroll(preroll, preroll_samples, preroll_has_voice);
                                 gate.reset_silence();
                                 self.waiting_reported = true;
                                 out.waiting_for_voice = Some(true);
@@ -2860,6 +2920,7 @@ impl Session {
                                 live,
                                 req,
                                 preroll,
+                                preroll_samples,
                                 reconnect_attempts,
                                 connected_since,
                                 self.silence.as_mut(),
@@ -2874,41 +2935,95 @@ impl Session {
                         return Err(err);
                     }
                 } else {
-                    if stop.load(Ordering::Acquire) {
+                    let stopping = stop.load(Ordering::Acquire);
+                    if *is_captions && stopping {
                         return Ok(out);
                     }
-                    if !self.waiting_reported && self.silence.is_some() {
+                    if !self.waiting_reported && self.silence.is_some() && !stopping {
                         self.waiting_reported = true;
                         out.waiting_for_voice = Some(true);
                     }
                     if !pcm.is_empty() {
-                        preroll.push_back(pcm.to_vec());
-                        while preroll.len() > MAX_PREROLL_CHUNKS {
-                            preroll.pop_front();
-                        }
+                        push_preroll(preroll, preroll_samples, pcm);
                     }
                     let voice = self
                         .silence
                         .as_mut()
                         .is_none_or(|gate| gate.is_voice(pcm));
                     if voice {
-                        match Self::connect_live_with_stop(req, &self.cancel, Some(stop), preroll) {
-                            Ok(connected) => {
-                                *live = Some(connected);
-                                *connected_since = Some(Instant::now());
-                                if let Some(gate) = self.silence.as_mut() {
-                                    gate.reset_silence();
-                                }
-                                if self.waiting_reported {
-                                    self.waiting_reported = false;
-                                    out.waiting_for_voice = Some(false);
-                                }
-                            }
-                            Err(_) if stop.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire) => {
-                                return Ok(out);
-                            }
-                            Err(err) => return Err(err),
+                        *preroll_has_voice = true;
+                    }
+                    if stopping {
+                        // 仅在无有效语音或预缓冲为空时跳过建连；已缓存语音时完成最后一次建连送完再 finish()。
+                        if preroll.is_empty() || (!voice && !*preroll_has_voice) {
+                            return Ok(out);
                         }
+                    } else if !voice {
+                        return Ok(out);
+                    }
+                    // 短句听写建连仅受 cancel 与超时约束以防松键吞字；实时字幕传入 Some(stop) 允许建连期秒停。
+                    let connected = if *is_captions {
+                        match Self::connect_live_with_stop(
+                            req,
+                            &self.cancel,
+                            Some(stop),
+                            preroll,
+                            preroll_samples,
+                        ) {
+                            Ok(conn) => Ok(conn),
+                            Err(err) => {
+                                if stop.load(Ordering::Acquire)
+                                    && !self.cancel.load(Ordering::Acquire)
+                                {
+                                    return Ok(out);
+                                }
+                                if self.cancel.load(Ordering::Acquire) {
+                                    Err(err)
+                                } else {
+                                    Self::reconnect_live(
+                                        live,
+                                        req,
+                                        preroll,
+                                        preroll_samples,
+                                        reconnect_attempts,
+                                        connected_since,
+                                        self.silence.as_mut(),
+                                        &self.cancel,
+                                        stop,
+                                        self.status_tx.as_ref(),
+                                        None,
+                                        err,
+                                    )?;
+                                    if live.is_some() {
+                                        *preroll_has_voice = false;
+                                        if self.waiting_reported {
+                                            self.waiting_reported = false;
+                                            out.waiting_for_voice = Some(false);
+                                        }
+                                    }
+                                    return Ok(out);
+                                }
+                            }
+                        }
+                    } else {
+                        Self::connect_live_with_stop(
+                            req,
+                            &self.cancel,
+                            None,
+                            preroll,
+                            preroll_samples,
+                        )
+                    };
+                    let connected = connected?;
+                    *live = Some(connected);
+                    *connected_since = Some(Instant::now());
+                    *preroll_has_voice = false;
+                    if let Some(gate) = self.silence.as_mut() {
+                        gate.reset_silence();
+                    }
+                    if self.waiting_reported {
+                        self.waiting_reported = false;
+                        out.waiting_for_voice = Some(false);
                     }
                 }
             }
@@ -3984,5 +4099,150 @@ mod tests {
         assert!(!alive.load(Ordering::Acquire));
         assert!(!OPEN_LOGIN_PLUGINS.lock().unwrap().contains(&plugin_id));
         assert_eq!(called.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn push_preroll_caps_buffer_to_300ms_by_sample_count() {
+        let mut preroll = std::collections::VecDeque::new();
+        let mut samples = 0usize;
+        for _ in 0..10 {
+            push_preroll(&mut preroll, &mut samples, &vec![0.25; 1000]);
+        }
+        assert_eq!(samples, MAX_PREROLL_SAMPLES);
+        assert_eq!(
+            preroll.iter().map(Vec::len).sum::<usize>(),
+            MAX_PREROLL_SAMPLES
+        );
+        push_preroll(
+            &mut preroll,
+            &mut samples,
+            &vec![0.5; MAX_PREROLL_SAMPLES + 500],
+        );
+        assert_eq!(samples, MAX_PREROLL_SAMPLES);
+        assert_eq!(preroll.len(), 1);
+        assert_eq!(preroll[0].len(), MAX_PREROLL_SAMPLES);
+    }
+
+    #[test]
+    fn online_asr_falls_back_from_bare_model_id_to_custom_provider_instance() {
+        let bare = models()
+            .find(|m| m.provider_id == "bailian" && scene_matches(&m.scenes, Recognition::Dictation))
+            .expect("bailian dictation model exists");
+        let mut p = Preferences::default();
+        p.execution = ExecutionMode::Cloud;
+        p.asr_keys.clear();
+        let custom_id = "llm-bailian-custom-fallback".to_owned();
+        p.custom_providers.push(crate::application::CustomProvider {
+            id: custom_id.clone(),
+            kind: "llm:bailian".into(),
+            display_name: "自定义百炼".into(),
+            endpoint: String::new(),
+            keep_loaded: false,
+            command: String::new(),
+            args: Vec::new(),
+            acp: None,
+        });
+        p.asr_keys.insert(custom_id.clone());
+        p.selection
+            .online_asr
+            .insert(Recognition::Dictation, bare.id.clone());
+
+        let choice = p
+            .online_asr(Recognition::Dictation)
+            .expect("bare ID should fall back to custom ASR provider")
+            .expect("choice expected");
+        assert_eq!(choice.id, format!("custom-asr:{custom_id}:{}", bare.id));
+        assert_eq!(choice.model, bare.id);
+        assert_eq!(choice.config_provider.as_deref(), Some(custom_id.as_str()));
+    }
+
+    #[test]
+    fn online_asr_does_not_blindly_switch_hidden_or_incompatible_model_by_provider() {
+        let mut p = Preferences::default();
+        p.execution = ExecutionMode::Cloud;
+        p.asr_keys.clear();
+        let custom_id = "llm-bailian-custom-no-blind-fallback".to_owned();
+        p.custom_providers.push(crate::application::CustomProvider {
+            id: custom_id.clone(),
+            kind: "llm:bailian".into(),
+            display_name: "自定义百炼".into(),
+            endpoint: String::new(),
+            keep_loaded: false,
+            command: String::new(),
+            args: Vec::new(),
+            acp: None,
+        });
+        p.asr_keys.insert(custom_id.clone());
+
+        // 1) 同供应商隐藏模型不得静默回退到该供应商的其他可见付费模型。
+        let hidden = models()
+            .find(|m| {
+                m.provider_id == "bailian"
+                    && m.shown_by_default == Some(false)
+                    && scene_matches(&m.scenes, Recognition::Dictation)
+            })
+            .expect("hidden bailian dictation model exists");
+        assert!(!p.custom_asr_choices(Recognition::Dictation).is_empty());
+        p.selection
+            .online_asr
+            .insert(Recognition::Dictation, hidden.id.clone());
+        assert!(p.online_asr(Recognition::Dictation).is_err());
+
+        // 2) 不支持实时字幕的文件模型不得静默切换为同供应商的其他实时字幕模型。
+        let incompatible = models()
+            .find(|m| m.provider_id == "bailian" && !scene_matches(&m.scenes, Recognition::Captions))
+            .expect("bailian file-only model exists");
+        assert!(!p.custom_asr_choices(Recognition::Captions).is_empty());
+        p.selection
+            .online_asr
+            .insert(Recognition::Captions, incompatible.id.clone());
+        assert!(p.online_asr(Recognition::Captions).is_err());
+    }
+
+    #[test]
+    fn captions_accept_skips_lazy_connect_when_stopping() {
+        let req = Request {
+            interpret: None,
+            extension: None,
+            translation: None,
+            model: "qwen-audio-3.1-asr-flash-streaming".into(),
+            provider: "bailian".into(),
+            key: wire::SecretString::new(String::new()),
+            extra_secrets: Default::default(),
+            browser_session: None,
+            provider_config: Default::default(),
+            audio: None,
+            weighted_terms: Vec::new(),
+            context: String::new(),
+            bailian: Default::default(),
+            bailian_vocab_ids: Default::default(),
+            language_hints: None,
+            diarization_enabled: false,
+            speaker_count: None,
+        };
+        let mut session = Session {
+            input: Input::Live {
+                live: None,
+                req,
+                preroll: std::collections::VecDeque::new(),
+                preroll_samples: 0,
+                preroll_has_voice: true,
+                reconnect_attempts: 0,
+                connected_since: None,
+                is_captions: true,
+            },
+            cancel: Arc::new(crate::cancellation::CancellationFlag::new(false)),
+            start: 0,
+            silence: None,
+            waiting_reported: false,
+            status_tx: None,
+        };
+        let stop = AtomicBool::new(true);
+        let loud = vec![0.5f32; 1600];
+        let out = session
+            .accept(&loud, 100, &stop)
+            .expect("stopping live captions must not initiate a new connection");
+        assert!(out.finals.is_empty());
+        assert!(matches!(session.input, Input::Live { live: None, .. }));
     }
 }

@@ -418,8 +418,9 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
     let mic_perm = crate::onboarding::microphone_permission_status();
     let mic_restricted = mic_perm == crate::onboarding::MicPermission::Restricted;
     let mic_denied = mic_perm == crate::onboarding::MicPermission::Denied;
+    let mic_not_determined = mic_perm == crate::onboarding::MicPermission::NotDetermined;
     let mic_ok = mic.is_ok() && !mic_denied && !mic_restricted;
-    let mic_url = if !mic_ok && !mic_restricted {
+    let mic_url = if (!mic_ok || mic_not_determined) && !mic_restricted {
         Some(if cfg!(windows) {
             "ms-settings:privacy-microphone"
         } else {
@@ -432,11 +433,13 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
     let mut items = vec![
         Check {
             title: "麦克风",
-            ok: mic_ok,
+            ok: mic_ok && !mic_not_determined,
             detail: if mic_restricted {
                 "麦克风被这台电脑的管理策略禁用".into()
             } else if mic_denied {
                 "系统麦克风权限未开启，请在系统隐私设置中允许桌面应用访问麦克风。".into()
+            } else if mic_not_determined {
+                "尚未授予系统麦克风权限，首次开始听写时将弹出授权提示，或可前往系统设置开启。".into()
             } else {
                 match mic {
                     Ok(()) => {
@@ -651,11 +654,10 @@ pub fn readiness(s: Studio) -> View {
         .when_some(model_action, |v, (label, tab, custom)| {
             v.child(
                 secondary(label, move || {
-                    if let Some(ref cid) = custom {
-                        s.active_custom_provider.set(Some(cid.clone()));
+                    if s.try_go(Page::Models) {
+                        s.active_custom_provider.set(custom.clone());
+                        s.tab.set(tab);
                     }
-                    s.page.set(Page::Models);
-                    s.tab.set(tab);
                 })
                 .h(px(26.)),
             )

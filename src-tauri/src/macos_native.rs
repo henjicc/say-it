@@ -93,6 +93,12 @@ pub(crate) struct MacAccessibilityContext {
     pub(crate) caret_context: Option<String>,
     #[serde(default)]
     pub(crate) visible_text: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) truncated: bool,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) selection_truncated: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -262,6 +268,7 @@ unsafe extern "C" {
         error: *mut *mut c_char,
     ) -> bool;
     fn sayit_macos_frontmost_window_json(error: *mut *mut c_char) -> *mut c_char;
+    fn sayit_macos_top_external_window_json(error: *mut *mut c_char) -> *mut c_char;
     fn sayit_macos_input_state(output: *mut NativeInputState) -> bool;
     fn sayit_macos_window_at_point_json(x: f64, y: f64, error: *mut *mut c_char) -> *mut c_char;
     fn sayit_macos_activate_application(process_id: u32, error: *mut *mut c_char) -> bool;
@@ -515,6 +522,15 @@ pub(crate) fn frontmost_window() -> Result<MacWindowInfo, String> {
     let value = unsafe { sayit_macos_frontmost_window_json(&mut error) };
     let json = unsafe { native_result(value, error)? };
     serde_json::from_str(&json).map_err(|error| format!("解析 macOS 前台窗口失败：{error}"))
+}
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+pub(crate) fn top_external_window() -> Result<MacWindowInfo, String> {
+    let mut error = ptr::null_mut();
+    let value = unsafe { sayit_macos_top_external_window_json(&mut error) };
+    let json = unsafe { native_result(value, error)? };
+    serde_json::from_str(&json).map_err(|error| format!("解析 macOS 顶层外部窗口失败：{error}"))
 }
 
 pub(crate) fn input_state() -> Option<MacInputState> {
@@ -1547,6 +1563,15 @@ mod tests {
             context.selection_bounds.as_ref().map(|value| value.x),
             Some(12.5)
         );
+        assert!(!context.truncated);
+        assert!(!context.selection_truncated);
+
+        let truncated = parse_accessibility_context(
+            r#"{"selectedText":"选区","truncated":true,"selectionTruncated":true}"#,
+        )
+        .unwrap();
+        assert!(truncated.truncated);
+        assert!(truncated.selection_truncated);
 
         let secure = parse_accessibility_context(r#"{"secure":true}"#).unwrap();
         assert!(secure.secure);

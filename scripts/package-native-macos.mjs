@@ -36,7 +36,29 @@ export const MAC_REQUIRED_FRAMEWORKS = Object.freeze([
 
 export const MAC_REQUIRED_RESOURCES = Object.freeze([
   "Contents/Resources/icon.icns",
+  "Contents/Resources/nsh/app.json",
 ]);
+
+/**
+ * 生成 `Contents/Resources/nsh/app.json`，供 `nsh-macos-app` 启动时读取正式产品身份
+ * （菜单栏标题、日志与数据目录），避免缺失时退化为默认 `"nsh"` / `"com.longbridge.nsh.host"`。
+ */
+export function buildMacNshAppJson({
+  id = MAC_BUNDLE_IDENTIFIER,
+  name = "说吧!",
+  version = null,
+} = {}) {
+  const normalizedId = String(id ?? "").trim();
+  const normalizedName = String(name ?? "").trim();
+  if (!normalizedId) throw new Error("生成 nsh/app.json 缺少 id");
+  if (!normalizedName) throw new Error("生成 nsh/app.json 缺少 name");
+  const payload = {
+    id: normalizedId,
+    name: normalizedName,
+    ...(version && String(version).trim() ? { version: String(version).trim() } : {}),
+  };
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
 
 export const MAC_FORBIDDEN_FILES = Object.freeze(["sayit-sdk", "sayit-sdk.exe"]);
 export const SAYIT_MCP_TAURI_CONFIG = JSON.stringify({
@@ -307,6 +329,9 @@ export function collectMacStagePlan({
   runtimeLibDirs = null,
   iconPath = path.join(repoRoot, "src-tauri/icons/icon.icns"),
   resourcesDir = path.join(repoRoot, "src-tauri/resources"),
+  bundleIdentifier = MAC_BUNDLE_IDENTIFIER,
+  displayName = "说吧!",
+  version = null,
   extraEntries = [],
 } = {}) {
   const files = [];
@@ -349,6 +374,16 @@ export function collectMacStagePlan({
       executable: false,
     });
   }
+
+  files.push({
+    destRel: "Contents/Resources/nsh/app.json",
+    content: buildMacNshAppJson({
+      id: bundleIdentifier,
+      name: displayName,
+      version,
+    }),
+    executable: false,
+  });
 
   if (resourcesDir && existsSync(path.join(resourcesDir, "licenses"))) {
     collectFilesRecursive(
@@ -459,9 +494,15 @@ function buildMacArtifacts(buildEnv) {
 }
 
 function normalizeMachORpaths(appPath) {
-  const mainBinary = path.join(appPath, "Contents/MacOS/SayIt");
+  const macOsDir = path.join(appPath, "Contents/MacOS");
+  const mainBinary = path.join(macOsDir, "SayIt");
   const frameworksDir = path.join(appPath, "Contents/Frameworks");
-  const dylibNames = MAC_REQUIRED_FRAMEWORKS.map((rel) => path.posix.basename(rel));
+  const dylibNames = Array.from(
+    new Set([
+      ...MAC_REQUIRED_FRAMEWORKS.map((rel) => path.posix.basename(rel)),
+      ...readdirSync(frameworksDir).filter((name) => name.endsWith(".dylib")),
+    ]),
+  ).sort();
 
   const ensureFrameworksRpath = (binaryPath) => {
     const loadCommands = runChecked("/usr/bin/otool", ["-l", binaryPath], `读取 ${path.basename(binaryPath)} rpath`);
@@ -498,12 +539,15 @@ function normalizeMachORpaths(appPath) {
     return usesFramework;
   };
 
-  ensureFrameworksRpath(mainBinary);
-  rewriteRefs(mainBinary);
-
-  const mcpBinary = path.join(appPath, "Contents/MacOS/sayit-mcp");
-  if (rewriteRefs(mcpBinary)) {
-    ensureFrameworksRpath(mcpBinary);
+  for (const entry of readdirSync(macOsDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  )) {
+    if (!entry.isFile()) continue;
+    const binaryPath = path.join(macOsDir, entry.name);
+    const usesFramework = rewriteRefs(binaryPath);
+    if (binaryPath === mainBinary || usesFramework) {
+      ensureFrameworksRpath(binaryPath);
+    }
   }
 
   for (const libName of dylibNames) {
@@ -646,6 +690,9 @@ function main() {
     nativeBinaryPath: built.nativeBinaryPath,
     mcpBinaryPath: built.mcpBinaryPath,
     runtimeLibDirs,
+    bundleIdentifier,
+    displayName: productName,
+    version,
   });
 
   const appRootDir = path.resolve(
@@ -660,7 +707,11 @@ function main() {
   for (const file of plan.files) {
     const dest = path.join(appPath, file.destRel);
     mkdirSync(path.dirname(dest), { recursive: true });
-    copyFileSync(file.src, dest);
+    if (typeof file.content === "string") {
+      writeFileSync(dest, file.content, "utf8");
+    } else {
+      copyFileSync(file.src, dest);
+    }
     if (file.executable) {
       chmodSync(dest, 0o755);
     }

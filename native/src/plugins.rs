@@ -4,7 +4,10 @@ use crate::engine::cloud::{
     wire::{Connector, Inspection, PackageResult, Packages},
 };
 use nsh_core::file_dialog::{FileFilter, OpenDialog};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::mpsc;
 
 #[path = "../../src-tauri/src/application/model_version.rs"]
@@ -313,6 +316,10 @@ fn ensure_online_plugin_action_allowed(s: Studio, action: &str) -> Result<(), St
     Ok(())
 }
 
+fn is_silent_refresh_exempt_action(action: &str) -> bool {
+    matches!(action, "clearSession" | "clear-session" | "diagnose")
+}
+
 fn build_action_op_from_prefs(
     p: &crate::application::Preferences,
     preview: bool,
@@ -352,9 +359,7 @@ fn build_action_op_from_prefs(
             }
         }
         if ext.browser_session {
-            if ext.browser_auto_sync
-                && !matches!(action.as_str(), "clearSession" | "clear-session")
-            {
+            if ext.browser_auto_sync && !is_silent_refresh_exempt_action(&action) {
                 let fresh = cloud::refresh_browser_session_silent(
                     &ext.id,
                     &ext.digest,
@@ -424,6 +429,9 @@ pub struct Manager {
     cancel: Stored<Arc<crate::cancellation::CancellationFlag>>,
     pending: Stored<Option<Pending>>,
     pending_inspect: Stored<std::collections::VecDeque<PathBuf>>,
+    inspecting_path: Stored<Option<PathBuf>>,
+    preview_path: Stored<Option<PathBuf>>,
+    pending_routes_backfilled: Stored<bool>,
     pending_official: Stored<std::collections::VecDeque<(String, String)>>,
     login_session: Stored<Arc<std::sync::Mutex<Option<Arc<cloud::BrowserLoginHandle>>>>>,
     login_gen: Stored<u64>,
@@ -458,6 +466,9 @@ impl Manager {
             cancel: stored(Arc::default()),
             pending: stored(None),
             pending_inspect: stored(std::collections::VecDeque::new()),
+            inspecting_path: stored(None),
+            preview_path: stored(None),
+            pending_routes_backfilled: stored(false),
             pending_official: stored(std::collections::VecDeque::new()),
             login_session: stored(login),
             login_gen: stored(0),
@@ -761,7 +772,7 @@ impl Manager {
         }
         if ext.browser_session
             && ext.browser_auto_sync
-            && !matches!(action.as_str(), "clearSession" | "clear-session")
+            && !is_silent_refresh_exempt_action(&action)
         {
             if self.busy.get_untracked() {
                 return;
@@ -898,18 +909,26 @@ impl Manager {
 
     pub fn clear_pending(self) {
         self.pending.replace(None);
+        self.preview_path.replace(None);
     }
 
     pub(crate) fn enqueue_inspect(self, s: Studio, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
+        let active_inspect = self.inspecting_path.with(|p| p.clone());
+        let active_preview = if s.modal.get_untracked() == Some(DIALOG) {
+            self.preview_path.with(|p| p.clone())
+        } else {
+            None
+        };
         self.pending_inspect.with(|q| {
-            for p in paths {
-                if !q.contains(&p) {
-                    q.push_back(p);
-                }
-            }
+            collect_unique_inspect_paths(
+                paths,
+                active_inspect.as_deref(),
+                active_preview.as_deref(),
+                q,
+            );
         });
         self.pump_inspect(s);
     }
@@ -982,6 +1001,9 @@ impl Manager {
         });
         effect(move || {
             let modal_closed = s.modal.get().is_none();
+            if modal_closed {
+                self.preview_path.replace(None);
+            }
             let idle = !self.busy.get();
             if modal_closed && idle {
                 self.pump_inspect(s);
@@ -991,6 +1013,7 @@ impl Manager {
         spawn(async move {
             while let Some(op) = rx.recv().await {
                 self.handle(s, op).await;
+                self.inspecting_path.replace(None);
                 self.busy.set(false);
                 self.active.set(String::new());
                 self.status.set("");
@@ -1188,6 +1211,8 @@ impl Manager {
                         }
                     }
 
+                    let backfill_pending_routes =
+                        is_scan_op && !self.pending_routes_backfilled.replace(true);
                     if is_scan_op {
                         s.prefs.update(|p| {
                             apply_installed_extensions(
@@ -1197,6 +1222,9 @@ impl Manager {
                                 &discovered_keys,
                                 true,
                             );
+                            if backfill_pending_routes {
+                                let _ = crate::formal_migration::apply_pending_plugin_routes(p);
+                            }
                         });
                     } else {
                         s.update_models(|p| {
@@ -1208,6 +1236,11 @@ impl Manager {
                                 false,
                             );
                         });
+                    }
+                } else if is_scan_op && !self.pending_routes_backfilled.replace(true) {
+                    let mut candidate = s.prefs.get_untracked();
+                    if crate::formal_migration::apply_pending_plugin_routes(&mut candidate) {
+                        s.prefs.set(candidate);
                     }
                 }
                 let newly_installed_interpret = is_install_op
@@ -1309,7 +1342,11 @@ impl Manager {
             }) => {
                 if let Some(file) = file {
                     if s.modal.get_untracked().is_some() {
-                        self.pending_inspect.with(|q| q.push_front(file));
+                        self.pending_inspect.with(|q| {
+                            if !q.iter().any(|existing| same_inspect_path(existing, &file)) {
+                                q.push_front(file);
+                            }
+                        });
                     } else if !has_embedded_weights && official_signed {
                         match crate::packs::Pack::from_official_manifest(
                             &id,
@@ -1331,6 +1368,7 @@ impl Manager {
                                 {
                                     s.message.set(format!("{} 已安装", manifest.name))
                                 } else {
+                                    self.preview_path.replace(Some(file));
                                     self.open(
                                         s,
                                         Pending::Model(crate::packs::VerifiedOfficialPack::Known {
@@ -1342,6 +1380,7 @@ impl Manager {
                                 }
                             }
                             Ok(extra @ crate::packs::VerifiedOfficialPack::Extra { .. }) => {
+                                self.preview_path.replace(Some(file));
                                 self.open(s, Pending::Model(extra))
                             }
                             Err(e) => {
@@ -1350,6 +1389,7 @@ impl Manager {
                             }
                         }
                     } else {
+                        self.preview_path.replace(Some(file.clone()));
                         self.open(
                             s,
                             Pending::LocalModelPack {
@@ -1377,10 +1417,14 @@ impl Manager {
                 missing_download,
                 manifest_json,
             }) => {
+                let prefs = s.prefs.get_untracked();
+                if let Some(root) = crate::settings_ext::cached_effective_data_dir() {
+                    crate::packs::clear_pack_corrupt_marks(&root, &prefs, &id, &version);
+                }
                 s.data_root_rev.update(|v| *v = v.wrapping_add(1));
                 s.downloads.refresh_extra_installed();
-                let prefs = s.prefs.get_untracked();
                 s.installed.set(engine::Models::detect(&prefs));
+                crate::engine::residency::wake();
                 let display = if name.trim().is_empty() { id.as_str() } else { name.as_str() };
                 if missing_download
                     && let Some(raw) = manifest_json.as_deref()
@@ -1414,8 +1458,13 @@ impl Manager {
             Ok(PackageResult::Preview(info)) => {
                 if let Some(file) = file {
                     if s.modal.get_untracked().is_some() {
-                        self.pending_inspect.with(|q| q.push_front(file));
+                        self.pending_inspect.with(|q| {
+                            if !q.iter().any(|existing| same_inspect_path(existing, &file)) {
+                                q.push_front(file);
+                            }
+                        });
                     } else {
+                        self.preview_path.replace(Some(file.clone()));
                         self.open(s, Pending::Install(file, info));
                     }
                 }
@@ -1468,8 +1517,16 @@ impl Manager {
         if self.busy.get_untracked() {
             return false;
         }
+        let inspecting = match &op {
+            sayit_sdk_host::host::PackageOp::Inspect(path) => Some(path.clone()),
+            _ => None,
+        };
         self.busy.set(true);
+        if let Some(path) = inspecting {
+            self.inspecting_path.replace(Some(path));
+        }
         if self.tx.with(|tx| tx.send(op)).is_err() {
+            self.inspecting_path.replace(None);
             self.busy.set(false);
             self.errors.set(vec!["插件管理已停止".into()]);
             return false;
@@ -1491,16 +1548,50 @@ impl Manager {
     }
 }
 
+fn normalize_inspect_path(path: &Path) -> PathBuf {
+    let base = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cleaned = crate::settings_ext::strip_verbatim(base);
+    #[cfg(windows)]
+    {
+        PathBuf::from(cleaned.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        cleaned
+    }
+}
+
+fn same_inspect_path(a: &Path, b: &Path) -> bool {
+    normalize_inspect_path(a) == normalize_inspect_path(b)
+}
+
+fn collect_unique_inspect_paths(
+    incoming: Vec<PathBuf>,
+    active_inspect: Option<&Path>,
+    active_preview: Option<&Path>,
+    queued: &mut std::collections::VecDeque<PathBuf>,
+) {
+    for p in incoming {
+        if active_inspect.is_some_and(|cur| same_inspect_path(cur, &p))
+            || active_preview.is_some_and(|cur| same_inspect_path(cur, &p))
+            || queued.iter().any(|existing| same_inspect_path(existing, &p))
+        {
+            continue;
+        }
+        queued.push_back(p);
+    }
+}
+
 pub fn install_package_button(s: Studio, primary: bool) -> View {
     let manager = s.plugins;
-    let disabled = move || manager.busy.get() || s.busy.get().is_some();
+    let disabled = move || s.busy.get().is_some();
     let install = move || {
         spawn(async move {
             let dialog = OpenDialog::files().filter(FileFilter::new("说吧包", ["sayit"]));
             match pick_paths(dialog).await {
                 Ok(Some(paths)) => {
                     if let Some(file) = paths.into_iter().next() {
-                        manager.dispatch(Packages::Inspect(file))
+                        manager.enqueue_inspect(s, vec![file])
                     }
                 }
                 Ok(None) => {}
@@ -1725,7 +1816,12 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
         )
         .when(installed && plugin.enabled, |v| {
             let Some(ext) = &plugin.extension else {
-                return v.child(line("测试版暂不支持此插件的登录方式", 12., t.muted));
+                let unsupported = if crate::identity::IS_BETA {
+                    "测试版暂不支持此插件的登录方式"
+                } else {
+                    "当前版本暂不支持此插件的登录方式"
+                };
+                return v.child(line(unsupported, 12., t.muted));
             };
             let mut section = v.gap(px(4.));
             let config_key = format!("plugin:{}", ext.id);
@@ -3293,4 +3389,49 @@ pub fn dialog(s: Studio) -> View {
                     button(btn_lbl, true, submit).disabled(disabled).h(px(26.))
                 }))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_queue_dedups_active_preview_and_normalized_paths() {
+        let dir = std::env::temp_dir().join(format!("sayit-inspect-dedup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Demo.sayit");
+        std::fs::write(&file, b"demo").unwrap();
+        let alt = dir.join(".").join("Demo.sayit");
+        let other = dir.join("Other.sayit");
+        std::fs::write(&other, b"other").unwrap();
+
+        let mut queue = std::collections::VecDeque::new();
+        collect_unique_inspect_paths(vec![file.clone(), alt.clone()], None, None, &mut queue);
+        assert_eq!(queue.len(), 1);
+
+        // 正在解析或正在弹窗预览同一文件时，不再重复入队
+        let mut queue_active = std::collections::VecDeque::new();
+        collect_unique_inspect_paths(
+            vec![alt.clone(), other.clone()],
+            Some(&file),
+            None,
+            &mut queue_active,
+        );
+        assert_eq!(queue_active.len(), 1);
+        assert!(same_inspect_path(&queue_active[0], &other));
+
+        let mut queue_preview = std::collections::VecDeque::new();
+        collect_unique_inspect_paths(vec![alt], None, Some(&file), &mut queue_preview);
+        assert!(queue_preview.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnose_action_is_exempt_from_silent_browser_refresh() {
+        assert!(is_silent_refresh_exempt_action("diagnose"));
+        assert!(is_silent_refresh_exempt_action("clearSession"));
+        assert!(is_silent_refresh_exempt_action("clear-session"));
+        assert!(!is_silent_refresh_exempt_action("syncModels"));
+    }
 }

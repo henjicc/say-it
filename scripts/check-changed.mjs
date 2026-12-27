@@ -117,6 +117,31 @@ export function nativeRustModuleFilterForFile(rel, platform = process.platform) 
   };
 }
 
+function isNativeSharedDependency(rel, platform) {
+  if (
+    rel === "src-tauri/src/desktop/system_mute.rs" ||
+    rel.startsWith("src-tauri/crates/sayit-sdk-host/") ||
+    rel.startsWith("src-tauri/crates/overlay-core/")
+  ) {
+    return true;
+  }
+  if (rel.startsWith("src-tauri/src/ocr/")) {
+    if (platform === "win32" && isMacOnlyRust(rel)) return false;
+    if (platform === "darwin" && (isWindowsOnlyRust(rel) || rel === "src-tauri/src/ocr/engine.rs")) {
+      return false;
+    }
+    return true;
+  }
+  if (
+    rel === "src-tauri/src/macos_native.rs" ||
+    rel.startsWith("src-tauri/macos/") ||
+    rel.startsWith("src-tauri/crates/overlay-macos/")
+  ) {
+    return platform === "darwin";
+  }
+  return false;
+}
+
 /**
  * 按改动文件列表规划最小必要检查集合。
  * 原则：未改动的子包、引擎、网站、脚本、生产打包一概不跑。
@@ -290,9 +315,10 @@ export function planChecks(rawFiles, { platform = process.platform, rootDir = pr
     }
   }
 
-  // 7. 原生桌面端（native/ 或 shared/）：仅单文件 native/src/*.rs 改动时收敛到对应模块，否则跑完整 native:test
+  // 7. 原生桌面端（native/、shared/ 或 native/ 共享挂载与依赖的 src-tauri 模块）：
+  //    仅单文件 native/src/*.rs 改动时收敛到对应模块，否则跑完整 native:test
   const nativeFiles = meaningful.filter((rel) => {
-    if (rel.startsWith("shared/")) return true;
+    if (rel.startsWith("shared/") || isNativeSharedDependency(rel, platform)) return true;
     if (!rel.startsWith("native/")) return false;
     if (platform === "win32" && isMacOnlyNativeRust(rel)) return false;
     if (platform === "darwin" && isWindowsOnlyNativeRust(rel)) return false;

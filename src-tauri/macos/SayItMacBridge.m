@@ -22,6 +22,7 @@
 #import <math.h>
 #import <objc/runtime.h>
 #import <sys/sysctl.h>
+#import <unistd.h>
 
 @interface SayItNonactivatingFloatingPanel : NSPanel
 @end
@@ -1252,9 +1253,75 @@ bool sayit_macos_activate_application(uint32_t processId, char **error) {
     }
 }
 
+char *sayit_macos_top_external_window_json(char **error) {
+    @autoreleasepool {
+        CFArrayRef rawWindows = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        NSArray *windows = CFBridgingRelease(rawWindows);
+        pid_t ownPid = getpid();
+        for (NSDictionary *window in windows) {
+            NSNumber *ownerPid = window[(id)kCGWindowOwnerPID];
+            NSNumber *layer = window[(id)kCGWindowLayer];
+            NSNumber *alpha = window[(id)kCGWindowAlpha];
+            NSNumber *windowId = window[(id)kCGWindowNumber];
+            NSDictionary *boundsDict = window[(id)kCGWindowBounds];
+            if (ownerPid == nil || layer == nil || alpha == nil || windowId == nil) continue;
+            pid_t pid = (pid_t)ownerPid.intValue;
+            if (pid <= 0 || pid == ownPid) continue;
+            if (layer.intValue != 0 || alpha.doubleValue <= 0.0 || windowId.unsignedIntValue == 0) continue;
+            CGRect bounds = CGRectZero;
+            if (boundsDict == nil
+                || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+                continue;
+            }
+            if (!isfinite(bounds.size.width) || !isfinite(bounds.size.height)
+                || bounds.size.width < 16.0 || bounds.size.height < 16.0) {
+                continue;
+            }
+            NSRunningApplication *application =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (application == nil || application.activationPolicy != NSApplicationActivationPolicyRegular) {
+                continue;
+            }
+            NSString *processName = application.executableURL.lastPathComponent ?: application.localizedName ?: @"";
+            NSString *appName = application.localizedName ?: processName.stringByDeletingPathExtension;
+            NSString *title = window[(id)kCGWindowName];
+            return SayItCopyJSON(@{
+                @"windowId": windowId,
+                @"processId": @(pid),
+                @"processName": processName,
+                @"appName": appName,
+                @"bundleId": application.bundleIdentifier ?: [NSNull null],
+                @"windowTitle": title ?: [NSNull null],
+            }, error);
+        }
+        SayItSetError(error, @"未找到可见的外部常规窗口");
+        return NULL;
+    }
+}
+
 char *sayit_macos_window_json(uint32_t windowId, uint32_t processId, char **error) {
     @autoreleasepool {
-        NSRunningApplication *application = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)processId];
+        pid_t resolvedPid = (pid_t)processId;
+        if (resolvedPid <= 0 && windowId > 0) {
+            CFArrayRef raw = CGWindowListCopyWindowInfo(
+                kCGWindowListOptionIncludingWindow,
+                (CGWindowID)windowId
+            );
+            NSArray *windows = CFBridgingRelease(raw);
+            NSDictionary *info = windows.firstObject;
+            NSNumber *ownerPid = info[(id)kCGWindowOwnerPID];
+            if (ownerPid != nil && ownerPid.intValue > 0) {
+                resolvedPid = (pid_t)ownerPid.intValue;
+            }
+        }
+        if (resolvedPid <= 0) {
+            SayItSetError(error, @"目标 macOS 窗口已经关闭或不可见");
+            return NULL;
+        }
+        NSRunningApplication *application = [NSRunningApplication runningApplicationWithProcessIdentifier:resolvedPid];
         NSDictionary *window = SayItWindowInfoForApplication(application, (CGWindowID)windowId);
         if (window == nil) {
             SayItSetError(error, @"目标 macOS 窗口已经关闭或不可见");
@@ -2395,7 +2462,13 @@ static char *SayItAccessibilityContextJSON(
 
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    BOOL truncated = NO;
+    BOOL selectionTruncated = NO;
     if (selectedText.length > 0) {
+        if (selectedText.length > limit) {
+            selectionTruncated = YES;
+            truncated = YES;
+        }
         NSString *limited = SayItTruncateAccessibilityText(selectedText, limit);
         result[@"selectedText"] = limited;
         NSString *trimmedKey = [[limited stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
@@ -2407,6 +2480,9 @@ static char *SayItAccessibilityContextJSON(
     }
 
     if (focusedText.length > 0) {
+        if (focusedText.length > limit) {
+            truncated = YES;
+        }
         NSString *limitedFocused = SayItTruncateAccessibilityText(focusedText, limit);
         result[@"focusedText"] = limitedFocused;
         NSString *trimmedKey = [[limitedFocused stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
@@ -2436,12 +2512,18 @@ static char *SayItAccessibilityContextJSON(
                 contextRange = [focusedText rangeOfComposedCharacterSequencesForRange:contextRange];
                 NSString *caretContext = [focusedText substringWithRange:contextRange];
                 if (caretContext.length > 0) {
+                    if (caretContext.length > limit) {
+                        truncated = YES;
+                    }
                     result[@"caretContext"] = SayItTruncateAccessibilityText(caretContext, limit);
                 }
             }
         }
         if (rangeValue != NULL) CFRelease(rangeValue);
     }
+
+    result[@"truncated"] = @(truncated);
+    result[@"selectionTruncated"] = @(selectionTruncated);
 
     if (includeVisibleText && CFAbsoluteTimeGetCurrent() < deadline) {
         NSMutableArray<NSString *> *visibleSegments = [NSMutableArray array];

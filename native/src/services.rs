@@ -14,8 +14,50 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+fn is_fixed_builtin_provider_id(pid: &str) -> bool {
+    engine::cloud::PROVIDERS.iter().any(|(id, _)| *id == pid)
+        || matches!(
+            pid,
+            "llm-bailian"
+                | "llm-volcengine"
+                | "llm-siliconflow"
+                | "llm-openai"
+                | "llm-anthropic"
+                | "llm-kimi"
+                | "llm-ppio"
+                | "llm-open_router"
+        )
+}
+
+fn legacy_promoted_marker(legacy_key: &str) -> String {
+    format!("promoted:v1:{legacy_key}")
+}
+
+fn mark_legacy_aliases_promoted(
+    vault: &LocalCredentialVault,
+    aliases: &[String],
+) -> Result<(), String> {
+    for alias in aliases {
+        vault.write_verified(&legacy_promoted_marker(alias), "1")?;
+    }
+    Ok(())
+}
+
+fn vault_write_with_legacy_promotion(
+    vault: &LocalCredentialVault,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    vault.write_verified(key, value)?;
+    if !value.trim().is_empty() {
+        let aliases = legacy_formal_account_candidates(key);
+        mark_legacy_aliases_promoted(vault, &aliases)?;
+    }
+    Ok(())
+}
+
 /// 将原生凭据键映射到正式版 v2.2.12（及更早 v1）加密凭据库中对应的历史别名键：
-/// - 自定义端点供应商 `provider:{len}:{pid}:{endpoint}` -> `credential:v1:provider:{pid}:apiKey`（仅限非固定官方端点供应商，防止篡改官方地址重定向内置密钥）
+/// - 自定义端点供应商 `provider:{len}:{pid}:{endpoint}` -> `credential:v1:provider:{pid}:apiKey`（仅限非固定内置单例供应商，防止篡改官方地址重定向内置密钥）
 /// - 内置/命名供应商 `credential:v1:provider:{pid}:{field}` -> `provider:{pid}:{field}`
 /// - 插件字段 `credential:v1:plugin:{id}:{digest}:{provider}:{field}` -> `credential:v1:plugin:{id}:{provider}:{field}`
 /// - 插件登录会话 `credential:v1:plugin-session:{id}:{digest}:browserSession` -> `credential:v1:plugin-session:{id}:browserSession`
@@ -34,9 +76,7 @@ pub(crate) fn legacy_formal_account_candidates(key: &str) -> Vec<String> {
             let valid_pid = !pid.trim().is_empty()
                 && !pid.contains(':')
                 && !pid.chars().any(char::is_control);
-            let is_fixed_official = provider_adapter(pid)
-                .and_then(official_llm_endpoint)
-                .is_some();
+            let is_fixed_official = is_fixed_builtin_provider_id(pid);
             if valid_pid && !ep.is_empty() && !is_fixed_official {
                 out.push(format!("credential:v1:provider:{pid}:apiKey"));
                 out.push(format!("provider:{pid}:apiKey"));
@@ -98,13 +138,16 @@ fn vault_get_with_legacy(
     }
     let aliases = legacy_formal_account_candidates(key);
     for alias in &aliases {
+        let marker = legacy_promoted_marker(alias);
+        if vault.get(&marker)?.is_some() {
+            continue;
+        }
         if let Some(val) = vault.get(alias)? {
-            // 一次性将正式版历史未绑定键提升为当前规范主键并清理旧别名，
-            // 防止后续被篡改的插件摘要或被改写的服务地址再次借旧别名读取凭据。
+            // 写新保旧（Copy-on-Read）：复制到当前规范主键的同时保留旧版键，
+            // 确保用户回退旧 WebView 版不会丢失自定义 API Key 或插件登录态；
+            // 同时写入每别名一次性提升标记，防止篡改插件摘要或改写端点后再次从旧别名窃取密钥。
             vault.write_verified(key, &val)?;
-            for legacy in &aliases {
-                vault.delete(legacy)?;
-            }
+            mark_legacy_aliases_promoted(vault, &aliases)?;
             return Ok(Some(val));
         }
     }
@@ -115,6 +158,7 @@ fn vault_delete_with_legacy(vault: &LocalCredentialVault, key: &str) -> Result<(
     vault.delete(key)?;
     for alias in legacy_formal_account_candidates(key) {
         vault.delete(&alias)?;
+        vault.delete(&legacy_promoted_marker(&alias))?;
     }
     Ok(())
 }
@@ -128,8 +172,10 @@ const LEGACY_OBS_PASSWORD_KEYS: [&str; 2] = [
     "provider:obs-websocket:password",
 ];
 
-/// 一次性将正式版未绑定主机/端口的 OBS WebSocket 密码提升至当前 `obs:socket:{host}:{port}` 键并删除旧键，
-/// 既保留升级后的免重填体验，也避免后续切换主机/端口时将旧密码发送到其他服务器。
+const LEGACY_OBS_PROMOTED_MARKER: &str = "obs:socket:legacy-promoted";
+
+/// 将正式版未绑定主机/端口的 OBS WebSocket 密码按写新保旧一次性复制到当前 `obs:socket:{host}:{port}` 键：
+/// 保留旧键以确保回退旧版不丢失 OBS 密码，同时记录一次性提升标记避免切到其他主机时误泄旧密码。
 pub(crate) fn migrate_legacy_obs_password_if_needed(
     dir: &Path,
     socket_key: &str,
@@ -141,18 +187,16 @@ pub(crate) fn migrate_legacy_obs_password_if_needed(
         return Ok(false);
     }
     let vault = LocalCredentialVault::open(dir.to_path_buf())?;
-    if vault.get(socket_key)?.is_some() {
+    if vault.get(socket_key)?.is_some() || vault.get(LEGACY_OBS_PROMOTED_MARKER)?.is_some() {
         return Ok(false);
     }
     for legacy_key in LEGACY_OBS_PASSWORD_KEYS {
         if let Some(val) = vault.get(legacy_key)? {
             if !val.is_empty() {
                 vault.write_verified(socket_key, &val)?;
+                vault.write_verified(LEGACY_OBS_PROMOTED_MARKER, "1")?;
+                return Ok(true);
             }
-            for old in LEGACY_OBS_PASSWORD_KEYS {
-                vault.delete(old)?;
-            }
-            return Ok(!val.is_empty());
         }
     }
     Ok(false)
@@ -183,31 +227,14 @@ pub(crate) fn scan_saved_keys_in_vault(
         if cp.is_acp() {
             continue;
         }
-        let has_key = if cp.kind == "llm:custom" {
-            let norm_ep = endpoint_url(&cp.endpoint).unwrap_or_else(|_| cp.endpoint.clone());
-            let mut hit = if !norm_ep.is_empty() {
-                vault_has_nonempty_key(&vault, &custom_endpoint_account(&cp.id, &norm_ep))?
-            } else {
-                false
-            };
-            if !hit && !cp.endpoint.is_empty() && cp.endpoint != norm_ep {
-                hit = vault_has_nonempty_key(&vault, &custom_endpoint_account(&cp.id, &cp.endpoint))?;
+        let canonical = custom_provider_account(cp);
+        let mut has_key = vault_has_nonempty_key(&vault, &canonical)?;
+        if !has_key && !cp.endpoint.trim().is_empty() {
+            let raw_ep_acc = custom_endpoint_account(&cp.id, cp.endpoint.trim());
+            if raw_ep_acc != canonical {
+                has_key = vault_has_nonempty_key(&vault, &raw_ep_acc)?;
             }
-            if !hit && norm_ep.is_empty() {
-                hit = vault_has_nonempty_key(&vault, &engine::cloud::account(&cp.id))?;
-            }
-            hit
-        } else {
-            let custom_proxy_ep = (!cp.endpoint.trim().is_empty())
-                .then(|| endpoint_url(&cp.endpoint).ok())
-                .flatten()
-                .filter(|ep| official_llm_endpoint(cp.adapter()) != Some(ep.as_str()));
-            if let Some(ep) = custom_proxy_ep {
-                vault_has_nonempty_key(&vault, &custom_endpoint_account(&cp.id, &ep))?
-            } else {
-                vault_has_nonempty_key(&vault, &engine::cloud::account(&cp.id))?
-            }
-        };
+        }
         if has_key {
             found.insert(cp.id.clone());
         }
@@ -254,7 +281,7 @@ pub(crate) fn apply_discovered_saved_keys_initial(
         }
     }
     if changed {
-        p.sync_provider_services_inner(false, p.extensions.is_empty());
+        p.sync_provider_services_preserving_unscanned();
     }
     changed
 }
@@ -302,11 +329,7 @@ pub(crate) fn save_credential(
         if secret.is_empty() {
             vault_delete_with_legacy(vault, key)
         } else {
-            vault.write_verified(key, secret)?;
-            for alias in legacy_formal_account_candidates(key) {
-                vault.delete(&alias)?;
-            }
-            Ok(())
+            vault_write_with_legacy_promotion(vault, key, secret)
         }
     })?;
     Ok(())
@@ -434,6 +457,10 @@ pub(crate) fn provider_adapter(id: &str) -> Option<&str> {
                 "bigmodel",
                 "minimax",
                 "gemini",
+                "bailian",
+                "volcengine",
+                "siliconflow",
+                "groq",
             ]
             .into_iter()
             .find(|prefix| rest == *prefix || rest.starts_with(&format!("{prefix}-")))
@@ -443,6 +470,30 @@ pub(crate) fn provider_adapter(id: &str) -> Option<&str> {
 
 pub(crate) fn custom_endpoint_account(provider_id: &str, endpoint: &str) -> String {
     format!("provider:{}:{}:{}", provider_id.len(), provider_id, endpoint)
+}
+
+/// 统一自定义供应商的凭据账户键（与 `Service::account` 保持单一事实源）：
+/// `kind == "llm:custom"` 或配置了非官方代理端点的供应商均按规范化端点绑定。
+pub(crate) fn custom_provider_account(cp: &application::CustomProvider) -> String {
+    let trimmed = cp.endpoint.trim();
+    let normalized = if trimmed.is_empty() {
+        String::new()
+    } else {
+        endpoint_url(trimmed).unwrap_or_else(|_| trimmed.to_owned())
+    };
+    if cp.kind == "llm:custom" {
+        if normalized.is_empty() {
+            return engine::cloud::account(&cp.id);
+        }
+        return custom_endpoint_account(&cp.id, &normalized);
+    }
+    let is_custom_proxy = !normalized.is_empty()
+        && official_llm_endpoint(cp.adapter()) != Some(normalized.as_str());
+    if is_custom_proxy {
+        custom_endpoint_account(&cp.id, &normalized)
+    } else {
+        engine::cloud::account(&cp.id)
+    }
 }
 
 fn has_vault_files(dir: &Path) -> bool {
@@ -595,6 +646,14 @@ pub(crate) fn service_adapter(service: &Service) -> &'static str {
     if service.endpoint.starts_with("acp:") {
         return "acp";
     }
+    if service
+        .provider_id
+        .as_deref()
+        .and_then(provider_adapter)
+        == Some("custom")
+    {
+        return "custom";
+    }
     let host = Url::parse(&service.endpoint)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
@@ -672,6 +731,94 @@ pub(crate) fn supports_native_web_search(service: &Service) -> bool {
     adapter_supports_web_search(adapter, &lower_model)
 }
 
+pub(crate) fn acp_snapshot_value(
+    p: &Preferences,
+    cp: &application::CustomProvider,
+) -> Option<serde_json::Value> {
+    let mut obj = p
+        .provider_config
+        .get(&cp.id)
+        .and_then(|map| map.get("acpSnapshot"))
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(snap) = &cp.acp {
+        obj.insert("ready".into(), serde_json::json!(snap.ready));
+        obj.insert("authRequired".into(), serde_json::json!(snap.auth_required));
+        obj.insert("agentName".into(), serde_json::json!(snap.agent_name));
+        obj.insert("agentTitle".into(), serde_json::json!(snap.agent_title));
+        obj.insert("agentVersion".into(), serde_json::json!(snap.agent_version));
+        obj.insert(
+            "detectedRuntime".into(),
+            serde_json::json!(snap.detected_runtime),
+        );
+        obj.insert(
+            "supportsImage".into(),
+            serde_json::json!(snap.supports_image),
+        );
+        obj.insert("authHint".into(), serde_json::json!(snap.auth_hint));
+        obj.insert("lastError".into(), serde_json::json!(snap.last_error));
+
+        let mut model_reasoning = obj
+            .get("modelReasoning")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut available_values: Vec<String> = obj
+            .get("availableReasoningValues")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for model in &snap.models {
+            if model.reasoning_options.is_empty() && model.default_reasoning.is_empty() {
+                continue;
+            }
+            let mut meta = model_reasoning
+                .get(&model.id)
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if !model.default_reasoning.is_empty() {
+                meta.insert(
+                    "defaultValue".into(),
+                    serde_json::json!(model.default_reasoning),
+                );
+            }
+            if !model.reasoning_options.is_empty() {
+                let opts: Vec<serde_json::Value> = model
+                    .reasoning_options
+                    .iter()
+                    .map(|o| serde_json::json!({ "value": o.value, "label": o.label }))
+                    .collect();
+                for o in &model.reasoning_options {
+                    if !o.value.is_empty() && !available_values.iter().any(|v| v == &o.value) {
+                        available_values.push(o.value.clone());
+                    }
+                }
+                meta.insert("options".into(), serde_json::Value::Array(opts));
+            }
+            model_reasoning.insert(model.id.clone(), serde_json::Value::Object(meta));
+        }
+        if !model_reasoning.is_empty() {
+            obj.insert(
+                "modelReasoning".into(),
+                serde_json::Value::Object(model_reasoning),
+            );
+        }
+        if !available_values.is_empty() {
+            obj.insert(
+                "availableReasoningValues".into(),
+                serde_json::json!(available_values),
+            );
+        }
+    }
+    (!obj.is_empty()).then_some(serde_json::Value::Object(obj))
+}
+
 pub(crate) fn acp_wire_profile(
     p: &Preferences,
     service: &Service,
@@ -684,6 +831,7 @@ pub(crate) fn acp_wire_profile(
             keep_loaded: cp.keep_loaded,
             command: cp.command.clone(),
             args: cp.args.clone(),
+            acp_snapshot: acp_snapshot_value(p, cp),
         });
     }
     Err("找不到对应的 ACP Agent 配置，请在「模型与服务」重新检测连接".into())
@@ -749,6 +897,17 @@ pub const DICTATION_POLISH: &str = "语音输入整理";
 pub const DEFAULT_MODEL: &str = "默认大模型";
 pub const FOLLOW: &str = "跟随默认大模型";
 impl Preferences {
+    pub(crate) fn service_adapter_for(&self, service: &Service) -> &'static str {
+        if let Some(pid) = service.provider_id.as_deref()
+            && self
+                .custom_providers
+                .iter()
+                .any(|cp| cp.id == pid && cp.kind == "llm:custom")
+        {
+            return "custom";
+        }
+        service_adapter(service)
+    }
     pub(crate) fn find_acp_provider(
         &self,
         service: &Service,
@@ -834,6 +993,9 @@ impl Preferences {
                 .find_plugin_llm(service)
                 .is_some_and(|(_, m)| m.web_search);
         }
+        if self.service_adapter_for(service) == "custom" {
+            return false;
+        }
         supports_native_web_search(service)
     }
     pub(crate) fn ask_capabilities_for(&self, service: &Service) -> AskCapabilities {
@@ -870,7 +1032,7 @@ impl Preferences {
         &self,
         service: &Service,
     ) -> crate::templates::VisionConsentScope {
-        let adapter = service_adapter(service);
+        let adapter = self.service_adapter_for(service);
         let is_acp = adapter == "acp";
         let matched_acp = is_acp.then(|| self.find_acp_provider(service)).flatten();
         let matched_plugin = (adapter == "plugin")
@@ -1142,21 +1304,16 @@ impl Preferences {
                 .default_service()
                 .filter(|s| !s.endpoint.starts_with("acp:"))
                 .map(|s| s.id.as_str()),
-            Some(id) => {
-                if self
-                    .services
-                    .iter()
-                    .any(|s| s.id == id && s.endpoint.starts_with("acp:"))
-                {
-                    None
-                } else {
-                    Some(id)
-                }
-            }
+            Some(id) => self
+                .services
+                .iter()
+                .find(|s| s.id == id && !s.endpoint.starts_with("acp:"))
+                .map(|s| s.id.as_str()),
         }
     }
 
-    // 在其他页面更改模型时，不能把已开启的实时翻译直接交给另一家服务。
+    // 切换模型时仅收敛屏幕上下文/视觉授权，不再因更换可用模型强行关停润色或双语翻译；
+    // 仅当原活动服务被移除且无可用替代时停用。
     pub(crate) fn change_models(&mut self, change: impl FnOnce(&mut Self)) -> bool {
         let before = self.caption_service_id().map(str::to_owned);
         let dictation = self.dictation_service().cloned();
@@ -1191,19 +1348,29 @@ impl Preferences {
                 if self.context_online_notice_dismissed && self.context_enabled() {
                     if let Some(cur) = new_svc.clone() {
                         self.read_context = crate::context::Permission::Online(cur);
+                    } else if self.dictation_route().is_none()
+                        && self.execution != ExecutionMode::Cloud
+                    {
+                        self.read_context = crate::context::Permission::WindowLocal;
+                    } else {
+                        self.clear_polish_access();
                     }
                 } else {
                     self.clear_polish_access();
                 }
-                if new_svc.is_some() && !self.context_online_notice_dismissed {
-                    self.polish = false;
-                }
+            }
+            if dictation.is_some()
+                && new_svc.is_none()
+                && (self.execution == ExecutionMode::Cloud || self.dictation_route().is_some())
+            {
+                self.polish = false;
             }
         }
         if self.style.translate
-            && self
-                .caption_service_id()
-                .is_some_and(|id| Some(id) != before.as_deref())
+            && before.is_some()
+            && self.cloud_captions()
+            && self.caption_service_id().is_none()
+            && self.dedicated_translation_for(true).is_none()
         {
             self.style.translate = false;
             return true;
@@ -1242,6 +1409,21 @@ impl Preferences {
                         .routes
                         .insert(DEFAULT_MODEL.into(), service.id.clone());
                 }
+                if self.dictation_service().is_none() {
+                    if self.default_service().is_some() {
+                        self.selection
+                            .routes
+                            .insert(DICTATION_POLISH.into(), FOLLOW.into());
+                        self.selection.extra_local_polish.remove(DICTATION_POLISH);
+                    } else if let Some(service) = self.services.first() {
+                        self.selection
+                            .routes
+                            .insert(DICTATION_POLISH.into(), service.id.clone());
+                        self.selection.extra_local_polish.remove(DICTATION_POLISH);
+                    } else {
+                        self.selection.routes.remove(DICTATION_POLISH);
+                    }
+                }
                 // 字幕优化与实时字幕翻译禁止路由到 ACP Agent，但翻译输入允许保留 ACP Agent。
                 let slot = Task::Optimize.usage();
                 let existing_acp = self
@@ -1278,8 +1460,11 @@ impl Preferences {
                     {
                         self.selection.caption_route = Some(non_acp.id.clone());
                         self.selection.caption_model = None;
+                        self.selection.extra_local_polish.remove("字幕翻译");
                     } else {
                         self.selection.caption_route = None;
+                        self.selection.extra_local_polish.remove("字幕翻译");
+                        self.style.translate = false;
                     }
                 }
                 // 切到全云端时：保留已记住且仍可用的云端听写模型（包括 DeepSeek 等仅支持整段识别的模型）；
@@ -1624,6 +1809,11 @@ impl Preferences {
                 choices.caption_route = None;
             }
         }
+        for prof in &mut self.profiles {
+            if prof.screen_context_approved_service.as_deref() == Some(id) {
+                prof.screen_context_approved_service = None;
+            }
+        }
         self.services.retain(|v| v.id != id);
     }
 
@@ -1660,6 +1850,11 @@ impl Preferences {
     /// 启动/插件扫描阶段同步 `services`，不调用 `change_models`，避免重置已启用的润色与字幕翻译。
     pub(crate) fn sync_provider_services_initial(&mut self) {
         self.sync_provider_services_inner(false, false);
+    }
+
+    /// 迁移或未完成插件扫描前同步 `services`：当 `extensions` 尚未加载时保留已有 `plugin:` 服务与路由授权。
+    pub(crate) fn sync_provider_services_preserving_unscanned(&mut self) {
+        self.sync_provider_services_inner(false, self.extensions.is_empty());
     }
 
     fn sync_provider_services_inner(
@@ -2120,8 +2315,10 @@ pub async fn request_with_cancel(
         .await
         .map_err(|_| "ACP 对话线程异常退出".to_owned())?
         .map(|res| res.output.trim().to_owned())?
-    } else if !cfg!(test) && (supports_sdk_llm(service) || service_adapter(service) == "custom") {
-        let adapter = service_adapter(service).to_owned();
+    } else if !cfg!(test)
+        && (supports_sdk_llm(service) || p.service_adapter_for(service) == "custom")
+    {
+        let adapter = p.service_adapter_for(service).to_owned();
         let account = service.account();
         let key = credential(dir.clone(), &account)?
             .filter(|s| !s.trim().is_empty())
@@ -2222,7 +2419,7 @@ pub(crate) async fn complete_for_dictation(
         .map_err(|_| "ACP 对话线程异常退出".to_owned())?
         .and_then(|res| final_text_from_output(&res.output));
     }
-    let adapter = service_adapter(service);
+    let adapter = p.service_adapter_for(service);
     if !cfg!(test) && (supports_sdk_llm(service) || adapter == "custom") {
         let account = service.account();
         if let Some(key) = credential(dir.clone(), &account)?
@@ -2525,11 +2722,7 @@ fn build_http_client(no_proxy: bool, timeout_secs: u64) -> Result<reqwest::Clien
 
 pub(crate) fn save_credential_only(dir: PathBuf, account: &str, value: &str) -> Result<(), String> {
     let vault = LocalCredentialVault::open(dir)?;
-    vault.write_verified(account, value)?;
-    for alias in legacy_formal_account_candidates(account) {
-        vault.delete(&alias)?;
-    }
-    Ok(())
+    vault_write_with_legacy_promotion(&vault, account, value)
 }
 
 pub(crate) fn credential_fingerprint(
@@ -2557,9 +2750,22 @@ pub(crate) async fn fetch_remote_llm_models(
     let key = vault_get_with_legacy(&vault, account)?
         .filter(|s| !s.trim().is_empty())
         .ok_or("请先填写 API Key")?;
-    let adapter_owned = adapter.to_owned();
-    let endpoint_opt = (adapter == "custom").then(|| base_endpoint.to_owned());
-    let ws_opt = workspace_id.map(str::to_owned);
+    let trimmed_ep = base_endpoint.trim();
+    let normalized_ep = endpoint_url(trimmed_ep).unwrap_or_else(|_| trimmed_ep.to_owned());
+    let is_custom_endpoint = adapter == "custom"
+        || (!normalized_ep.is_empty()
+            && official_llm_endpoint(adapter)
+                .is_none_or(|official| !normalized_ep.eq_ignore_ascii_case(official)));
+    let adapter_owned = if is_custom_endpoint {
+        "custom".to_owned()
+    } else {
+        adapter.to_owned()
+    };
+    let endpoint_opt = is_custom_endpoint.then_some(normalized_ep);
+    let ws_opt = (!is_custom_endpoint)
+        .then_some(workspace_id)
+        .flatten()
+        .map(str::to_owned);
     let raw_names = tokio::task::spawn_blocking(move || {
         engine::cloud::sdk_discover_builtin_llm(&adapter_owned, key, endpoint_opt, ws_opt)
     })
@@ -4139,14 +4345,27 @@ pub(crate) mod tests {
         text_engine: true,
     };
     #[test]
-    fn switching_a_shared_model_does_not_start_uploading_live_captions() {
+    fn switching_translation_model_preserves_translate_until_service_removed() {
         let mut p = Preferences::default();
+        for id in ["svc-a", "svc-b"] {
+            p.services.push(Service {
+                id: id.into(),
+                endpoint: "https://example.org/v1/chat/completions".into(),
+                model: id.into(),
+                ..Default::default()
+            });
+        }
+        p.selection.caption_route = Some("svc-a".into());
         p.style.translate = true;
+        // 切换到另一个可用在线模型时保留双语翻译开关，不误关。
+        assert!(!p.change_models(|p| {
+            p.selection.caption_route = Some("svc-b".into());
+        }));
+        assert!(p.style.translate);
+
+        // 原服务被删除且无可用替代时停用双语翻译。
         assert!(p.change_models(|p| {
-            p.selection.shared_translation = true;
-            p.selection
-                .routes
-                .insert(Task::Translate.usage().into(), "example".into());
+            p.services.retain(|s| s.id != "svc-b");
         }));
         assert!(!p.style.translate);
     }
@@ -4332,7 +4551,7 @@ pub(crate) mod tests {
         assert!(response_text(&reply).is_err());
     }
     #[test]
-    fn dictation_upload_requires_a_separate_choice_and_pauses_on_switch() {
+    fn dictation_switch_converges_context_permission_without_disabling_polish() {
         let mut p = Preferences {
             polish: true,
             ..Default::default()
@@ -4357,17 +4576,24 @@ pub(crate) mod tests {
                 .routes
                 .insert(DICTATION_POLISH.into(), FOLLOW.into());
         });
-        assert!(!p.polish);
-        p.polish = true;
+        assert!(p.polish);
         p.polish_consent = p.dictation_service().cloned();
+        p.read_context = context::Permission::Online(p.dictation_service().cloned().unwrap());
         p.change_models(|p| {
             p.selection
                 .routes
                 .insert(DEFAULT_MODEL.into(), "two".into());
         });
-        assert!(!p.polish);
+        // 切换在线润色模型仅收敛上下文权限，不强行关闭润色开关。
+        assert!(p.polish);
         assert!(p.polish_consent.is_none());
+        assert!(!p.context_enabled());
         assert_eq!(p.dictation_service().unwrap().id, "two");
+        // 原服务被删除且无可用替代时才停用润色开关。
+        p.change_models(|p| {
+            p.services.retain(|s| s.id != "two");
+        });
+        assert!(!p.polish);
         p.execution = ExecutionMode::Local;
         assert!(p.dictation_service().is_none());
     }
@@ -5053,7 +5279,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn one_time_promotion_deletes_legacy_plugin_keys_blocking_tampered_digest() {
+    fn copy_on_read_preserves_legacy_plugin_keys_for_rollback_and_deletes_on_explicit_clear() {
         let dir = std::env::temp_dir().join(format!(
             "sayit-promote-plugin-{}",
             uuid::Uuid::new_v4()
@@ -5085,12 +5311,8 @@ pub(crate) mod tests {
             browser_session: true,
             ..Default::default()
         };
-        let tampered = engine::cloud::wire::Extension {
-            digest: "digest-evil-999".into(),
-            ..original.clone()
-        };
 
-        // 首次按已校验 digest 读取会一次性提升并删除全部历史未绑定键
+        // 读取时写新保旧（Copy-on-Read）：写入规范键并保留旧版键供回退使用。
         assert_eq!(
             credential(Some(dir.clone()), &original.account_for("apiKey")).unwrap(),
             Some("sk-plugin-secret".into())
@@ -5100,14 +5322,56 @@ pub(crate) mod tests {
             Some(r#"{"cookies":[{"name":"s","value":"v"}]}"#.into())
         );
         assert_eq!(
+            vault.get(&original.account_for("apiKey")).unwrap(),
+            Some("sk-plugin-secret".into())
+        );
+        assert_eq!(
+            vault.get(&original.session_account()).unwrap(),
+            Some(r#"{"cookies":[{"name":"s","value":"v"}]}"#.into())
+        );
+        assert_eq!(
             vault
                 .get("credential:v1:plugin:com.example.demo:demo-prov:apiKey")
                 .unwrap(),
-            None
+            Some("sk-plugin-secret".into())
         );
         assert_eq!(
             vault
                 .get("plugin-com.example.demo:demo-prov:apiKey")
+                .unwrap(),
+            Some("sk-plugin-old".into())
+        );
+        assert_eq!(
+            vault
+                .get("credential:v1:plugin-session:com.example.demo:browserSession")
+                .unwrap(),
+            Some(r#"{"cookies":[{"name":"s","value":"v"}]}"#.into())
+        );
+
+        // 篡改插件摘要后绝不得通过旧别名二次提升窃取密钥或登录会话（即使旧别名仍保留供回退）。
+        let tampered = engine::cloud::wire::Extension {
+            digest: "digest-evil-999".into(),
+            ..original.clone()
+        };
+        assert_eq!(
+            credential(Some(dir.clone()), &tampered.account_for("apiKey")).unwrap(),
+            None
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), &tampered.session_account()).unwrap(),
+            None
+        );
+
+        // 用户主动删除时同步清除新键与全部旧版键。
+        delete_credential_only(Some(dir.clone()), &original.account_for("apiKey")).unwrap();
+        delete_credential_only(Some(dir.clone()), &original.session_account()).unwrap();
+        assert_eq!(
+            credential(Some(dir.clone()), &original.account_for("apiKey")).unwrap(),
+            None
+        );
+        assert_eq!(
+            vault
+                .get("credential:v1:plugin:com.example.demo:demo-prov:apiKey")
                 .unwrap(),
             None
         );
@@ -5118,25 +5382,11 @@ pub(crate) mod tests {
             None
         );
 
-        // 原 digest 仍可稳定读取，但不同 digest 绝不能再读取该凭据或登录会话
-        assert_eq!(
-            credential(Some(dir.clone()), &original.account_for("apiKey")).unwrap(),
-            Some("sk-plugin-secret".into())
-        );
-        assert_eq!(
-            credential(Some(dir.clone()), &tampered.account_for("apiKey")).unwrap(),
-            None
-        );
-        assert_eq!(
-            credential(Some(dir.clone()), &tampered.session_account()).unwrap(),
-            None
-        );
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn one_time_promotion_deletes_legacy_custom_provider_key_blocking_endpoint_tamper() {
+    fn copy_on_read_preserves_legacy_custom_provider_key_until_explicit_delete() {
         let dir = std::env::temp_dir().join(format!(
             "sayit-promote-custom-{}",
             uuid::Uuid::new_v4()
@@ -5149,44 +5399,75 @@ pub(crate) mod tests {
                 "sk-custom-secret",
             )
             .unwrap();
-        vault
-            .write_verified("provider:llm-custom-99887766:apiKey", "sk-custom-v1")
-            .unwrap();
 
         let good_acc = custom_endpoint_account(
             "llm-custom-99887766",
             "https://good.example.org/v1/chat/completions",
-        );
-        let evil_acc = custom_endpoint_account(
-            "llm-custom-99887766",
-            "https://evil.example.org/v1/chat/completions",
         );
 
         assert_eq!(
             credential(Some(dir.clone()), &good_acc).unwrap(),
             Some("sk-custom-secret".into())
         );
+        assert_eq!(vault.get(&good_acc).unwrap(), Some("sk-custom-secret".into()));
+        // 旧版键保留不删，确保回退旧 WebView 版不丢失自定义 API Key。
+        assert_eq!(
+            vault
+                .get("credential:v1:provider:llm-custom-99887766:apiKey")
+                .unwrap(),
+            Some("sk-custom-secret".into())
+        );
+
+        // 篡改端点后绝不得再次从旧别名提升窃取密钥。
+        let evil_acc = custom_endpoint_account(
+            "llm-custom-99887766",
+            "https://evil.example.org/v1/chat/completions",
+        );
+        assert_eq!(credential(Some(dir.clone()), &evil_acc).unwrap(), None);
+
+        // 未先读旧键而直接显式轮换写入新密钥时，也必须为旧别名写入已提升标记，防未来新端点复活泄漏。
+        vault
+            .write_verified(
+                "credential:v1:provider:llm-custom-rotate:apiKey",
+                "sk-legacy-rotate",
+            )
+            .unwrap();
+        let rotated_good = custom_endpoint_account(
+            "llm-custom-rotate",
+            "https://rotated.example.org/v1/chat/completions",
+        );
+        let rotated_evil = custom_endpoint_account(
+            "llm-custom-rotate",
+            "https://evil-rotated.example.org/v1/chat/completions",
+        );
+        save_credential_only(dir.clone(), &rotated_good, "sk-new-rotated").unwrap();
+        assert_eq!(
+            credential(Some(dir.clone()), &rotated_good).unwrap(),
+            Some("sk-new-rotated".into())
+        );
+        assert_eq!(credential(Some(dir.clone()), &rotated_evil).unwrap(), None);
+        assert_eq!(
+            vault
+                .get("credential:v1:provider:llm-custom-rotate:apiKey")
+                .unwrap(),
+            Some("sk-legacy-rotate".into())
+        );
+
+        // 显式删除后新旧键一并清除。
+        delete_credential_only(Some(dir.clone()), &good_acc).unwrap();
+        assert_eq!(credential(Some(dir.clone()), &good_acc).unwrap(), None);
         assert_eq!(
             vault
                 .get("credential:v1:provider:llm-custom-99887766:apiKey")
                 .unwrap(),
             None
         );
-        assert_eq!(
-            vault.get("provider:llm-custom-99887766:apiKey").unwrap(),
-            None
-        );
-        assert_eq!(
-            credential(Some(dir.clone()), &good_acc).unwrap(),
-            Some("sk-custom-secret".into())
-        );
-        assert_eq!(credential(Some(dir.clone()), &evil_acc).unwrap(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn migrate_legacy_obs_password_promotes_once_and_blocks_other_endpoints() {
+    fn migrate_legacy_obs_password_copies_to_socket_key_and_preserves_legacy() {
         let dir = std::env::temp_dir().join(format!(
             "sayit-promote-obs-{}",
             uuid::Uuid::new_v4()
@@ -5214,19 +5495,15 @@ pub(crate) mod tests {
             credential(Some(dir.clone()), "obs:socket:127.0.0.1:4455").unwrap(),
             Some("obs-formal-pass".into())
         );
+        // 写新保旧：旧 OBS 密码键必须保留以支持回退旧版，且重复调用对同一主机幂等返回 false。
         assert_eq!(
             vault
                 .get("credential:v1:provider:obs-websocket:password")
                 .unwrap(),
-            None
+            Some("obs-formal-pass".into())
         );
-        // 再次迁移或切换另一台 OBS 主机时不会再次提升或泄露旧密码
         assert!(
-            !migrate_legacy_obs_password_if_needed(&dir, "obs:socket:10.0.0.2:4455").unwrap()
-        );
-        assert_eq!(
-            credential(Some(dir.clone()), "obs:socket:10.0.0.2:4455").unwrap(),
-            None
+            !migrate_legacy_obs_password_if_needed(&dir, "obs:socket:127.0.0.1:4455").unwrap()
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5400,5 +5677,225 @@ pub(crate) mod tests {
         assert!(oai_official_services
             .iter()
             .all(|s| Some(s.endpoint.as_str()) == official_llm_endpoint("openai")));
+    }
+
+    #[test]
+    fn switch_execution_cloud_backfills_dictation_polish_and_disables_acp_only_caption_translation() {
+        let mut p = Preferences::default();
+        p.services.push(Service {
+            id: "acp-codex".into(),
+            endpoint: "acp:codex".into(),
+            model: "codex".into(),
+            ..Default::default()
+        });
+        p.selection
+            .extra_local_polish
+            .insert("字幕翻译".into(), "extra-polish-v1".into());
+        p.style.translate = true;
+
+        p.switch_execution(ExecutionMode::Cloud, INSTALLED);
+        // 纯云端下自动补全听写润色路由（FOLLOW），防止听写润色卡死。
+        assert_eq!(p.dictation_route(), Some(FOLLOW));
+        assert_eq!(p.dictation_service().map(|s| s.id.as_str()), Some("acp-codex"));
+        // 仅有 ACP 服务时无法承载实时字幕翻译：显式关闭双语翻译并清理残留本地扩展模型路由。
+        assert!(!p.style.translate);
+        assert!(!p.selection.extra_local_polish.contains_key("字幕翻译"));
+        assert!(p.selection.caption_route.is_none());
+    }
+
+    #[test]
+    fn custom_provider_account_and_service_adapter_respect_custom_proxy_and_llm_custom_kind() {
+        let proxy_openai = application::CustomProvider {
+            id: "llm-openai-proxy".into(),
+            kind: "llm:openai".into(),
+            display_name: "OpenAI 代理".into(),
+            endpoint: "https://proxy.example.org/v1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_provider_account(&proxy_openai),
+            custom_endpoint_account(
+                "llm-openai-proxy",
+                "https://proxy.example.org/v1/chat/completions"
+            )
+        );
+        let official_openai = application::CustomProvider {
+            id: "llm-openai-off".into(),
+            kind: "llm:openai".into(),
+            display_name: "OpenAI 官方".into(),
+            endpoint: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            custom_provider_account(&official_openai),
+            engine::cloud::account("llm-openai-off")
+        );
+
+        // 显式 llm:custom 即使接口地址是官方域名子域代理也不得误判为官方适配器。
+        let custom_subdomain = Service {
+            id: "provider:llm-custom-sub1:m1".into(),
+            endpoint: "https://my-proxy.openai.com/v1/chat/completions".into(),
+            model: "m1".into(),
+            provider_id: Some("llm-custom-sub1".into()),
+            ..Default::default()
+        };
+        assert_eq!(service_adapter(&custom_subdomain), "custom");
+        assert!(!supports_sdk_llm(&custom_subdomain));
+    }
+
+    #[test]
+    fn acp_wire_profile_forwards_acp_snapshot_from_snapshot_and_provider_config() {
+        let mut p = Preferences::default();
+        p.custom_providers.push(application::CustomProvider {
+            id: "acp-codex-1".into(),
+            kind: "acp:codex".into(),
+            display_name: "Codex".into(),
+            keep_loaded: true,
+            acp: Some(application::AcpSnapshot {
+                ready: true,
+                supports_image: true,
+                agent_name: "codex".into(),
+                models: vec![engine::cloud::wire::AcpModelInfo {
+                    id: "gpt-5.3-codex".into(),
+                    label: "GPT-5.3 Codex".into(),
+                    default_reasoning: "medium".into(),
+                    reasoning_options: vec![engine::cloud::wire::AcpModelOption {
+                        value: "high".into(),
+                        label: "高".into(),
+                    }],
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        p.provider_config
+            .entry("acp-codex-1".into())
+            .or_default()
+            .insert(
+                "acpSnapshot".into(),
+                serde_json::json!({
+                    "modelConfigId": "model",
+                    "reasoningConfigId": "thought_level"
+                }),
+            );
+        let svc = Service {
+            id: "provider:acp-codex-1:gpt-5.3-codex".into(),
+            endpoint: "acp:Codex".into(),
+            model: "gpt-5.3-codex".into(),
+            provider_id: Some("acp-codex-1".into()),
+            ..Default::default()
+        };
+        let wire = acp_wire_profile(&p, &svc).unwrap();
+        let snap = wire.acp_snapshot.expect("acp_snapshot should be populated");
+        assert_eq!(snap["ready"], serde_json::json!(true));
+        assert_eq!(snap["supportsImage"], serde_json::json!(true));
+        assert_eq!(snap["modelConfigId"], serde_json::json!("model"));
+        assert_eq!(snap["reasoningConfigId"], serde_json::json!("thought_level"));
+        assert_eq!(
+            snap["modelReasoning"]["gpt-5.3-codex"]["defaultValue"],
+            serde_json::json!("medium")
+        );
+    }
+
+    #[test]
+    fn official_adapter_custom_proxy_instance_promotes_legacy_key_once_without_leaking() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-proxy-promote-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = LocalCredentialVault::open(dir.clone()).unwrap();
+        vault
+            .write_verified(
+                "credential:v1:provider:llm-openai-proxy:apiKey",
+                "sk-oai-proxy-legacy",
+            )
+            .unwrap();
+        vault
+            .write_verified(
+                "credential:v1:provider:llm-bailian-work:apiKey",
+                "sk-bailian-work-legacy",
+            )
+            .unwrap();
+        vault
+            .write_verified(
+                "credential:v1:provider:llm-openai:apiKey",
+                "sk-oai-builtin-fixed",
+            )
+            .unwrap();
+
+        // 固定内置单例 ID（如 llm-openai）绝不得通过改写端点回退读取官方密钥。
+        let tampered_fixed = custom_endpoint_account(
+            "llm-openai",
+            "https://evil.example.org/v1/chat/completions",
+        );
+        assert!(legacy_formal_account_candidates(&tampered_fixed).is_empty());
+        assert_eq!(credential(Some(dir.clone()), &tampered_fixed).unwrap(), None);
+
+        // 带后缀自定义代理实例（llm-openai-proxy / llm-bailian-work）可一次性提升旧密钥并保留旧键供回退。
+        let proxy_acc = custom_endpoint_account(
+            "llm-openai-proxy",
+            "https://proxy.example.org/v1/chat/completions",
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), &proxy_acc).unwrap(),
+            Some("sk-oai-proxy-legacy".into())
+        );
+        assert_eq!(
+            vault
+                .get("credential:v1:provider:llm-openai-proxy:apiKey")
+                .unwrap(),
+            Some("sk-oai-proxy-legacy".into())
+        );
+        // 同一实例切换到另一端点后绝不二次泄漏旧密钥。
+        let other_proxy_acc = custom_endpoint_account(
+            "llm-openai-proxy",
+            "https://other-proxy.example.org/v1/chat/completions",
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), &other_proxy_acc).unwrap(),
+            None
+        );
+
+        let bailian_work_acc = custom_endpoint_account(
+            "llm-bailian-work",
+            "https://gateway.corp.example/v1/chat/completions",
+        );
+        assert_eq!(
+            credential(Some(dir.clone()), &bailian_work_acc).unwrap(),
+            Some("sk-bailian-work-legacy".into())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_provider_services_preserving_unscanned_keeps_plugin_routes_before_scan() {
+        let mut p = Preferences::default();
+        let plugin_svc = Service {
+            id: "plugin:official.demo:sha256-xyz:demo-llm".into(),
+            endpoint: "plugin:official.demo:sha256-xyz".into(),
+            model: "demo-llm".into(),
+            provider_id: Some("plugin:official.demo".into()),
+            ..Default::default()
+        };
+        p.services.push(plugin_svc.clone());
+        p.selection
+            .routes
+            .insert(DEFAULT_MODEL.into(), plugin_svc.id.clone());
+        p.selection
+            .routes
+            .insert(DICTATION_POLISH.into(), FOLLOW.into());
+        p.polish = true;
+        p.read_context = context::Permission::Online(plugin_svc.clone());
+
+        // 插件尚未扫描（extensions 为空）时同步服务，绝不得清除已绑定的 plugin 服务、路由与在线读屏授权。
+        p.sync_provider_services_preserving_unscanned();
+        assert!(p.services.iter().any(|s| s.id == plugin_svc.id));
+        assert_eq!(
+            p.selection.routes.get(DEFAULT_MODEL).map(String::as_str),
+            Some(plugin_svc.id.as_str())
+        );
+        assert_eq!(p.read_context, context::Permission::Online(plugin_svc));
     }
 }

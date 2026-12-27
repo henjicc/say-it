@@ -1153,7 +1153,12 @@ fn engine_path() -> Result<PathBuf, String> {
         sayit_sdk_host::local_llm::configure_engine_path(engine.clone());
         Ok(engine)
     } else {
-        Err("测试版缺少本地整理引擎".into())
+        Err(if crate::identity::IS_BETA {
+            "测试版缺少本地整理引擎"
+        } else {
+            "缺少本地整理引擎"
+        }
+        .into())
     }
 }
 
@@ -1352,6 +1357,8 @@ impl Device {
                 },
             ));
         }
+        #[cfg(target_os = "macos")]
+        crate::macos_native::ensure_microphone_access()?;
         let (device, fmt) = self.config()?;
         let (stream, capture) = Self::open_stream(&device, fmt)?;
         Ok((CaptureStream::Cpal(stream), capture))
@@ -1657,6 +1664,71 @@ fn store_file_transcription_cache(
             let _ = std::fs::remove_file(&p);
         }
     }
+}
+
+fn pcm_rms(pcm: &[f32]) -> f32 {
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt()
+}
+
+fn load_saved_wav_corrections(settings: &Preferences, path: &Path) -> Vec<(String, String)> {
+    if !settings.history || !settings.history_prefs.correction_learning {
+        return Vec::new();
+    }
+    let Some(dir) = crate::settings_ext::cached_effective_data_dir()
+        .or_else(crate::settings_ext::effective_data_dir)
+    else {
+        return Vec::new();
+    };
+    let db = crate::history_db::load_from(&dir);
+    let wav_name = path.file_name().and_then(|s| s.to_str());
+    let app_name = wav_name
+        .and_then(|name| {
+            db.records
+                .iter()
+                .find(|rec| !rec.audio_file.is_empty() && rec.audio_file == name)
+                .map(|rec| rec.app_name.as_str())
+        })
+        .unwrap_or("");
+    let retention_days = settings.history_prefs.learning_retention_days.clamp(1, 3650);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let cutoff = now_secs - i64::from(retention_days) * 86_400;
+    let mut candidates: Vec<(u32, bool, usize, i64, String, String)> = Vec::new();
+    for r in db.learned.iter().filter(|r| {
+        r.active
+            && !r.candidate
+            && r.matches_app(app_name)
+            && (r.effective_ts() <= 0 || r.effective_ts() >= cutoff)
+    }) {
+        let is_app_specific = r.scope != "global";
+        let ts = r.effective_ts();
+        for (before, after) in &r.pairs {
+            candidates.push((
+                r.confirmed_count,
+                is_app_specific,
+                before.chars().count(),
+                ts,
+                before.clone(),
+                after.clone(),
+            ));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+    let mut seen = std::collections::HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|(_, _, _, _, before, _)| seen.insert(before.clone()))
+        .map(|(_, _, _, _, before, after)| (before, after))
+        .collect()
 }
 
 impl Job {
@@ -2067,8 +2139,9 @@ impl Job {
     ) -> Result<String, String> {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let is_local = settings.online_asr(Recognition::Dictation)?.is_none();
+        let corrections = load_saved_wav_corrections(&settings, &path);
         let job = Job {
-            corrections: Vec::new(),
+            corrections,
             page: Page::Transcript,
             command: String::new(),
             dev_screen: String::new(),
@@ -2115,16 +2188,18 @@ impl Job {
             _ => Recognition::for_source(self.page, false),
         };
         let online = self.settings.online_asr(usage)?;
+        let is_file_transcription =
+            matches!(self.source, Source::File(_, u) if u != Recognition::Dictation)
+                && matches!(self.page, Page::Captions | Page::Transcript);
         let cache_key = if let Source::File(path, _) = &self.source
-            && matches!(self.page, Page::Captions | Page::Transcript)
+            && is_file_transcription
         {
             file_transcription_cache_key(path, self.page, &self.settings, usage, online.as_ref())
         } else {
             None
         };
         let mut raw_finals_for_cache: Vec<(Cue, Vec<Cue>)> = Vec::new();
-        let collect_raw_finals = matches!(self.source, Source::File(..))
-            && matches!(self.page, Page::Captions | Page::Transcript);
+        let collect_raw_finals = is_file_transcription;
         let mut samples = 0u64;
         let mut lines = Vec::new();
         let file_mode_asr = online.as_ref().is_some_and(|m| m.category == "file");
@@ -2160,9 +2235,7 @@ impl Job {
                 partial_clause_offset = 0;
                 partial_clause_seq = 0;
                 let raw_text = cue.text.clone();
-                let rendered = if matches!(self.source, Source::File(..))
-                    && matches!(self.page, Page::Captions | Page::Transcript)
-                {
+                let rendered = if is_file_transcription {
                     // 先完成词级时间戳智能分行，再在派生字幕上应用本地规则（不清空 words，安全折叠换行）。
                     crate::application::format_file_cues(
                         &[(cue, words)],
@@ -2649,12 +2722,17 @@ impl Job {
         } else {
             raw_spoken.clone()
         };
-        if !raw.trim().is_empty() {
-            let _ = self.send(Event::TracePhase("保存原文"));
-            let fallback = self.fallback_dictation_text(&raw);
-            let _ = self.send(Event::RawRecognized(fallback));
-        }
+        let raw_light = if !raw.trim().is_empty() {
+            let ruled = self.settings.process(&raw).unwrap_or_else(|_| raw.clone());
+            correct(&self.corrections, ruled)
+        } else {
+            String::new()
+        };
         if let Some(snippet) = self.settings.snippet_with_itn(&raw_spoken, is_local_asr) {
+            if !raw_light.trim().is_empty() {
+                let _ = self.send(Event::TracePhase("保存原文"));
+                let _ = self.send(Event::RawRecognized(raw_light));
+            }
             return Ok(Output::Snippet(snippet));
         }
         let normal = self.settings.should_polish(&raw);
@@ -2675,35 +2753,69 @@ impl Job {
                         .is_some_and(|f| f.bypass_min(&self.settings.intent_scope, &raw))));
         let unsupported = polish && !self.settings.supports_polish_template();
         if unsupported {
+            if !raw.trim().is_empty() {
+                let _ = self.send(Event::TracePhase("保存原文"));
+                let fallback = self.fallback_dictation_text(&raw);
+                let _ = self.send(Event::RawRecognized(fallback));
+            }
             return Err("本地听写整理模型只支持内置的润色模板，其他模板请换用大模型".into());
         }
         let mut dispatched_intent = false;
         let (smart_text, smart_applied) = if polish {
+            if !raw_light.trim().is_empty() {
+                let _ = self.send(Event::TracePhase("保存原文"));
+                let _ = self.send(Event::RawRecognized(raw_light));
+            }
             if self.cancel.load(Ordering::Acquire) {
                 return Err("已取消处理".into());
             }
             let mut intent_hit = None;
-            let out = self.transform_with_context_inner(
+            let out = match self.transform_with_context_inner(
                 Task::Polish,
                 &raw,
                 focus.as_ref(),
                 false,
                 &mut intent_hit,
-            )?;
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    if !self.cancel.load(Ordering::Acquire) && !raw.trim().is_empty() {
+                        let fallback = self.fallback_dictation_text(&raw);
+                        let _ = self.send(Event::RawRecognized(fallback));
+                    }
+                    return Err(err);
+                }
+            };
             if let Some(meta) = context.as_ref().and_then(|c| c.trace_meta)
                 && let Some(kind) = intent_hit
             {
                 meta.borrow_mut().intent = Some(kind);
             }
             dispatched_intent = matches!(intent_hit, Some("edit" | "translate"));
+            let was_skipped = self.stop.skip.load(Ordering::Acquire);
             match out {
-                Output::Text(s) => (s, !self.stop.skip.load(Ordering::Acquire)),
+                Output::Text(s) => {
+                    if was_skipped && !s.trim().is_empty() {
+                        let ruled = self.settings.process(&s).unwrap_or_else(|_| s.clone());
+                        let _ = self.send(Event::RawRecognized(correct(&self.corrections, ruled)));
+                    }
+                    (s, !was_skipped)
+                }
                 Output::Snippet(s) => return Ok(Output::Snippet(s)),
                 draft => return Ok(draft),
             }
         } else {
             self.send(Event::Processing(Stage::Process))?;
-            (self.with_punctuation(&raw)?, false)
+            let punctuated = self.with_punctuation(&raw)?;
+            if !punctuated.trim().is_empty() {
+                let _ = self.send(Event::TracePhase("保存原文"));
+                let ruled = self
+                    .settings
+                    .process(&punctuated)
+                    .unwrap_or_else(|_| punctuated.clone());
+                let _ = self.send(Event::RawRecognized(correct(&self.corrections, ruled)));
+            }
+            (punctuated, false)
         };
         if let Some(meta) = context.as_ref().and_then(|c| c.trace_meta) {
             meta.borrow_mut().smart_applied = smart_applied;
@@ -2803,12 +2915,11 @@ impl Job {
     ) -> Result<T, String> {
         let mut samples = 0u64;
         let mut last_level = 0;
-        let mut meter = move |pcm: &[f32]| -> Result<(), String> {
-            samples += pcm.len() as u64;
+        let mut meter = move |pcm_len: usize, level: f32| -> Result<(), String> {
+            samples += pcm_len as u64;
             let elapsed = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
             if elapsed - last_level >= 80 {
-                let peak = pcm.iter().fold(0.0f32, |v, s| v.max(s.abs()));
-                self.send(Event::Level(peak, elapsed))?;
+                self.send(Event::Level(level.clamp(0.0, 1.0), elapsed))?;
                 last_level = elapsed;
             }
             Ok(())
@@ -2831,21 +2942,24 @@ impl Job {
                         }
                     },
                     |pcm| {
-                        meter(pcm)?;
+                        meter(pcm.len(), pcm_rms(pcm))?;
                         feed(&mut session, pcm)
                     },
                 )?;
                 Ok(session)
             }
-            Source::Live | Source::Interpret(_) => std::thread::scope(|scope| {
+            Source::Live | Source::Interpret(_) => {
+                let abort_record = AtomicBool::new(false);
+                std::thread::scope(|scope| {
                 // 采音和松键独立于模型加载与推理。缓冲只存 16 kHz 单声道块。
                 let (tx, rx) = mpsc::sync_channel(2048);
+                let abort_ref = &abort_record;
                 let input = std::thread::Builder::new()
                     .name("sayit-record".into())
                     .spawn_scoped(scope, move || {
                         self.record(
-                            &mut |pcm, wave_pcm| {
-                                meter(wave_pcm)?;
+                            &mut |pcm, level| {
+                                meter(pcm.len(), level)?;
                                 tx.try_send(pcm.to_vec()).map_err(|e| match e {
                                     mpsc::TrySendError::Full(_) => {
                                         "识别速度跟不上录音，已中止以避免丢字".into()
@@ -2856,6 +2970,7 @@ impl Job {
                             recording,
                             raw_feed_only,
                             raw_voice_flag,
+                            abort_ref,
                         )
                     })
                     .map_err(|e| e.to_string())?;
@@ -2909,25 +3024,28 @@ impl Job {
                     Ok(session)
                 });
                 if result.is_err() {
+                    abort_record.store(true, Ordering::Release);
                     self.stop.request();
                 }
                 let captured = input.join().map_err(|_| "录音线程异常退出")?;
                 let session = result?;
                 captured?;
                 Ok(session)
-            }),
+            })
+            }
             Source::Text(..) | Source::Replay(_) | Source::Benchmark(_) => unreachable!(),
         }
     }
 
     fn record(
         &self,
-        feed: &mut impl FnMut(&[f32], &[f32]) -> Result<(), String>,
+        feed: &mut impl FnMut(&[f32], f32) -> Result<(), String>,
         mut recording: Option<&mut trace::Recording>,
         raw_feed_only: bool,
         raw_voice_flag: Option<Arc<AtomicBool>>,
+        abort: &AtomicBool,
     ) -> Result<(), String> {
-        if self.stop.requested() {
+        if abort.load(Ordering::Acquire) || self.stop.requested() {
             return Err("已取消录音".into());
         }
         let dictation = matches!(self.page, Page::Dictation | Page::Assistant)
@@ -2958,7 +3076,7 @@ impl Job {
             rx,
             overrun,
         } = input;
-        if self.stop.requested() {
+        if abort.load(Ordering::Acquire) || self.stop.requested() {
             return Err("已取消录音".into());
         }
         let mut dsp = matches!(device, Device::Input(_))
@@ -2967,11 +3085,11 @@ impl Job {
         let voice_threshold = self.settings.silence.dictation_threshold.max(0.0001);
         let last_voice_at = std::cell::Cell::new(None::<std::time::Instant>);
         let mut push = |block: &[f32]| -> Result<(), String> {
+            let mut raw_rms = 0.0f32;
             if !block.is_empty() {
-                let energy: f32 = block.iter().map(|s| s * s).sum();
-                let rms = (energy / block.len() as f32).sqrt();
-                raw_floor.update(rms, block.len() as f32 / rate.max(1) as f32);
-                if raw_floor.is_voice(rms, voice_threshold) {
+                raw_rms = pcm_rms(block);
+                raw_floor.update(raw_rms, block.len() as f32 / rate.max(1) as f32);
+                if raw_floor.is_voice(raw_rms, voice_threshold) {
                     last_voice_at.set(Some(std::time::Instant::now()));
                     if let Some(flag) = &raw_voice_flag {
                         flag.store(true, Ordering::Release);
@@ -2983,18 +3101,21 @@ impl Job {
                 if let Some(rec) = recording.as_deref_mut() {
                     rec.append(rate, block, &samples);
                 }
+                let display_gain = raw_floor.display_gain(raw_rms);
                 if raw_feed_only {
                     // 文件模式将未过 DSP 的原始音频送入识别，DSP 仅用于波形显示（对齐主分支 dictation.rs）。
-                    let wave = if samples.is_empty() { block } else { &samples };
-                    converter.push(block, &mut |raw_16k| feed(raw_16k, wave))
+                    let level =
+                        pcm_rms(if samples.is_empty() { block } else { &samples }) * display_gain;
+                    converter.push(block, &mut |raw_16k| feed(raw_16k, level))
                 } else {
                     if samples.is_empty() {
                         return Ok(());
                     }
-                    feed(&samples, &samples)
+                    let level = pcm_rms(&samples) * display_gain;
+                    feed(&samples, level)
                 }
             } else {
-                converter.push(block, &mut |pcm| feed(pcm, pcm))
+                converter.push(block, &mut |pcm| feed(pcm, pcm_rms(pcm)))
             }
         };
         let play = |slot: usize| {
@@ -3027,7 +3148,11 @@ impl Job {
             }
         }
         // 尾音保护：听写正常松键停录时多采 140ms（500ms 内刚说完话为 300ms），避免吞掉尾字。
-        if dictation && !self.cancel.load(Ordering::Acquire) && !self.stop.is_idle_stopped() {
+        if dictation
+            && !abort.load(Ordering::Acquire)
+            && !self.cancel.load(Ordering::Acquire)
+            && !self.stop.is_idle_stopped()
+        {
             let tail_window = if last_voice_at
                 .get()
                 .is_some_and(|t| t.elapsed() < STOP_TAIL_RECENT_VOICE)
@@ -3037,7 +3162,7 @@ impl Job {
                 STOP_TAIL_BASE_CAPTURE
             };
             let tail_deadline = std::time::Instant::now() + tail_window;
-            while !self.cancel.load(Ordering::Acquire) {
+            while !abort.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire) {
                 let remaining = tail_deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -3052,7 +3177,7 @@ impl Job {
         drop(stream);
         drop(session);
         drop(mute);
-        if self.cancel.load(Ordering::Acquire) {
+        if abort.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire) {
             return Err("已取消".into());
         }
         self.send(Event::Status("正在收尾"))?;
@@ -3075,17 +3200,17 @@ impl Job {
                     rec.append(rate, &[], &tail);
                 }
             }
-            converter.finish(&mut |pcm| feed(pcm, pcm))?;
+            converter.finish(&mut |pcm| feed(pcm, pcm_rms(pcm)))?;
         } else if let Some(mut dsp) = dsp {
             let tail = dsp.samples(None);
             if let Some(rec) = recording {
                 rec.append(rate, &[], &tail);
             }
             if !tail.is_empty() {
-                feed(&tail, &tail)?
+                feed(&tail, pcm_rms(&tail))?
             }
         } else {
-            converter.finish(&mut |pcm| feed(pcm, pcm))?;
+            converter.finish(&mut |pcm| feed(pcm, pcm_rms(pcm)))?;
         }
         Ok(())
     }
@@ -3166,11 +3291,15 @@ impl Job {
                 editable,
             }) = route.direct_action(text)
             {
+                self.send(Event::Processing(Stage::Smart))?;
                 let has_selection = !selection.trim().is_empty();
                 let direct_res = local_runtime()?.block_on(async {
                     tokio::select! {
                         biased;
                         _ = self.cancel.cancelled() => Err("已取消处理".into()),
+                        _ = self.stop.skip.cancelled() => {
+                            self.with_punctuation(text).map(Output::Text)
+                        }
                         res = self.dispatch_online_intent(
                             action,
                             selection,
@@ -3183,7 +3312,9 @@ impl Job {
                 });
                 match direct_res {
                     Ok(out) => {
-                        *intent_hit = Some(intent_label(action));
+                        if !self.stop.skip.load(Ordering::Acquire) {
+                            *intent_hit = Some(intent_label(action));
+                        }
                         return Ok(out);
                     }
                     Err(err)
@@ -3978,7 +4109,7 @@ impl Job {
             )));
         }
 
-        let adapter = crate::services::service_adapter(service);
+        let adapter = self.settings.service_adapter_for(service);
         if crate::services::supports_sdk_llm(service) || adapter == "custom" {
             let key = crate::services::credential(self.credentials.clone(), &service.account())?
                 .filter(|s| !s.trim().is_empty())
@@ -4064,11 +4195,15 @@ impl Job {
                 editable,
             }) = route.direct_action(text)
         {
+            self.send(Event::Processing(Stage::Smart))?;
             let has_selection = !selection.trim().is_empty();
             let direct_res = local_runtime()?.block_on(async {
                 tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => Err("已取消处理".into()),
+                    _ = self.stop.skip.cancelled() => {
+                        self.with_punctuation(text).map(Output::Text)
+                    }
                     res = self.dispatch_online_intent(
                         action,
                         selection,
@@ -4081,7 +4216,9 @@ impl Job {
             });
             match direct_res {
                 Ok(out) => {
-                    *intent_hit = Some(intent_label(action));
+                    if !self.stop.skip.load(Ordering::Acquire) {
+                        *intent_hit = Some(intent_label(action));
+                    }
                     return Ok(out);
                 }
                 Err(err)
@@ -4923,7 +5060,7 @@ async fn stream_live_llm_translation(
         .map_err(|_| "插件大模型线程异常退出".to_owned())?
         .and_then(|res| crate::services::final_text_from_output(&res.output));
     }
-    let adapter = crate::services::service_adapter(service);
+    let adapter = p.service_adapter_for(service);
     if crate::services::supports_sdk_llm(service) || adapter == "custom" {
         let account = service.account();
         if let Some(key) = crate::services::credential(dir.clone(), &account)?
@@ -5285,8 +5422,10 @@ struct ModelProcess {
 
 impl Drop for ModelProcess {
     fn drop(&mut self) {
-        if self.resident_owned {
-            sayit_sdk_host::local_llm::release(Some(&self.spec.plugin_id));
+        if self.resident_owned
+            && !sayit_sdk_host::local_llm::release_if_idle(&self.spec.plugin_id)
+        {
+            residency::wake_reconcile_polish();
         }
     }
 }

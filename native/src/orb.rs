@@ -837,10 +837,17 @@ fn handle_action(s: Studio, action: OrbAction) {
                 (dragged, ctrl.permanent_visible && !ctrl.transient_visible)
             });
             if was_dragging
-                && save_permanent
-                && let Some((x, y, _)) = MIRRORS.rect()
+                && let Some((x, y, sz)) = MIRRORS.rect()
             {
-                s.prefs.update(|p| p.orb.position = Some((x, y)));
+                let (work, _, _) = monitor_metrics_at(x + sz / 2, y + sz / 2);
+                let (cx, cy) = clamp_origin(x, y, sz, work);
+                if (cx, cy) != (x, y) {
+                    MIRRORS.set_rect(cx, cy, sz);
+                    host::post_if_started::<OrbWindow>(Command::MoveTo { x: cx, y: cy });
+                }
+                if save_permanent {
+                    s.prefs.update(|p| p.orb.position = Some((cx, cy)));
+                }
             }
         }
         OrbAction::Click(OrbClickAction::Activate) => {
@@ -850,8 +857,20 @@ fn handle_action(s: Studio, action: OrbAction) {
                 show_busy_feedback(s);
                 return;
             }
-            let armed = CTRL.with(|cell| cell.borrow_mut().armed.take());
-            if let Some(gesture) = armed {
+            let transient_gesture = CTRL.with(|cell| {
+                let mut ctrl = cell.borrow_mut();
+                if let Some(g) = ctrl.armed.take() {
+                    return Some(g);
+                }
+                if ctrl.transient_visible && !ctrl.busy_only && !ctrl.session_active {
+                    ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
+                    ctrl.pending_submit = None;
+                    ctrl.last_error = None;
+                    return ctrl.last_transient_gesture;
+                }
+                None
+            });
+            if let Some(gesture) = transient_gesture {
                 // 若前台已切到其他外部窗口则自动跟进最新前台目标；仍为本进程时校验旧目标存活，无目标时走悬浮球剪贴板兜底。
                 let fg = Target::foreground().filter(|t| !t.is_own_process());
                 let active_target = fg.or_else(|| gesture.target.filter(|t| t.is_alive()));
@@ -1033,13 +1052,13 @@ fn handle_action(s: Studio, action: OrbAction) {
             settle_to_rest(s);
         }
         OrbAction::Context(OrbContextAction::DismissSubmit) => {
-            let (transient, epoch) = CTRL.with(|cell| {
+            let (transient, had_submit, epoch) = CTRL.with(|cell| {
                 let mut ctrl = cell.borrow_mut();
                 ctrl.feedback_epoch = ctrl.feedback_epoch.wrapping_add(1);
-                ctrl.pending_submit = None;
-                (ctrl.session_transient, ctrl.feedback_epoch)
+                let had_submit = ctrl.pending_submit.take().is_some();
+                (ctrl.session_transient, had_submit, ctrl.feedback_epoch)
             });
-            if transient {
+            if transient && had_submit {
                 schedule_rearm_or_settle(s, epoch, 0);
             } else {
                 settle_to_rest(s);
@@ -1057,7 +1076,10 @@ pub(crate) fn shutdown() {
     crate::orb_menu::hide();
     CTRL.with(|cell| {
         let mut ctrl = cell.borrow_mut();
+        ctrl.configured = false;
         ctrl.session_active = false;
+        ctrl.session_transient = false;
+        ctrl.busy_only = false;
         ctrl.armed = None;
         ctrl.pending_submit = None;
         ctrl.last_error = None;

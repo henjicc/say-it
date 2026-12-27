@@ -1979,6 +1979,24 @@ fn apply_windows_hotkeys(
     reg_errors
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn dictation_esc_active(s: Studio) -> bool {
+    match s.busy.get() {
+        Some((
+            Page::Dictation,
+            Activity::Preparing | Activity::Mic | Activity::Processing,
+        )) => true,
+        Some((Page::Assistant, Activity::Preparing | Activity::Mic)) => {
+            !s.interpreting.active.get()
+        }
+        Some((Page::Assistant, Activity::Processing)) => {
+            !s.interpreting.active.get()
+                && (s.output.get().is_some() || s.answer.with(|c| c.active_voice()))
+        }
+        _ => false,
+    }
+}
+
 pub fn bind(s: Studio, global: bool) {
     if s.preview {
         return;
@@ -1990,14 +2008,7 @@ pub fn bind(s: Studio, global: bool) {
         }
         start_win_hotkey_task(s);
         effect(move || {
-            let active = matches!(
-                s.busy.get(),
-                Some((
-                    Page::Dictation | Page::Assistant,
-                    Activity::Preparing | Activity::Mic | Activity::Processing
-                ))
-            );
-            crate::win_hotkey::set_dictation_active(active);
+            crate::win_hotkey::set_dictation_active(dictation_esc_active(s));
         });
         let keys = computed(move || s.prefs.with(|p| p.shortcuts.clone()));
         let assistants =
@@ -2210,14 +2221,7 @@ pub fn bind(s: Studio, global: bool) {
                 });
             }
             effect(move || {
-                let active = matches!(
-                    s.busy.get(),
-                    Some((
-                        Page::Dictation | Page::Assistant,
-                        Activity::Preparing | Activity::Mic | Activity::Processing
-                    ))
-                );
-                macos::set_dictation_active(active);
+                macos::set_dictation_active(dictation_esc_active(s));
             });
             cleanup(macos::stop);
 

@@ -8,9 +8,13 @@ pub fn set_storage_corrupt_readonly(readonly: bool) {
     STORAGE_CORRUPT_READONLY.store(readonly, Ordering::Release);
 }
 
+pub fn is_storage_corrupt_readonly() -> bool {
+    STORAGE_CORRUPT_READONLY.load(Ordering::Acquire)
+}
+
 pub fn save(p: &Preferences) -> Result<(), String> {
     if STORAGE_CORRUPT_READONLY.load(Ordering::Acquire) {
-        return Err("本地设置文件（storage.json）已损坏，已暂停保存，请先修复或重置数据".into());
+        return Err("本地设置文件处于只读保护状态，已暂停保存，请先修复问题后重启或重置数据".into());
     }
     let encoded = serde_json::to_string(p).map_err(|e| format!("偏好编码失败：{e}"))?;
     if let Some(path) = direct_override_storage_path() {
@@ -434,9 +438,14 @@ fn dictation_profiles_migrate_legacy_snapshots_and_resolve_priority_safely() {
     assert!(cloud_job.polish);
     assert_eq!(cloud_job.level, 0);
     assert_eq!(cloud_job.polish_min_chars, 0);
+    // 未获得全局在线读屏授权前，方案预设不得绕过隐私授权静默开启在线读屏。
+    assert!(!cloud_job.context_enabled());
+    assert!(!cloud_job.force_allow_blocked_context);
+    assert!(cloud_job.allow_unredacted);
+    cloud_job.context_online_notice_dismissed = true;
+    cloud_job.apply_dictation_profile(&formal);
     assert!(cloud_job.context_enabled());
     assert!(cloud_job.force_allow_blocked_context);
-    assert!(cloud_job.allow_unredacted);
 
     // 同键不同触发方式（单击 vs 长按）在 upgrade_profiles 中互不清空
     let mut dual_mode = Preferences::default();
@@ -638,10 +647,28 @@ fn reject_storage_symlink(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-fn write_storage_item_atomic(
+fn read_storage_item(path: &std::path::Path, key: &str) -> Result<Option<String>, String> {
+    reject_storage_symlink(path)?;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("读取本地设置文件失败：{err}")),
+    };
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("本地设置文件（storage.json）已损坏：{e}"))?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| "本地设置文件（storage.json）格式异常".to_string())?;
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("本地设置中的 {key} 字段格式异常")),
+    }
+}
+
+fn write_storage_map_atomic(
     path: &std::path::Path,
-    key: &str,
-    value: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
     use std::io::Write;
     let parent = path.parent().ok_or("无法定位设置文件目录")?;
@@ -649,21 +676,8 @@ fn write_storage_item_atomic(
     reject_storage_symlink(parent)?;
     reject_storage_symlink(path)?;
 
-    let mut map = match std::fs::read(path) {
-        Ok(bytes) => {
-            let parsed: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("本地设置文件（storage.json）已损坏，已拒绝覆盖：{e}"))?;
-            parsed
-                .as_object()
-                .cloned()
-                .ok_or_else(|| "本地设置文件（storage.json）格式异常，已拒绝覆盖".to_string())?
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
-        Err(err) => return Err(format!("读取本地设置文件失败：{err}")),
-    };
-    map.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
-    let payload =
-        serde_json::to_vec(&serde_json::Value::Object(map)).map_err(|e| format!("偏好编码失败：{e}"))?;
+    let payload = serde_json::to_vec(&serde_json::Value::Object(map.clone()))
+        .map_err(|e| format!("偏好编码失败：{e}"))?;
 
     let tmp = parent.join(format!(
         ".storage.json.{}.tmp",
@@ -687,14 +701,131 @@ fn write_storage_item_atomic(
             .map_err(|e| format!("刷盘临时设置文件失败：{e}"))?;
         drop(file);
         reject_storage_symlink(path)?;
-        replace_storage_file_atomic(&tmp, path)
-            .map_err(|e| format!("偏好保存失败：{e}"))?;
+        replace_storage_file_atomic(&tmp, path).map_err(|e| format!("偏好保存失败：{e}"))?;
         Ok(())
     })();
     if write_res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     write_res
+}
+
+fn mutate_storage_item_atomic(
+    path: &std::path::Path,
+    key: &str,
+    value: Option<&str>,
+) -> Result<(), String> {
+    if value.is_none()
+        && matches!(
+            std::fs::symlink_metadata(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
+    {
+        return Ok(());
+    }
+    reject_storage_symlink(path)?;
+
+    let mut map = match std::fs::read(path) {
+        Ok(bytes) => {
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("本地设置文件（storage.json）已损坏，已拒绝覆盖：{e}"))?;
+            parsed
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "本地设置文件（storage.json）格式异常，已拒绝覆盖".to_string())?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(err) => return Err(format!("读取本地设置文件失败：{err}")),
+    };
+    match value {
+        Some(val) => {
+            map.insert(key.to_owned(), serde_json::Value::String(val.to_owned()));
+        }
+        None => {
+            if map.remove(key).is_none() {
+                return Ok(());
+            }
+        }
+    }
+    write_storage_map_atomic(path, &map)
+}
+
+fn reset_storage_file_for_factory_reset(path: &std::path::Path) -> Result<(), String> {
+    reject_storage_symlink(path)?;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("读取本地设置文件失败：{err}")),
+    };
+    if let Some(mut map) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+    {
+        let removed_prefs = map.remove("preferences").is_some();
+        let removed_pending = map.remove("formal_pending_plugin_routes_v1").is_some();
+        if !removed_prefs && !removed_pending {
+            return Ok(());
+        }
+        return write_storage_map_atomic(path, &map);
+    }
+    // 损坏或非法 JSON 的 storage.json 先备份再原子写入空对象 {}，确保 --data-dir 重置可恢复。
+    if let Some(parent) = path.parent() {
+        reject_storage_symlink(parent)?;
+    }
+    let bak_path = path.with_file_name("storage.json.corrupt-reset.bak");
+    reject_storage_symlink(&bak_path)?;
+    std::fs::write(&bak_path, &bytes)
+        .map_err(|e| format!("备份损坏的设置文件失败：{e}"))?;
+    write_storage_map_atomic(path, &serde_json::Map::new())
+}
+
+pub(crate) fn reset_storage_for_factory_reset() -> Result<(), String> {
+    if let Some(path) = direct_override_storage_path() {
+        return reset_storage_file_for_factory_reset(&path);
+    }
+    let _ = Storage::remove_item("preferences");
+    let _ = Storage::remove_item("formal_pending_plugin_routes_v1");
+    Ok(())
+}
+
+fn write_storage_item_atomic(
+    path: &std::path::Path,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    mutate_storage_item_atomic(path, key, Some(value))
+}
+
+fn remove_storage_item_atomic(path: &std::path::Path, key: &str) -> Result<(), String> {
+    mutate_storage_item_atomic(path, key, None)
+}
+
+pub(crate) fn storage_get_item(key: &str) -> Result<Option<String>, String> {
+    if let Some(path) = direct_override_storage_path() {
+        return read_storage_item(&path, key);
+    }
+    Ok(Storage::get_item(key))
+}
+
+pub(crate) fn storage_set_item(key: &str, value: &str) -> Result<(), String> {
+    if is_storage_corrupt_readonly() {
+        return Err("配置处于只读保护状态".into());
+    }
+    if let Some(path) = direct_override_storage_path() {
+        return write_storage_item_atomic(&path, key, value);
+    }
+    Storage::set_item(key, value).map_err(|e| format!("存储写入失败：{e}"))
+}
+
+pub(crate) fn storage_remove_item(key: &str) -> Result<(), String> {
+    if is_storage_corrupt_readonly() {
+        return Err("配置处于只读保护状态".into());
+    }
+    if let Some(path) = direct_override_storage_path() {
+        return remove_storage_item_atomic(&path, key);
+    }
+    let _ = Storage::remove_item(key);
+    Ok(())
 }
 
 fn storage_file_path() -> Option<std::path::PathBuf> {
@@ -738,6 +869,56 @@ pub(crate) fn inspect_storage_preferences(
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+struct StartupMigrationOutcome {
+    imported: bool,
+    toast_error: Option<String>,
+    readonly_error: Option<String>,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn apply_startup_migration_result(
+    loaded_is_none: bool,
+    prefs: &mut Preferences,
+    result: Result<Option<Preferences>, String>,
+) -> StartupMigrationOutcome {
+    match result {
+        Ok(Some(imported)) => {
+            *prefs = imported;
+            StartupMigrationOutcome {
+                imported: true,
+                toast_error: None,
+                readonly_error: None,
+            }
+        }
+        Ok(None) => StartupMigrationOutcome {
+            imported: false,
+            toast_error: None,
+            readonly_error: None,
+        },
+        Err(error) => {
+            if loaded_is_none {
+                // 首次升级进入原生且正式版状态/数据目录读取失败时，禁止把默认空白偏好写入 storage.json，
+                // 并关闭不可跳过的强制新手引导，让用户修复状态或重新挂载外置盘后重启重试。
+                prefs.needs_setup = false;
+                StartupMigrationOutcome {
+                    imported: false,
+                    toast_error: None,
+                    readonly_error: Some(format!(
+                        "正式版设置迁移失败，已切换为只读保护：{error}"
+                    )),
+                }
+            } else {
+                StartupMigrationOutcome {
+                    imported: false,
+                    toast_error: Some(format!("正式版设置迁移失败：{error}")),
+                    readonly_error: None,
+                }
+            }
+        }
+    }
+}
+
 pub fn preferences(
     persist: bool,
     message: Signal<String>,
@@ -768,28 +949,37 @@ pub fn preferences(
         .ok()
         .and_then(|v| v.clone())
         .unwrap_or_else(|| fresh_install_preferences(persist && loaded.is_ok()));
+    #[allow(unused_mut)]
+    let mut migration_readonly_error: Option<String> = None;
     #[cfg(any(windows, target_os = "macos"))]
     if persist && loaded.is_ok() {
         let fresh = fresh_install_preferences(true);
-        match crate::formal_migration::import_once(
-            loaded.as_ref().ok().and_then(|v| v.as_ref()),
-            &fresh,
-        ) {
-            Ok(Some(imported)) => {
-                prefs = imported;
-                if let Err(error) =
-                    save(&prefs).and_then(|_| crate::formal_migration::mark_imported())
-                {
-                    message.set(format!("正式版设置已读取，但迁移保存失败：{error}"));
-                }
+        let loaded_is_none = matches!(&loaded, Ok(None));
+        let outcome = apply_startup_migration_result(
+            loaded_is_none,
+            &mut prefs,
+            crate::formal_migration::import_once(
+                loaded.as_ref().ok().and_then(|v| v.as_ref()),
+                &fresh,
+            ),
+        );
+        if outcome.imported {
+            if let Err(error) =
+                save(&prefs).and_then(|_| crate::formal_migration::mark_imported())
+            {
+                message.set(format!("正式版设置已读取，但迁移保存失败：{error}"));
             }
-            Ok(None) => {}
-            Err(error) => message.set(format!("正式版设置迁移失败：{error}")),
+        } else if let Some(readonly_err) = outcome.readonly_error {
+            set_storage_corrupt_readonly(true);
+            migration_readonly_error = Some(readonly_err);
+        } else if let Some(toast_err) = outcome.toast_error {
+            message.set(toast_err);
         }
     }
+    let can_persist = persist && loaded.is_ok() && migration_readonly_error.is_none();
     normalize_preferences(&mut prefs);
     #[cfg(any(windows, target_os = "macos"))]
-    if persist && loaded.is_ok() {
+    if can_persist {
         if let Some(dir) = crate::services::directory()
             && let Ok(discovered) = crate::services::scan_saved_keys_in_vault(&dir, &prefs)
             && !discovered.is_empty()
@@ -799,8 +989,8 @@ pub fn preferences(
         }
     }
     let signal = signal(prefs);
-    let can_save = signal_bool(persist && loaded.is_ok());
-    let init_error = loaded.err();
+    let can_save = signal_bool(can_persist);
+    let init_error = loaded.err().or(migration_readonly_error);
     if persist {
         effect(move || {
             if !can_save.get() {
@@ -929,6 +1119,120 @@ mod storage_guard_tests {
         // 损坏文件绝不静默覆盖
         std::fs::write(&path, b"{corrupt").unwrap();
         assert!(write_storage_item_atomic(&path, "preferences", &encoded).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_and_remove_storage_item_atomic_handle_missing_present_and_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-nsh-storage-rw-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("storage.json");
+
+        // 文件不存在时读取返回 None，删除静默返回 Ok 且不创建空文件
+        assert_eq!(read_storage_item(&path, "k1").unwrap(), None);
+        remove_storage_item_atomic(&path, "k1").unwrap();
+        assert!(!path.exists());
+
+        write_storage_item_atomic(&path, "k1", "v1").unwrap();
+        write_storage_item_atomic(&path, "k2", "v2").unwrap();
+        assert_eq!(read_storage_item(&path, "k1").unwrap().as_deref(), Some("v1"));
+        assert_eq!(read_storage_item(&path, "k2").unwrap().as_deref(), Some("v2"));
+
+        remove_storage_item_atomic(&path, "k1").unwrap();
+        assert_eq!(read_storage_item(&path, "k1").unwrap(), None);
+        assert_eq!(read_storage_item(&path, "k2").unwrap().as_deref(), Some("v2"));
+
+        // 损坏文件拒绝读取与删除覆写
+        std::fs::write(&path, b"{broken").unwrap();
+        assert!(read_storage_item(&path, "k2").is_err());
+        assert!(remove_storage_item_atomic(&path, "k2").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn startup_migration_failure_on_first_upgrade_enters_readonly_and_skips_onboarding() {
+        let mut prefs = fresh_install_preferences(true);
+        assert!(prefs.needs_setup);
+
+        // 首次升级（loaded == Ok(None)）迁移失败：强制只读保护、不弹出不可关闭新手引导
+        let outcome = apply_startup_migration_result(
+            true,
+            &mut prefs,
+            Err("外置数据目录离线".into()),
+        );
+        assert!(!outcome.imported);
+        assert!(outcome.readonly_error.is_some());
+        assert!(outcome.toast_error.is_none());
+        assert!(!prefs.needs_setup);
+
+        // 已有原生偏好时迁移失败：仅弹窗提示，不锁死已有原生配置
+        let mut existing = fresh_install_preferences(false);
+        let outcome_existing = apply_startup_migration_result(
+            false,
+            &mut existing,
+            Err("读取失败".into()),
+        );
+        assert!(!outcome_existing.imported);
+        assert!(outcome_existing.readonly_error.is_none());
+        assert!(outcome_existing.toast_error.is_some());
+    }
+
+    #[test]
+    fn factory_reset_recovers_corrupt_storage_and_readonly_blocks_storage_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-nsh-storage-reset-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("storage.json");
+
+        // 1. 正常 storage.json 重置：仅移除 preferences 与 formal_pending_plugin_routes_v1，保留其他键。
+        write_storage_item_atomic(&path, "preferences", "{}").unwrap();
+        write_storage_item_atomic(&path, "formal_pending_plugin_routes_v1", "{\"ocr\":null}")
+            .unwrap();
+        write_storage_item_atomic(&path, "keep_marker", "v20").unwrap();
+        reset_storage_file_for_factory_reset(&path).unwrap();
+        assert_eq!(read_storage_item(&path, "preferences").unwrap(), None);
+        assert_eq!(
+            read_storage_item(&path, "formal_pending_plugin_routes_v1").unwrap(),
+            None
+        );
+        assert_eq!(
+            read_storage_item(&path, "keep_marker").unwrap().as_deref(),
+            Some("v20")
+        );
+
+        // 2. 损坏 storage.json 重置：先备份至 storage.json.corrupt-reset.bak 再原子写空对象，后续可正常恢复保存。
+        std::fs::write(&path, b"{broken-json").unwrap();
+        reset_storage_file_for_factory_reset(&path).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("storage.json.corrupt-reset.bak")).unwrap(),
+            b"{broken-json"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        write_storage_item_atomic(&path, "preferences", "{}").unwrap();
+        assert_eq!(
+            read_storage_item(&path, "preferences").unwrap().as_deref(),
+            Some("{}")
+        );
+
+        // 3. 只读保护状态下，storage_set_item / storage_remove_item 必须拒绝修改磁盘。
+        struct ReadonlyGuard(bool);
+        impl Drop for ReadonlyGuard {
+            fn drop(&mut self) {
+                set_storage_corrupt_readonly(self.0);
+            }
+        }
+        let _guard = ReadonlyGuard(is_storage_corrupt_readonly());
+        set_storage_corrupt_readonly(true);
+        assert!(storage_set_item("any_key", "val").is_err());
+        assert!(storage_remove_item("any_key").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -99,6 +99,12 @@ pub const TITLE_ORB: &str = if IS_BETA {
     "说吧!语音输入悬浮球"
 };
 
+pub const TITLE_ORB_MENU: &str = if IS_BETA {
+    "说吧！悬浮球设置 · 测试版"
+} else {
+    "说吧！悬浮球设置"
+};
+
 pub const TITLE_RECORDER: &str = if IS_BETA {
     "说吧！会议录制 · 测试版"
 } else {
@@ -274,6 +280,7 @@ mod tests {
             assert_eq!(TITLE_ANSWER_BUBBLE, "说吧!智能助手气泡");
             assert_eq!(TITLE_INDICATOR, "说吧!语音输入");
             assert_eq!(TITLE_ORB, "说吧!语音输入悬浮球");
+            assert_eq!(TITLE_ORB_MENU, "说吧！悬浮球设置");
             assert_eq!(TITLE_RECORDER, "说吧!会议录制");
             assert_eq!(TITLE_SUBTITLE, "说吧!实时字幕");
             #[cfg(target_os = "macos")]

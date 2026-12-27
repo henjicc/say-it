@@ -973,7 +973,12 @@ fn model_modals_overlay(
                                         });
                                     }
                                     let _ = s.message.try_set(if still_present {
-                                        "已清理测试版副本（正式版共享目录仍有此模型）".into()
+                                        if crate::identity::IS_BETA {
+                                            "已清理测试版副本（正式版共享目录仍有此模型）"
+                                        } else {
+                                            "已清理当前目录副本（外部模型目录仍有此模型）"
+                                        }
+                                        .into()
                                     } else {
                                         format!("已卸载 {name_done}")
                                     });

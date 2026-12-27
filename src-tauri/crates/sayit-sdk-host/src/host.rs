@@ -846,7 +846,9 @@ fn normalize_custom_sdk_base_url(raw: &str) -> String {
 }
 
 fn sdk_llm_profile_for(adapter: &str, endpoint: Option<&str>) -> Result<ProviderProfile, String> {
-    if adapter == "custom" {
+    if adapter == "custom"
+        || endpoint.is_some_and(|raw| !normalize_custom_sdk_base_url(raw).is_empty())
+    {
         let ep = endpoint
             .map(normalize_custom_sdk_base_url)
             .filter(|s| !s.is_empty())
@@ -4035,7 +4037,7 @@ pub fn recognize_plugin_ocr(
 
 // ---------- ACP 本地 Agent（进程内持久化 AcpRuntime） ----------
 
-#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AcpProfile {
     pub id: String,
     pub kind: String,
@@ -4046,6 +4048,8 @@ pub struct AcpProfile {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
+    pub acp_snapshot: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4132,6 +4136,9 @@ fn acp_profile_to_provider(wire: AcpProfile) -> Result<ProviderProfile, String> 
     }
     if !wire.args.is_empty() {
         cfg.insert("args".into(), json!(wire.args));
+    }
+    if let Some(snap) = wire.acp_snapshot.filter(|v| !v.is_null()) {
+        cfg.insert("acpSnapshot".into(), snap);
     }
     Ok(ProviderProfile {
         id,
@@ -4838,5 +4845,37 @@ mod tests {
         std::fs::write(&file, b"not-a-dir").unwrap();
         assert!(clear_all_plugin_webviews(&file).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_profile_to_provider_forwards_acp_snapshot_and_sdk_profile_honors_custom_proxy() {
+        let snap = json!({
+            "ready": true,
+            "supportsImage": true,
+            "modelConfigId": "model",
+            "reasoningConfigId": "thought_level"
+        });
+        let provider = acp_profile_to_provider(AcpProfile {
+            id: "acp-codex-1".into(),
+            kind: "acp:codex".into(),
+            display_name: "Codex".into(),
+            keep_loaded: true,
+            command: String::new(),
+            args: Vec::new(),
+            acp_snapshot: Some(snap.clone()),
+        })
+        .unwrap();
+        assert_eq!(provider.config.get("acpSnapshot"), Some(&snap));
+
+        let proxy_profile = sdk_llm_profile_for(
+            "openai",
+            Some("https://proxy.example.org/v1/chat/completions"),
+        )
+        .unwrap();
+        assert_eq!(proxy_profile.kind, "llm:custom");
+        assert_eq!(
+            proxy_profile.config["endpoint"],
+            json!("https://proxy.example.org/v1")
+        );
     }
 }

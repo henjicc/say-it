@@ -3820,6 +3820,18 @@ mod tests {
             t_for(Locale::ZhHant, "正在执行工具（失败）"),
             "正在執行工具（失敗）"
         );
+        assert_eq!(
+            t_for(Locale::En, "松开以导入字幕文件"),
+            "Release to import subtitle file"
+        );
+        assert_eq!(
+            t_for(Locale::En, "用于模型对比识别"),
+            "For model comparison"
+        );
+        assert_eq!(
+            t_for(Locale::En, "后台听写任务异常中止"),
+            "Background dictation task aborted unexpectedly"
+        );
         // 未知用户内容原样保留
         assert_eq!(
             t_for(Locale::En, "明天下午三点在会议室讨论"),

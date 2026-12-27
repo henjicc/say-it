@@ -595,7 +595,11 @@ pub struct UpdaterPrefs {
 impl Default for UpdaterPrefs {
     fn default() -> Self {
         Self {
-            channel: "stable".into(),
+            channel: if env!("CARGO_PKG_VERSION").contains('-') {
+                "auto".into()
+            } else {
+                "stable".into()
+            },
             auto_check: true,
             ignored_app_version: String::new(),
             dismissed_update_signature: String::new(),
@@ -605,8 +609,14 @@ impl Default for UpdaterPrefs {
 
 impl UpdaterPrefs {
     pub fn normalize(&mut self) {
-        if !matches!(self.channel.as_str(), "stable" | "beta") {
-            self.channel = "stable".into();
+        let trimmed = self.channel.trim();
+        match trimmed {
+            "stable" | "beta" | "auto" | "" => {
+                if self.channel != trimmed {
+                    self.channel = trimmed.to_owned();
+                }
+            }
+            _ => self.channel = Self::default().channel,
         }
     }
 }
@@ -1028,7 +1038,7 @@ impl Default for ImeSettings {
             ranking_mode: "msime".into(),
             ai_correction_enabled: true,
             ai_completion_enabled: false,
-            grammar_model_enabled: true,
+            grammar_model_enabled: false,
         }
     }
 }
@@ -1139,6 +1149,8 @@ pub struct Profile {
     pub asr_model: Option<String>,
     pub llm_route: Option<String>,
     pub screen_context: Option<bool>,
+    #[serde(default)]
+    pub screen_context_approved_service: Option<String>,
     pub redaction: Option<bool>,
     pub context_note: Option<String>,
     pub processing_mode: ProfileProcessingMode,
@@ -1177,6 +1189,7 @@ impl Default for Profile {
             asr_model: None,
             llm_route: None,
             screen_context: None,
+            screen_context_approved_service: None,
             redaction: None,
             context_note: None,
             processing_mode: ProfileProcessingMode::Inherit,
@@ -1704,6 +1717,16 @@ impl Preferences {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            profile.screen_context_approved_service = if profile.screen_context == Some(true) {
+                profile
+                    .screen_context_approved_service
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
             profile.context_note = profile
                 .context_note
                 .as_deref()
@@ -1870,12 +1893,28 @@ impl Preferences {
                 self.force_allow_blocked_context = false;
             }
             Some(true) => {
-                self.force_allow_blocked_context = true;
                 if let Some(service) = self.dictation_service().cloned() {
-                    self.read_context = crate::context::Permission::Online(service);
+                    let online_authorized = self.context_online_notice_dismissed
+                        || matches!(
+                            &self.read_context,
+                            crate::context::Permission::Online(approved) if approved.same_target(&service)
+                        )
+                        || profile.screen_context_approved_service.as_deref()
+                            == Some(service.id.as_str());
+                    if online_authorized {
+                        self.force_allow_blocked_context = true;
+                        self.read_context = crate::context::Permission::Online(service);
+                    } else {
+                        self.clear_context_access();
+                        self.force_allow_blocked_context = false;
+                    }
                 } else if self.execution != ExecutionMode::Cloud && self.dictation_route().is_none()
                 {
+                    self.force_allow_blocked_context = true;
                     self.read_context = crate::context::Permission::WindowLocal;
+                } else {
+                    self.clear_context_access();
+                    self.force_allow_blocked_context = false;
                 }
             }
             None => {}
@@ -3592,5 +3631,124 @@ mod tests {
 
         p.context = "纯静态上下文".into();
         assert_eq!(p.render_context_preview(), "纯静态上下文");
+    }
+
+    #[test]
+    fn updater_prefs_preserves_auto_and_empty_channels_and_ime_grammar_defaults_false() {
+        assert!(!ImeSettings::default().grammar_model_enabled);
+
+        for valid in ["auto", "", "stable", "beta"] {
+            let mut prefs = UpdaterPrefs {
+                channel: format!("  {valid}  "),
+                ..Default::default()
+            };
+            prefs.normalize();
+            assert_eq!(prefs.channel, valid);
+        }
+        let mut invalid = UpdaterPrefs {
+            channel: "nightly".into(),
+            ..Default::default()
+        };
+        invalid.normalize();
+        assert_eq!(invalid.channel, UpdaterPrefs::default().channel);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn dictation_profile_screen_context_enforces_global_online_authorization() {
+        let svc_a = Service {
+            id: "online-llm-a".into(),
+            endpoint: "https://api.openai.com/v1/chat/completions".into(),
+            model: "gpt-4o-mini".into(),
+            ..Default::default()
+        };
+        let svc_b = Service {
+            id: "online-llm-b".into(),
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            model: "deepseek-chat".into(),
+            ..Default::default()
+        };
+        let profile = Profile::preset_formal_writing();
+        assert_eq!(profile.screen_context, Some(true));
+        assert_eq!(profile.screen_context_approved_service, None);
+
+        // 1. 预设未确认且全局未授权在线读屏时，方案不得静默授予在线读屏权限。
+        let mut unauth = Preferences {
+            execution: ExecutionMode::Cloud,
+            services: vec![svc_a.clone(), svc_b.clone()],
+            ..Default::default()
+        };
+        unauth
+            .selection
+            .routes
+            .insert(crate::services::DICTATION_POLISH.into(), svc_a.id.clone());
+        unauth.apply_dictation_profile(&profile);
+        assert_eq!(unauth.read_context, crate::context::Permission::Off);
+        assert!(!unauth.force_allow_blocked_context);
+
+        // 2. 用户在 ProfileOnlineSwitch 弹窗确认开启 svc_a 后，方案仅对 svc_a 生效，绝不泄漏给 svc_b。
+        let mut approved_a = profile.clone();
+        approved_a.screen_context_approved_service = Some(svc_a.id.clone());
+        let mut run_a = unauth.clone();
+        run_a.apply_dictation_profile(&approved_a);
+        assert_eq!(
+            run_a.read_context,
+            crate::context::Permission::Online(svc_a.clone())
+        );
+        assert!(run_a.force_allow_blocked_context);
+
+        let mut run_b = unauth.clone();
+        run_b
+            .selection
+            .routes
+            .insert(crate::services::DICTATION_POLISH.into(), svc_b.id.clone());
+        run_b.apply_dictation_profile(&approved_a);
+        assert_eq!(run_b.read_context, crate::context::Permission::Off);
+        assert!(!run_b.force_allow_blocked_context);
+
+        // 3. 全局仅授权 Permission::Online(svc_a) 时，必须严守 same_target，不得泄漏给 svc_b 或改端点的同 ID 服务。
+        let mut global_a = unauth.clone();
+        global_a.read_context = crate::context::Permission::Online(svc_a.clone());
+        let mut global_match = global_a.clone();
+        global_match.apply_dictation_profile(&profile);
+        assert_eq!(
+            global_match.read_context,
+            crate::context::Permission::Online(svc_a.clone())
+        );
+        assert!(global_match.force_allow_blocked_context);
+
+        let mut global_mismatch = global_a.clone();
+        let mut profile_to_b = profile.clone();
+        profile_to_b.llm_route = Some(svc_b.id.clone());
+        global_mismatch.apply_dictation_profile(&profile_to_b);
+        assert_eq!(global_mismatch.read_context, crate::context::Permission::Off);
+        assert!(!global_mismatch.force_allow_blocked_context);
+
+        // 4. 已勾选“不再提醒”时允许对应在线服务开启读屏。
+        let mut dismissed = unauth.clone();
+        dismissed.context_online_notice_dismissed = true;
+        dismissed.apply_dictation_profile(&profile);
+        assert_eq!(
+            dismissed.read_context,
+            crate::context::Permission::Online(svc_a.clone())
+        );
+        assert!(dismissed.force_allow_blocked_context);
+
+        // 5. 手动关闭或切回跟随全局时，upgrade_profiles 清空方案级在线授权记录。
+        let mut cleanup_prefs = Preferences::default();
+        let mut cleared = approved_a.clone();
+        cleared.screen_context = None;
+        cleanup_prefs.profiles.push(cleared);
+        cleanup_prefs.upgrade_profiles();
+        assert_eq!(cleanup_prefs.profiles[0].screen_context_approved_service, None);
+
+        // 6. 走本地润色时，方案可独立开启本地读屏。
+        let mut local = Preferences {
+            execution: ExecutionMode::Local,
+            ..Default::default()
+        };
+        local.apply_dictation_profile(&profile);
+        assert_eq!(local.read_context, crate::context::Permission::WindowLocal);
+        assert!(local.force_allow_blocked_context);
     }
 }

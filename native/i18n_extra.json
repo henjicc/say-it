@@ -5798,5 +5798,93 @@
   "检测到显卡驱动已更新，本地语音模型已临时切换至 CPU；重启「说吧！」后可恢复 GPU 加速": [
     "偵測到顯示卡驅動程式已更新，本機語音模型已暫時切換至 CPU；重新啟動「說吧！」後可恢復 GPU 加速",
     "GPU driver update detected. Local speech model switched to CPU temporarily; restart SayIt to restore GPU acceleration."
+  ],
+  "松开以导入字幕文件": [
+    "放開以匯入字幕檔案",
+    "Release to import subtitle file"
+  ],
+  "支持 SRT、VTT 字幕文件": [
+    "支援 SRT、VTT 字幕檔案",
+    "Supports SRT and VTT subtitle files"
+  ],
+  "松开以导入音视频文件": [
+    "放開以匯入音影片檔案",
+    "Release to import audio or video file"
+  ],
+  "用于文件转写": [
+    "用於檔案轉錄",
+    "For file transcription"
+  ],
+  "用于生成字幕": [
+    "用於產生字幕",
+    "For generating subtitles"
+  ],
+  "松开以导入对比音频": [
+    "放開以匯入對比音訊",
+    "Release to import comparison audio"
+  ],
+  "用于模型对比识别": [
+    "用於模型對比辨識",
+    "For model comparison"
+  ],
+  "说吧！悬浮球设置": [
+    "說吧！懸浮球設定",
+    "SayIt Orb Settings"
+  ],
+  "说吧！悬浮球设置 · 测试版": [
+    "說吧！懸浮球設定 · 測試版",
+    "SayIt Orb Settings · Beta"
+  ],
+  "后台听写任务异常中止": [
+    "背景聽寫任務異常中止",
+    "Background dictation task aborted unexpectedly"
+  ],
+  "请先完成首次设置引导后再查看更新": [
+    "請先完成首次設定引導後再檢視更新",
+    "Complete first-time setup before viewing updates"
+  ],
+  "重试启动服务": [
+    "重試啟動服務",
+    "Retry Server"
+  ],
+  "取消启动": [
+    "取消啟動",
+    "Cancel"
+  ],
+  "找不到数据目录": [
+    "找不到資料目錄",
+    "Unable to locate data directory"
+  ],
+  "找不到数据目录，已跳过采集": [
+    "找不到資料目錄，已略過採集",
+    "Unable to locate data directory; collection skipped"
+  ],
+  "无法定位数据目录": [
+    "無法定位資料目錄",
+    "Unable to locate data directory"
+  ],
+  "本地字幕服务凭据无效。": [
+    "本機字幕服務憑證無效。",
+    "Invalid local subtitle service credentials."
+  ],
+  "数据目录已变更，需重启应用生效。为避免模型落入旧目录，请先完成引导并在重启后再下载。": [
+    "資料目錄已變更，需重新啟動應用程式生效。為避免模型落入舊目錄，請先完成引導並在重新啟動後再下載。",
+    "Data folder changed and requires restarting the app. Finish setup and restart before downloading models."
+  ],
+  "下载的模型保存在应用数据目录中，优先于此目录。本地翻译和纪要需要对应的 SayIt Polish 本地模型。": [
+    "下載的模型儲存在應用程式資料目錄中，優先於此目錄。本機翻譯和紀要需要對應的 SayIt Polish 本機模型。",
+    "Downloaded models are stored in the app data directory and take precedence over this folder. Local translation and summaries require the corresponding SayIt Polish local model."
+  ],
+  "尚未授予系统麦克风权限，首次开始听写时将弹出授权提示，或可前往系统设置开启。": [
+    "尚未授予系統麥克風權限，首次開始聽寫時將彈出授權提示，或可前往系統設定開啟。",
+    "Microphone permission not yet granted. You will be prompted on first dictation, or enable it in System Settings."
+  ],
+  "已打开安装包映像，即将退出旧版本以便拖入「应用程序」文件夹完成更新…": [
+    "已開啟安裝套件映像，即將結束舊版本以便拖入「應用程式」資料夾完成更新…",
+    "Installer disk image opened. Quitting the current version so you can drag SayIt into Applications…"
+  ],
+  "请先结束当前录音、转写、字幕输出、输入法、插件、数据目录或下载任务后再安装更新": [
+    "請先結束目前錄音、轉錄、字幕輸出、輸入法、外掛、資料目錄或下載任務後再安裝更新",
+    "Finish active recording, transcription, subtitle output, IME, plugin, data directory, or download tasks before installing the update"
   ]
 }

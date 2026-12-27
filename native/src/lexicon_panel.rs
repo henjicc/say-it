@@ -333,6 +333,35 @@ pub(crate) fn schedule_push(s: Studio) {
     schedule_push_internal(s, true);
 }
 
+fn build_customization_provider_config(
+    prefs: &crate::application::Preferences,
+    provider: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut cfg = serde_json::Map::new();
+    if let Some(map) = prefs.provider_config.get(provider) {
+        for (k, v) in map {
+            cfg.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(cp) = prefs.custom_providers.iter().find(|c| c.id == provider) {
+        if !cp.kind.trim().is_empty() && !cfg.contains_key("kind") {
+            cfg.insert("kind".into(), serde_json::Value::String(cp.kind.clone()));
+        }
+        let adapter = cp.adapter();
+        if !adapter.is_empty() && !cfg.contains_key("adapter") {
+            cfg.insert(
+                "adapter".into(),
+                serde_json::Value::String(adapter.to_owned()),
+            );
+        }
+        let ep = cp.endpoint.trim();
+        if !ep.is_empty() && !cfg.contains_key("endpoint") {
+            cfg.insert("endpoint".into(), serde_json::Value::String(ep.to_owned()));
+        }
+    }
+    cfg
+}
+
 fn push_now(s: Studio) {
     if s.preview || s.resetting.get_untracked() {
         return;
@@ -382,9 +411,10 @@ fn push_now(s: Studio) {
                     } else {
                         Default::default()
                     };
-                    crate::engine::cloud::customization_sync(
+                    crate::engine::cloud::customization_sync_with_config(
                         dir.clone(),
                         &target.id,
+                        build_customization_provider_config(&prefs_snap, &target.id),
                         CustomizationOp::Push {
                             hotwords: hotwords.clone(),
                             existing_ids: target_existing,
@@ -540,9 +570,10 @@ fn pull_now(s: Studio) {
                     &cancel,
                 )
             } else {
-                crate::engine::cloud::customization_sync(
+                crate::engine::cloud::customization_sync_with_config(
                     dir,
                     &target.id,
+                    build_customization_provider_config(&prefs_snap, &target.id),
                     CustomizationOp::Pull,
                     &cancel,
                 )
@@ -689,9 +720,10 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
                     } else {
                         Default::default()
                     };
-                    crate::engine::cloud::customization_sync(
+                    crate::engine::cloud::customization_sync_with_config(
                         dir.clone(),
                         &target.id,
+                        build_customization_provider_config(&prefs_snap, &target.id),
                         CustomizationOp::Clear {
                             existing_ids: target_existing,
                         },
@@ -2349,5 +2381,50 @@ mod tests {
 
         p.execution = ExecutionMode::Local;
         assert!(sync_providers_for(&p).is_empty());
+    }
+
+    #[test]
+    fn build_customization_provider_config_reads_live_workspace_id_and_custom_endpoint() {
+        use crate::application::CustomProvider;
+
+        let mut p = Preferences::default();
+        p.provider_config
+            .entry("bailian".into())
+            .or_default()
+            .insert("workspaceId".into(), serde_json::json!("ws-live-42"));
+        let builtin = build_customization_provider_config(&p, "bailian");
+        assert_eq!(
+            builtin.get("workspaceId").and_then(|v| v.as_str()),
+            Some("ws-live-42")
+        );
+
+        p.custom_providers.push(CustomProvider {
+            id: "llm-bailian-work".into(),
+            kind: "llm:bailian".into(),
+            display_name: "百炼企业".into(),
+            endpoint: "https://proxy.example.com/compatible-mode/v1".into(),
+            ..Default::default()
+        });
+        p.provider_config
+            .entry("llm-bailian-work".into())
+            .or_default()
+            .insert("workspaceId".into(), serde_json::json!("ws-corp"));
+        let custom = build_customization_provider_config(&p, "llm-bailian-work");
+        assert_eq!(
+            custom.get("workspaceId").and_then(|v| v.as_str()),
+            Some("ws-corp")
+        );
+        assert_eq!(
+            custom.get("kind").and_then(|v| v.as_str()),
+            Some("llm:bailian")
+        );
+        assert_eq!(
+            custom.get("adapter").and_then(|v| v.as_str()),
+            Some("bailian")
+        );
+        assert_eq!(
+            custom.get("endpoint").and_then(|v| v.as_str()),
+            Some("https://proxy.example.com/compatible-mode/v1")
+        );
     }
 }

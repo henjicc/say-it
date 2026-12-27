@@ -63,20 +63,26 @@ impl TrackWriter {
                 }
                 Err(_) => break,
             };
+            let mut resampled = Vec::new();
+            input.converter.push(&chunk.samples, &mut |pcm| {
+                resampled.extend_from_slice(pcm);
+                Ok(())
+            })?;
             let at = samples(chunk.at.saturating_duration_since(start));
-            if at > self.written + HOLD {
-                let mut gap = at - self.written;
+            let incoming = resampled.len();
+            if at > self.written + incoming + HOLD {
+                let mut gap = at - self.written - incoming;
                 while gap > 0 {
                     let n = gap.min(MIX_BLOCK);
                     self.append(&silence[..n])?;
                     gap -= n;
                 }
             }
-            input.converter.push(&chunk.samples, &mut |pcm| {
-                energy += pcm.iter().map(|v| v * v).sum::<f32>();
-                count += pcm.len();
-                self.append(pcm)
-            })?;
+            if !resampled.is_empty() {
+                energy += resampled.iter().map(|v| v * v).sum::<f32>();
+                count += resampled.len();
+                self.append(&resampled)?;
+            }
         }
         if input.overrun.load(Ordering::Acquire) {
             return Err("录音缓冲已满".into());
@@ -329,5 +335,35 @@ mod tests {
         assert!(!out.exists());
         let _ = std::fs::remove_file(&t1.0);
         let _ = std::fs::remove_file(&t2.0);
+    }
+
+    #[test]
+    fn read_capture_subtracts_incoming_chunk_from_silence_gap() {
+        let path = std::env::temp_dir().join(format!("sayit-gap-{}.wav", uuid::Uuid::new_v4()));
+        let mut tw = TrackWriter::create(path.clone()).unwrap();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let start = Instant::now();
+        let chunk_len = RATE / 10; // 100ms = 1600 samples
+        tx.send(Ok(Chunk {
+            at: start + Duration::from_millis(100),
+            samples: vec![0.1; chunk_len],
+        }))
+        .unwrap();
+        tx.send(Ok(Chunk {
+            at: start + Duration::from_millis(1100),
+            samples: vec![0.2; chunk_len],
+        }))
+        .unwrap();
+        drop(tx);
+        let mut cap = Capture {
+            rate: TARGET_SAMPLE_RATE,
+            converter: MonoResampler::new(TARGET_SAMPLE_RATE).unwrap(),
+            rx,
+            overrun: Arc::new(AtomicBool::new(false)),
+        };
+        tw.read_capture(start, &mut cap, true).unwrap();
+        let (_, written) = tw.finalize().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, samples(Duration::from_millis(1100)));
     }
 }

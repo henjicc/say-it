@@ -2313,7 +2313,15 @@ fn tab_icons(page: Page) -> Vec<&'static str> {
     }
 }
 
-fn nav(s: Studio, p: Page, label: &str, active: bool, vertical: bool, small: bool) -> View {
+fn nav(
+    s: Studio,
+    p: Page,
+    label: &str,
+    active: bool,
+    vertical: bool,
+    small: bool,
+    short: bool,
+) -> View {
     let t = theme();
     let en = crate::i18n::current() == crate::i18n::Locale::En;
     let color = if active {
@@ -2323,6 +2331,22 @@ fn nav(s: Studio, p: Page, label: &str, active: bool, vertical: bool, small: boo
     } else {
         t.muted
     };
+    let h_pad = if vertical {
+        2.
+    } else if small {
+        5.
+    } else if short {
+        8.
+    } else {
+        12.
+    };
+    let item_gap = if vertical {
+        2.
+    } else if short {
+        4.
+    } else {
+        6.
+    };
     action(p.name(), move || s.go(p))
         .accessibility_state(AccessibilityState {
             selected: active,
@@ -2330,8 +2354,8 @@ fn nav(s: Studio, p: Page, label: &str, active: bool, vertical: bool, small: boo
         })
         .hover(move |v| v.bg(if active { rgb(t.soft) } else { t.hover_bg() }))
         .border_1()
-        .px(px(if vertical { 2. } else if small { 5. } else { 12. }))
-        .gap(px(if vertical { 2. } else { 6. }))
+        .px(px(h_pad))
+        .gap(px(item_gap))
         .h(px(28.))
         .when(vertical, |v| {
             v.flex_col()
@@ -2376,7 +2400,7 @@ fn toolbar(
     s: Studio,
     page: Page,
     mode: Layout,
-    _short: bool,
+    short: bool,
     settings_btn_ref: ElementRef,
 ) -> View {
     let t = theme();
@@ -2386,7 +2410,8 @@ fn toolbar(
     if cfg!(target_os = "macos") && pro {
         return view();
     }
-    let compact = narrow;
+    let en = crate::i18n::current() == crate::i18n::Locale::En;
+    let compact = narrow || (short && en);
     let right = if cfg!(windows) {
         bar.right.0.max(138.)
     } else {
@@ -2396,7 +2421,7 @@ fn toolbar(
         view()
             .disabled(move || s.modal.get() == Some(crate::onboarding::DIALOG))
             .flex_row()
-            .gap(px(4.))
+            .gap(px(if short { 2. } else { 4. }))
             .items_center()
             .justify_center()
             .children(
@@ -2415,6 +2440,7 @@ fn toolbar(
                         p == page || p == Settings && matches!(page, Lexicon | Models),
                         false,
                         compact,
+                        short,
                     );
                     if p == Settings {
                         btn.element_ref(&settings_btn_ref)
@@ -2442,7 +2468,7 @@ fn toolbar(
             v.child(
                 view()
                     .h(px(41.))
-                    .pl(px(bar.left.0 + 16.))
+                    .pl(px(bar.left.0 + if short { 10. } else { 16. }))
                     .pr(px(right + 6.))
                     .flex_row()
                     .items_center()
@@ -2452,8 +2478,8 @@ fn toolbar(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(8.))
-                                .min_w(px(104.))
+                                .gap(px(if short { 6. } else { 8. }))
+                                .when(!short, |b| b.min_w(px(104.)))
                                 .child(app_mark())
                                 .child(line("说吧!", 13., t.fg).font_weight(FontWeight::SEMIBOLD)),
                         )
@@ -2518,7 +2544,7 @@ fn rail(s: Studio, page: Page) -> View {
         view()
             .relative()
             .child(
-                nav(s, p, label, p == page, true, false)
+                nav(s, p, label, p == page, true, false, false)
                     .tooltip(tip_raw(tip_text)),
             )
             .when(dot, |v| {
@@ -3493,12 +3519,8 @@ pub fn dialog(s: Studio) -> AnyElement {
             return view().h(px(0.)).into_element();
         };
         if (page, tab) == crate::onboarding::DIALOG {
-            // onboarding::show 内部保留步骤与草稿状态，在内部订阅 ui_locale 与 colors 实时刷新文案和主题。
-            nsh_core::element::provide_context(Theme::resolve_with_glass(
-                s.prefs.with_untracked(|p| p.colors),
-                dark(),
-                s.prefs.with_untracked(|p| p.orb.glass_enabled),
-            ));
+            // onboarding::show 内部保留步骤与草稿状态，在内部订阅 ui_locale、colors 与暗色主题实时刷新。
+            // 此处严禁调用响应式 dark()，避免切换系统/应用主题时重建向导并重置回第 1 步。
             return crate::onboarding::show(s);
         }
         let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));

@@ -968,11 +968,7 @@ fn llm_group(
                 .or_else(|| services::official_llm_endpoint(adp).map(str::to_owned))
                 .unwrap_or_default();
             let acc = if let Some(c) = cp {
-                if c.kind == "llm:custom" {
-                    services::custom_endpoint_account(&c.id, &c.endpoint)
-                } else {
-                    cloud::account(&c.id)
-                }
+                services::custom_provider_account(c)
             } else if id == "volcengine" {
                 cloud::account_field("volcengine", "arkApiKey")
             } else {
@@ -1907,6 +1903,68 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
         .when(!all && id == "bailian", |v| v.child(advanced(s)))
 }
 
+fn apply_acp_probe_reply(
+    p: &mut application::Preferences,
+    provider_id: &str,
+    info: cloud::wire::AcpProbeInfo,
+    now_ms: u64,
+) -> bool {
+    let mut should_sync = false;
+    if let Some(target) = p.custom_providers.iter_mut().find(|c| c.id == provider_id) {
+        let preserve_bound = !info.ready
+            && info.models.is_empty()
+            && target
+                .acp
+                .as_ref()
+                .is_some_and(|prev| prev.ready && !prev.models.is_empty());
+        if preserve_bound {
+            if let Some(snap) = target.acp.as_mut() {
+                snap.auth_required = info.auth_required;
+                if !info.auth_hint.is_empty() {
+                    snap.auth_hint = info.auth_hint;
+                }
+                if !info.last_error.is_empty() {
+                    snap.last_error = info.last_error;
+                }
+                if !info.detected_runtime.is_empty() {
+                    snap.detected_runtime = info.detected_runtime;
+                }
+                snap.fetched_at = Some(now_ms);
+            }
+        } else {
+            target.acp = Some(application::AcpSnapshot {
+                ready: info.ready,
+                auth_required: info.auth_required,
+                agent_name: info.agent_name,
+                agent_title: info.agent_title,
+                agent_version: info.agent_version,
+                detected_runtime: info.detected_runtime,
+                supports_image: info.supports_image,
+                auth_hint: info.auth_hint,
+                last_error: info.last_error,
+                models: info.models,
+                fetched_at: Some(now_ms),
+            });
+            should_sync = true;
+        }
+    }
+    if should_sync {
+        p.sync_provider_services();
+    }
+    should_sync
+}
+
+fn apply_acp_probe_error(
+    p: &mut application::Preferences,
+    provider_id: &str,
+    err: &str,
+) {
+    if let Some(target) = p.custom_providers.iter_mut().find(|c| c.id == provider_id) {
+        let snap = target.acp.get_or_insert_with(Default::default);
+        snap.last_error = err.to_owned();
+    }
+}
+
 /// 异步探测 ACP 本地 Agent 连通性与可用模型（单次短命进程，结果回写至 `custom_providers`）。
 pub(crate) fn start_probe_acp(s: Studio, provider_id: String) {
     if s.acp_probing
@@ -1930,6 +1988,7 @@ pub(crate) fn start_probe_acp(s: Studio, provider_id: String) {
         keep_loaded: cp.keep_loaded,
         command: cp.command.clone(),
         args: cp.args.clone(),
+        acp_snapshot: None,
     };
     spawn(async move {
         let res = nsh_core::element::blocking(move || {
@@ -1947,43 +2006,28 @@ pub(crate) fn start_probe_acp(s: Studio, provider_id: String) {
                 let ready = info.ready;
                 let auth_required = info.auth_required;
                 let last_error = info.last_error.clone();
-                s.update_models(|p| {
-                    if let Some(target) = p.custom_providers.iter_mut().find(|c| c.id == provider_id)
-                    {
-                        target.acp = Some(application::AcpSnapshot {
-                            ready: info.ready,
-                            auth_required: info.auth_required,
-                            agent_name: info.agent_name,
-                            agent_title: info.agent_title,
-                            agent_version: info.agent_version,
-                            detected_runtime: info.detected_runtime,
-                            supports_image: info.supports_image,
-                            auth_hint: info.auth_hint,
-                            last_error: info.last_error,
-                            models: info.models,
-                            fetched_at: Some(now_ms),
-                        });
-                    }
-                    p.sync_provider_services();
-                });
                 if ready {
+                    s.update_models(|p| {
+                        apply_acp_probe_reply(p, &provider_id, info, now_ms);
+                    });
+                    cloud::acp_invalidate_provider(&provider_id);
                     s.message.set("Agent 连接正常，模型列表已更新".into());
-                } else if auth_required {
-                    s.message.set("请先在终端完成登录后再重新检测".into());
-                } else if !last_error.is_empty() {
-                    s.message.set(last_error);
+                } else {
+                    s.prefs.update(|p| {
+                        apply_acp_probe_reply(p, &provider_id, info, now_ms);
+                    });
+                    if auth_required {
+                        s.message.set("请先在终端完成登录后再重新检测".into());
+                    } else if !last_error.is_empty() {
+                        s.message.set(last_error);
+                    }
                 }
             }
             Ok(_) => s.message.set("检测连接失败：响应格式不正确".into()),
             Err(err) => {
-                s.update_models(|p| {
-                    if let Some(target) = p.custom_providers.iter_mut().find(|c| c.id == provider_id)
-                    {
-                        let snap = target.acp.get_or_insert_with(Default::default);
-                        snap.ready = false;
-                        snap.last_error = err.clone();
-                    }
-                    p.sync_provider_services();
+                // 探测超时或瞬时失败仅更新错误提示，不清空已绑定的模型列表与路由。
+                s.prefs.update(|p| {
+                    apply_acp_probe_error(p, &provider_id, &err);
                 });
                 s.message.set(format!("检测连接失败：{err}"));
             }
@@ -2084,10 +2128,10 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
             } else {
                 ("尚未连接".to_owned(), t.subtle)
             };
-            let status_hint = if snap.ready {
-                String::new()
-            } else if !snap.last_error.is_empty() {
+            let status_hint = if !snap.last_error.is_empty() {
                 snap.last_error.clone()
+            } else if snap.ready {
+                String::new()
             } else if !snap.auth_hint.is_empty() {
                 snap.auth_hint.clone()
             } else {
@@ -2135,6 +2179,7 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                                                     keep_loaded: cp_for_login.keep_loaded,
                                                     command: cp_for_login.command.clone(),
                                                     args: cp_for_login.args.clone(),
+                                                    acp_snapshot: None,
                                                 };
                                                 spawn(async move {
                                                     let res = nsh_core::element::blocking(move || {
@@ -2177,6 +2222,7 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                                             if s.preview || untracked(is_probing) {
                                                 return;
                                             }
+                                            persist_advanced();
                                             error.set(String::new());
                                             start_probe_acp(s, pid.get());
                                         })
@@ -2504,18 +2550,13 @@ pub fn custom_panel(s: Studio, simple: bool) -> View {
 
         let secret_account = move || {
             let id = cid_ep.get();
-            if is_custom_llm {
-                let ep = s.prefs.with_untracked(|p| {
-                    p.custom_providers
-                        .iter()
-                        .find(|c| c.id == id)
-                        .map(|c| c.endpoint.clone())
-                        .unwrap_or_default()
-                });
-                services::custom_endpoint_account(&id, &ep)
-            } else {
-                cloud::account(&id)
-            }
+            s.prefs.with_untracked(|p| {
+                p.custom_providers
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(services::custom_provider_account)
+                    .unwrap_or_else(|| cloud::account(&id))
+            })
         };
         let key_url = key_url_for(&adapter);
 
@@ -2995,31 +3036,35 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                                 s.message
                                     .set("已移除该供应商（凭据已保留，可随时重新添加）".into());
                             } else {
-                                let is_acp = s.prefs.with_untracked(|p| {
+                                if !s.preview && !s.can_save.get_untracked() {
+                                    s.message
+                                        .set("偏好不可保存，未删除自定义供应商与凭据".into());
+                                    s.pending_remove_provider.set(None);
+                                    s.modal.set(None);
+                                    return;
+                                }
+                                let removed_cp = s.prefs.with_untracked(|p| {
                                     p.custom_providers
                                         .iter()
                                         .find(|c| c.id == cid_confirm)
-                                        .is_some_and(|cp| cp.is_acp())
+                                        .cloned()
                                 });
+                                let is_acp = removed_cp
+                                    .as_ref()
+                                    .is_some_and(|cp| cp.is_acp());
                                 s.update_models(|p| {
-                                    p.custom_providers.retain(|c| c.id != cid_confirm);
-                                    p.provider_models.remove(&cid_confirm);
-                                    p.remote_llm_models.remove(&cid_confirm);
-                                    p.remote_missing_models.remove(&cid_confirm);
-                                    p.models_fetched_at.remove(&cid_confirm);
-                                    p.models_attempted_at.remove(&cid_confirm);
-                                    p.provider_config.remove(&cid_confirm);
-                                    p.asr_keys.remove(&cid_confirm);
-                                    p.revoke_vision_consent_for_provider(&cid_confirm);
-                                    let prefix = format!("llm:{cid_confirm}:");
-                                    p.asr_visibility.retain(|k, _| !k.starts_with(&prefix));
-                                    p.llm_thinking.retain(|k, _| !k.starts_with(&prefix));
-                                    p.sync_provider_services();
+                                    remove_custom_provider_state(p, &cid_confirm);
                                 });
+                                if !s.preview
+                                    && s.can_save.get_untracked()
+                                    && let Some(cp) = removed_cp.as_ref().filter(|c| !c.is_acp())
+                                {
+                                    cleanup_custom_provider_credentials(services::directory(), cp);
+                                }
                                 if is_acp {
                                     cloud::acp_invalidate_provider(&cid_confirm);
                                 }
-                                s.message.set("已移除该供应商（凭据已保留）".into());
+                                s.message.set("已删除该供应商".into());
                                 if s.active_custom_provider.get_untracked().as_deref()
                                     == Some(&cid_confirm)
                                 {
@@ -3045,6 +3090,43 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                     ),
             )
     }))
+}
+
+fn remove_custom_provider_state(p: &mut application::Preferences, cid: &str) {
+    p.custom_providers.retain(|c| c.id != cid);
+    p.provider_models.remove(cid);
+    p.remote_llm_models.remove(cid);
+    p.remote_missing_models.remove(cid);
+    p.models_fetched_at.remove(cid);
+    p.models_attempted_at.remove(cid);
+    p.provider_config.remove(cid);
+    p.asr_keys.remove(cid);
+    p.revoke_vision_consent_for_provider(cid);
+    let llm_prefix = format!("llm:{cid}:");
+    let asr_prefix = format!("{cid}:");
+    p.asr_visibility
+        .retain(|k, _| !k.starts_with(&llm_prefix) && !k.starts_with(&asr_prefix));
+    p.llm_thinking.retain(|k, _| !k.starts_with(&llm_prefix));
+    p.sync_provider_services();
+}
+
+fn cleanup_custom_provider_credentials(
+    dir: Option<std::path::PathBuf>,
+    cp: &application::CustomProvider,
+) {
+    let primary = services::custom_provider_account(cp);
+    let _ = services::delete_credential_only(dir.clone(), &primary);
+    let raw_trimmed = cp.endpoint.trim();
+    if !raw_trimmed.is_empty() {
+        let raw_acc = services::custom_endpoint_account(&cp.id, raw_trimmed);
+        if raw_acc != primary {
+            let _ = services::delete_credential_only(dir.clone(), &raw_acc);
+        }
+    }
+    let id_acc = cloud::account(&cp.id);
+    if id_acc != primary {
+        let _ = services::delete_credential_only(dir, &id_acc);
+    }
 }
 
 pub(crate) fn provider_meta(p: &application::Preferences, pid: &str) -> (String, bool) {
@@ -3442,5 +3524,105 @@ mod tests {
         );
         merge_remote_models_in_prefs(&mut p, pid, vec!["m-keep".into(), "m-gone".into()]);
         assert!(!p.remote_missing_models.contains_key(pid));
+    }
+
+    #[test]
+    fn acp_probe_transient_error_preserves_bound_models_and_routes() {
+        let mut p = application::Preferences::default();
+        p.custom_providers.push(application::CustomProvider {
+            id: "acp-codex-1".into(),
+            kind: "acp:codex".into(),
+            display_name: "Codex".into(),
+            keep_loaded: true,
+            acp: Some(application::AcpSnapshot {
+                ready: true,
+                models: vec![cloud::wire::AcpModelInfo {
+                    id: "gpt-5.3-codex".into(),
+                    label: "GPT-5.3 Codex".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        p.sync_provider_services();
+        let svc_id = p.services[0].id.clone();
+        p.selection
+            .routes
+            .insert(services::DEFAULT_MODEL.into(), svc_id.clone());
+
+        // 探测超时或瞬时失败：仅写入 last_error，保留已绑定 models 与 services/路由。
+        apply_acp_probe_error(&mut p, "acp-codex-1", "ACP Agent 连接探测超时");
+        let snap = p.custom_providers[0].acp.as_ref().unwrap();
+        assert!(snap.ready);
+        assert_eq!(snap.models.len(), 1);
+        assert_eq!(snap.last_error, "ACP Agent 连接探测超时");
+        assert_eq!(p.default_service().map(|s| s.id.as_str()), Some(svc_id.as_str()));
+
+        // 空模型的非就绪探测回报也不抹除既有模型与路由。
+        let synced = apply_acp_probe_reply(
+            &mut p,
+            "acp-codex-1",
+            cloud::wire::AcpProbeInfo {
+                ready: false,
+                last_error: "临时网络异常".into(),
+                ..Default::default()
+            },
+            1234,
+        );
+        assert!(!synced);
+        let snap2 = p.custom_providers[0].acp.as_ref().unwrap();
+        assert!(snap2.ready);
+        assert_eq!(snap2.models.len(), 1);
+        assert_eq!(snap2.last_error, "临时网络异常");
+        assert_eq!(p.default_service().map(|s| s.id.as_str()), Some(svc_id.as_str()));
+    }
+
+    #[test]
+    fn custom_provider_deletion_cleans_asr_visibility_and_vault_secret() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-rm-custom-provider-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cp = application::CustomProvider {
+            id: "llm-deepseek-extra1".into(),
+            kind: "llm:deepseek".into(),
+            display_name: "DeepSeek 代理".into(),
+            endpoint: "https://ds-proxy.example.org/v1".into(),
+            ..Default::default()
+        };
+        let acc = services::custom_provider_account(&cp);
+        services::save_credential_only(dir.clone(), &acc, "sk-orphan").unwrap();
+        assert_eq!(
+            services::credential(Some(dir.clone()), &acc).unwrap(),
+            Some("sk-orphan".into())
+        );
+
+        let mut p = application::Preferences::default();
+        p.custom_providers.push(cp.clone());
+        p.asr_keys.insert(cp.id.clone());
+        p.asr_visibility
+            .insert(format!("{}:deepseek-asr", cp.id), false);
+        p.asr_visibility.insert(
+            application::Preferences::llm_visibility_key(&cp.id, "deepseek-flash"),
+            true,
+        );
+        p.asr_visibility.insert("other-provider:m1".into(), true);
+
+        remove_custom_provider_state(&mut p, &cp.id);
+        cleanup_custom_provider_credentials(Some(dir.clone()), &cp);
+
+        assert!(!p.asr_visibility.contains_key(&format!("{}:deepseek-asr", cp.id)));
+        assert!(!p
+            .asr_visibility
+            .contains_key(&application::Preferences::llm_visibility_key(
+                &cp.id,
+                "deepseek-flash",
+            )));
+        assert!(p.asr_visibility.contains_key("other-provider:m1"));
+        assert_eq!(services::credential(Some(dir.clone()), &acc).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

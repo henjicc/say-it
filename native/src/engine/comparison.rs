@@ -48,6 +48,10 @@ impl CompareSession {
         matches!(self, Self::Cloud(_, true))
     }
 
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
     fn accept(
         &mut self,
         pcm: &[f32],
@@ -304,24 +308,42 @@ impl Job {
             },
             None,
         )?;
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("已取消对比".into());
+        }
         self.send(Event::Status("正在收尾…"))?;
         let elapsed_total = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
-        // 实时/流式云端会话优先并行收尾，防止被慢速整段文件云端上传/识别阻塞导致流式连接超时。
+        // 实时/流式云端会话优先并行收尾，防止被慢速整段文件云端上传/识别阻塞导致流式连接超时；
+        // 多本地模型收尾经互斥锁串行执行，避免并行推理竞争显存导致 OOM。
         let (file_sessions, live_sessions): (Vec<_>, Vec<_>) = sessions
             .into_iter()
             .partition(|(_, session)| session.is_file_cloud());
         let ordered: Vec<_> = live_sessions.into_iter().chain(file_sessions).collect();
+        let local_finish_lock = Mutex::new(());
         std::thread::scope(|scope| -> Result<(), String> {
+            let local_finish_lock = &local_finish_lock;
             let handles: Vec<_> = ordered
                 .into_iter()
                 .map(|(model, session)| {
                     let is_file = session.is_file_cloud();
+                    let is_local = session.is_local();
                     scope.spawn(move || {
+                        if self.cancel.load(Ordering::Acquire) {
+                            return;
+                        }
                         if is_file {
                             let _ = self.send(Event::Compared(
                                 model.clone(),
                                 Compared::Status(CompareStatus::Recognizing),
                             ));
+                        }
+                        let _local_guard = is_local.then(|| {
+                            local_finish_lock
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                        });
+                        if self.cancel.load(Ordering::Acquire) {
+                            return;
                         }
                         let state = match session.finish(elapsed_total) {
                             Ok(out) => {

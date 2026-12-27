@@ -68,6 +68,8 @@ pub struct Settings {
     pub model: String,
     pub input: String,
     pub system: bool,
+    #[serde(default)]
+    pub system_device: String,
     pub target: String,
     pub voice: String,
     pub preset: String,
@@ -83,6 +85,7 @@ impl Default for Settings {
             model: String::new(),
             input: String::new(),
             system: false,
+            system_device: String::new(),
             target: "en".into(),
             voice: "once".into(),
             preset: "Tina".into(),
@@ -97,7 +100,7 @@ impl Default for Settings {
 impl Settings {
     pub fn device(&self) -> Device {
         if self.system {
-            Device::Output(String::new())
+            Device::Output(self.system_device.clone())
         } else {
             Device::Input(self.input.clone())
         }
@@ -286,7 +289,6 @@ impl Record {
 struct Outputs<'a> {
     players: Vec<StreamingAudioPlayer>,
     bus: Option<&'a Bus>,
-    ends: Instant,
 }
 impl<'a> Outputs<'a> {
     fn open(settings: &Settings, bus: Option<&'a Bus>) -> Result<Self, String> {
@@ -312,13 +314,9 @@ impl<'a> Outputs<'a> {
                 players.push(player)
             }
         }
-        Ok(Self {
-            players,
-            bus,
-            ends: Instant::now(),
-        })
+        Ok(Self { players, bus })
     }
-    fn play(&mut self, rate: u32, pcm: &[u8]) {
+    fn play(&self, rate: u32, pcm: &[u8]) {
         if let Some(bus) = self.bus {
             let mut packet = Vec::with_capacity(pcm.len() + 4);
             packet.extend_from_slice(&rate.to_le_bytes());
@@ -330,10 +328,11 @@ impl<'a> Outputs<'a> {
             for player in &self.players {
                 player.push_pcm16_mono(pcm, rate)
             }
-            let now = Instant::now();
-            self.ends = (self.ends.max(now)
-                + Duration::from_secs_f64(pcm.len() as f64 / (2. * rate as f64)))
-            .min(now + Duration::from_secs(6));
+        }
+    }
+    fn clear(&self) {
+        for player in &self.players {
+            player.clear();
         }
     }
 }
@@ -343,7 +342,7 @@ impl Job {
         let settings = &self.settings.interpret;
         let model = self.settings.interpreter()?;
         settings.device().check_input()?;
-        let mut outputs = Outputs::open(settings, bus)?;
+        let outputs = Outputs::open(settings, bus)?;
         if self.stop.requested() {
             return Ok(());
         }
@@ -358,10 +357,10 @@ impl Job {
         let start = Instant::now();
         let elapsed = || start.elapsed().as_millis() as u64;
         let mut log = Record::default();
-        let mut receive = |reply| -> Result<(), String> {
+        let mut receive = |reply, play_audio: bool| -> Result<(), String> {
             match reply {
                 Reply::Interpreted(Interpreted::Audio { rate, data }) => {
-                    if settings.route == Route::Silent {
+                    if !play_audio || settings.route == Route::Silent {
                         return Ok(());
                     }
                     let pcm = STANDARD.decode(data).map_err(|_| "译音格式无效")?;
@@ -399,7 +398,7 @@ impl Job {
                     }
                     for _ in 0..128 {
                         match process.replies.try_recv() {
-                            Ok(reply) => receive(reply)?,
+                            Ok(reply) => receive(reply, true)?,
                             Err(mpsc::TryRecvError::Empty) => break,
                             Err(_) => return Err("同传服务已退出".into()),
                         }
@@ -417,6 +416,8 @@ impl Job {
                 },
                 None,
             )?;
+            // 停录收尾前立刻静音截断播放；排空循环只收尾句文本不再推音频，2s 超时视为正常结束。
+            outputs.clear();
             if self.cancel.load(Ordering::Acquire) {
                 return Err("已取消同传".into());
             }
@@ -427,25 +428,29 @@ impl Job {
                 .ok_or("同传服务已关闭")?
                 .try_send(Vec::new())
                 .map_err(|_| "同传服务中断")?;
-            let until = Instant::now() + Duration::from_secs(18);
+            let until = Instant::now() + Duration::from_secs(2);
             loop {
-                let r = process.next(&self.cancel, until)?;
-                if matches!(r, Reply::Done) {
-                    break;
-                }
-                receive(r)?;
+                let r = match process.next(&self.cancel, until) {
+                    Ok(Reply::Done) => break,
+                    Ok(r) => r,
+                    Err(err) => {
+                        if self.cancel.load(Ordering::Acquire) {
+                            return Err(err);
+                        }
+                        if Instant::now() >= until || err == "云端同传超时" {
+                            break;
+                        }
+                        return Err(err);
+                    }
+                };
+                receive(r, false)?;
             }
             Ok(())
         })();
+        outputs.clear();
         log.commit(elapsed());
         if !log.turns.is_empty() {
             self.send(Event::Interpreted(Arc::new(log)))?;
-        }
-        while result.is_ok()
-            && !self.cancel.load(Ordering::Acquire)
-            && Instant::now() < outputs.ends
-        {
-            std::thread::sleep(Duration::from_millis(20));
         }
         result
     }
@@ -678,5 +683,19 @@ mod tests {
         for ext in r.files(0) {
             std::fs::remove_file(path.with_extension(ext)).unwrap()
         }
+    }
+
+    #[test]
+    fn settings_system_device_defaults_empty_and_flows_to_output_device() {
+        let legacy: Settings = serde_json::from_str(r#"{"system":true}"#).unwrap();
+        assert_eq!(legacy.system_device, "");
+        assert_eq!(legacy.device(), Device::Output(String::new()));
+
+        let custom = Settings {
+            system: true,
+            system_device: "Virtual Cable".into(),
+            ..Default::default()
+        };
+        assert_eq!(custom.device(), Device::Output("Virtual Cable".into()));
     }
 }

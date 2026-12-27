@@ -425,6 +425,37 @@ pub(crate) fn top_external_window() -> Option<(isize, Option<String>)> {
     state.found
 }
 
+#[cfg(windows)]
+pub(crate) fn debug_target_window() -> Option<(isize, Option<String>)> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+    let own_pid = std::process::id();
+    let fg = unsafe { GetForegroundWindow() };
+    if !fg.0.is_null()
+        && unsafe { IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() }
+    {
+        let mut host_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut host_pid)) };
+        if host_pid != 0 && host_pid != own_pid {
+            let (pid, name) = resolve_window_pid_and_name(fg);
+            if pid != 0 && pid != own_pid && !is_ignored_shell_window(fg, &name) {
+                return Some((fg.0 as isize, (!name.is_empty()).then_some(name)));
+            }
+        }
+    }
+    top_external_window()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn debug_target_window() -> Option<(isize, Option<String>)> {
+    top_external_window()
+}
+
+pub(crate) fn redact_sensitive_text(text: &str) -> String {
+    redact::redact_sensitive_text(text)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScreenCaptureTarget {
     pub hwnd: isize,
@@ -1679,10 +1710,32 @@ pub(crate) fn capture_ask_screen_text(
         if !verify_screen_target_safe(target) {
             return None;
         }
-        let raw = match capture_or_recognize_window(target.hwnd, &target.app_name, false, || {
-            verify_screen_target_safe(target)
-        }) {
+        let cancel = crate::cancellation::CancellationFlag::new(false);
+        let cred_dir = crate::services::directory();
+        let plugin_spec = p
+            .selected_plugin_ocr_cancellable(cred_dir.as_deref(), &cancel)
+            .ok()
+            .flatten();
+        let defer_plugin = plugin_spec.is_some();
+        let raw = match capture_or_recognize_window_cancellable(
+            target.hwnd,
+            &target.app_name,
+            defer_plugin,
+            &cancel,
+            || verify_screen_target_safe(target),
+        ) {
             Ok(WindowOcrStage::Ready(Some(text))) => text,
+            Ok(WindowOcrStage::DeferredPlugin { native, image }) => {
+                let Some(spec) = plugin_spec.as_ref() else {
+                    return None;
+                };
+                match finalize_plugin_window_ocr(spec, &native, &image, &cancel, |notice| {
+                    crate::dlog!("[ask-screen-text] {notice}");
+                }) {
+                    Ok(Some(text)) => text,
+                    _ => return None,
+                }
+            }
             _ => return None,
         };
         sanitize_ask_screen_text(p, &raw)
@@ -1972,16 +2025,47 @@ pub(crate) fn debug_capture_window(
         .unwrap_or_else(|| effective_ocr.to_owned());
     let cred_dir = crate::services::directory();
     let ocr_cancel = crate::cancellation::CancellationFlag::new(false);
-    let (blocks, model_init_ms, ocr_ms) = if !effective_ocr.is_empty()
-        && let Ok(Some(spec)) =
-            eff_prefs.selected_plugin_ocr_cancellable(cred_dir.as_deref(), &ocr_cancel)
-    {
-        match crate::engine::cloud::recognize_plugin_ocr(&spec, &captured.image, &ocr_cancel) {
-            Ok(b) => {
-                source_label.push_str(&plugin_label);
-                (b, 0, ocr_start.elapsed().as_millis())
+    let is_builtin_override = effective_ocr.is_empty()
+        || (cfg!(target_os = "macos")
+            && matches!(effective_ocr, "system-ocr" | "system" | "builtin-apple-vision"));
+    let mut used_model = crate::ocr::LABEL.to_owned();
+    let (blocks, model_init_ms, ocr_ms) = if !is_builtin_override {
+        match eff_prefs.selected_plugin_ocr_cancellable(cred_dir.as_deref(), &ocr_cancel) {
+            Ok(Some(spec)) => {
+                match crate::engine::cloud::recognize_plugin_ocr(&spec, &captured.image, &ocr_cancel)
+                {
+                    Ok(b) => {
+                        source_label.push_str(&plugin_label);
+                        used_model = plugin_label.clone();
+                        (b, 0, ocr_start.elapsed().as_millis())
+                    }
+                    Err(err) => {
+                        out.diagnostics.push(format!(
+                            "插件 OCR「{plugin_label}」调用失败（{err}），已回退至 {}",
+                            crate::ocr::LABEL
+                        ));
+                        source_label.push_str(crate::ocr::LABEL);
+                        source_label.push_str("（插件失败已回退）");
+                        crate::ocr::recognize_timed(&captured.image)
+                            .map_err(|e| format!("文字识别失败：{e}"))?
+                    }
+                }
             }
-            Err(_) => {
+            Ok(None) => {
+                out.diagnostics.push(format!(
+                    "插件 OCR「{plugin_label}」未启用或当前运行模式不可用，已回退至 {}",
+                    crate::ocr::LABEL
+                ));
+                source_label.push_str(crate::ocr::LABEL);
+                source_label.push_str("（插件失败已回退）");
+                crate::ocr::recognize_timed(&captured.image)
+                    .map_err(|e| format!("文字识别失败：{e}"))?
+            }
+            Err(err) => {
+                out.diagnostics.push(format!(
+                    "插件 OCR「{plugin_label}」准备失败（{err}），已回退至 {}",
+                    crate::ocr::LABEL
+                ));
                 source_label.push_str(crate::ocr::LABEL);
                 source_label.push_str("（插件失败已回退）");
                 crate::ocr::recognize_timed(&captured.image)
@@ -1994,14 +2078,7 @@ pub(crate) fn debug_capture_window(
     };
     out.model_init_ms = model_init_ms;
     out.ocr_ms = ocr_ms;
-    out.ocr_model = if effective_ocr.is_empty()
-        || (cfg!(target_os = "macos")
-            && matches!(effective_ocr, "system-ocr" | "system" | "builtin-apple-vision"))
-    {
-        crate::ocr::LABEL.to_owned()
-    } else {
-        plugin_label.clone()
-    };
+    out.ocr_model = used_model;
     out.source = source_label;
     out.status = "captured".into();
     out.visible_text = clean(blocks_to_window_text(blocks.clone()).unwrap_or_default());
@@ -2086,6 +2163,17 @@ pub(crate) fn top_external_window() -> Option<(isize, Option<String>)> {
             front.process_name
         };
         return Some((front.window_id as isize, (!name.is_empty()).then_some(name)));
+    }
+    if let Ok(top) = crate::macos_native::top_external_window()
+        && top.process_id != own
+        && top.window_id != 0
+    {
+        let name = if !top.app_name.trim().is_empty() {
+            top.app_name
+        } else {
+            top.process_name
+        };
+        return Some((top.window_id as isize, (!name.is_empty()).then_some(name)));
     }
     let list = crate::macos_native::running_apps().ok()?;
     for w in list {
@@ -2376,7 +2464,6 @@ pub(crate) fn capture_or_recognize_window_cancellable(
         native.focused_text = ax.focused_text.unwrap_or_default();
         native.caret_context = ax.caret_context.unwrap_or_default();
         native.visible_text = ax.visible_text;
-        native.document_text = ax.document_text;
     }
     if cancel.load(Ordering::Acquire) || !valid() {
         return Ok(WindowOcrStage::Ready(None));
@@ -2542,16 +2629,46 @@ pub(crate) fn debug_capture_window(
         .unwrap_or_else(|| effective_ocr.to_owned());
     let cred_dir = crate::services::directory();
     let ocr_cancel = crate::cancellation::CancellationFlag::new(false);
-    let (blocks, model_init_ms, ocr_ms) = if !effective_ocr.is_empty()
-        && let Ok(Some(spec)) =
-            eff_prefs.selected_plugin_ocr_cancellable(cred_dir.as_deref(), &ocr_cancel)
-    {
-        match crate::engine::cloud::recognize_plugin_ocr(&spec, &image, &ocr_cancel) {
-            Ok(b) => {
-                source_label.push_str(&plugin_label);
-                (b, 0, ocr_start.elapsed().as_millis())
+    let is_builtin_override = effective_ocr.is_empty()
+        || (cfg!(target_os = "macos")
+            && matches!(effective_ocr, "system-ocr" | "system" | "builtin-apple-vision"));
+    let mut used_model = crate::ocr::LABEL.to_owned();
+    let (blocks, model_init_ms, ocr_ms) = if !is_builtin_override {
+        match eff_prefs.selected_plugin_ocr_cancellable(cred_dir.as_deref(), &ocr_cancel) {
+            Ok(Some(spec)) => {
+                match crate::engine::cloud::recognize_plugin_ocr(&spec, &image, &ocr_cancel) {
+                    Ok(b) => {
+                        source_label.push_str(&plugin_label);
+                        used_model = plugin_label.clone();
+                        (b, 0, ocr_start.elapsed().as_millis())
+                    }
+                    Err(err) => {
+                        out.diagnostics.push(format!(
+                            "插件 OCR「{plugin_label}」调用失败（{err}），已回退至 {}",
+                            crate::ocr::LABEL
+                        ));
+                        source_label.push_str(crate::ocr::LABEL);
+                        source_label.push_str("（插件失败已回退）");
+                        crate::ocr::recognize_png_timed(&cap.png)
+                            .map_err(|e| format!("文字识别失败：{e}"))?
+                    }
+                }
             }
-            Err(_) => {
+            Ok(None) => {
+                out.diagnostics.push(format!(
+                    "插件 OCR「{plugin_label}」未启用或当前运行模式不可用，已回退至 {}",
+                    crate::ocr::LABEL
+                ));
+                source_label.push_str(crate::ocr::LABEL);
+                source_label.push_str("（插件失败已回退）");
+                crate::ocr::recognize_png_timed(&cap.png)
+                    .map_err(|e| format!("文字识别失败：{e}"))?
+            }
+            Err(err) => {
+                out.diagnostics.push(format!(
+                    "插件 OCR「{plugin_label}」准备失败（{err}），已回退至 {}",
+                    crate::ocr::LABEL
+                ));
                 source_label.push_str(crate::ocr::LABEL);
                 source_label.push_str("（插件失败已回退）");
                 crate::ocr::recognize_png_timed(&cap.png)
@@ -2564,14 +2681,7 @@ pub(crate) fn debug_capture_window(
     };
     out.model_init_ms = model_init_ms;
     out.ocr_ms = ocr_ms;
-    out.ocr_model = if effective_ocr.is_empty()
-        || (cfg!(target_os = "macos")
-            && matches!(effective_ocr, "system-ocr" | "system" | "builtin-apple-vision"))
-    {
-        crate::ocr::LABEL.to_owned()
-    } else {
-        plugin_label.clone()
-    };
+    out.ocr_model = used_model;
     out.source = source_label;
     out.status = "captured".into();
     out.visible_text = clean(blocks_to_window_text(blocks.clone()).unwrap_or_default());

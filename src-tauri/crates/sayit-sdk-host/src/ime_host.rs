@@ -897,6 +897,24 @@ impl NativeImeHost {
         self.sessions.set_enabled(normalized.enabled);
         if let Some(engine) = self.active_msime_engine() {
             engine.reconfigure(normalized.clone())?;
+            if !normalized.screen_hotwords_enabled {
+                self.screen_context.clear_all(Some(engine.as_ref()));
+                let provider = self
+                    .callbacks
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.screen_context.clone());
+                if let Some(provider) = provider {
+                    let (global_hotwords, learning_rules) = provider.personal_lexicon();
+                    self.screen_context.refresh_personal_hotwords_with(
+                        &global_hotwords,
+                        &learning_rules,
+                        engine.as_ref(),
+                    );
+                }
+            }
+        } else if !normalized.screen_hotwords_enabled {
+            self.screen_context.clear_all(None);
         }
         self.sync_ime_llm_model(None);
         self.trigger_neural(&normalized);

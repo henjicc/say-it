@@ -246,10 +246,18 @@ test("buildWindowsNsisScript 生成完整自包含安装脚本且不含 sayit-sd
   assert.ok(script.includes("Section Uninstall"));
   assert.ok(script.includes("--ime-unregister"));
   assert.ok(script.includes("target\\release\\"));
-  assert.ok(!script.toLowerCase().includes("sayit-sdk.exe"));
+  // 安装打包指令绝不包含已淘汰的旧版文件，但覆盖安装清理段需显式删除旧版遗留文件。
+  assert.ok(!script.toLowerCase().includes('"/oname=sayit-sdk.exe"'));
+  assert.ok(!script.toLowerCase().includes('"/oname=webview2loader.dll"'));
+  assert.ok(!script.toLowerCase().includes('"/oname=say-it.exe"'));
+  assert.ok(script.includes('Delete "$INSTDIR\\sayit-sdk.exe"'));
+  assert.ok(script.includes('Delete "$INSTDIR\\WebView2Loader.dll"'));
+  assert.ok(script.includes('Delete "$INSTDIR\\say-it.exe"'));
 
-  // 进程树与辅助进程强制清理
+  // 进程树与辅助进程强制清理（含旧版 say-it.exe 与 sayit-sdk.exe）
   assert.ok(script.includes('taskkill /F /T /IM "${MAINBINARYNAME}.exe"'));
+  assert.ok(script.includes('taskkill /F /T /IM "say-it.exe"'));
+  assert.ok(script.includes('taskkill /F /T /IM "sayit-sdk.exe"'));
   assert.ok(script.includes('taskkill /F /T /IM "sayit-llm.exe"'));
   assert.ok(script.includes('taskkill /F /T /IM "context-probe.exe"'));
   assert.ok(script.includes('taskkill /F /T /IM "sayit-mcp.exe"'));
@@ -281,9 +289,10 @@ test("buildWindowsNsisScript 生成完整自包含安装脚本且不含 sayit-sd
   );
   assert.ok(
     script.includes(
-      'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${MAINBINARYNAME}" $R1',
+      'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${MAINBINARYNAME}" "$\\"$INSTDIR\\${MAINBINARYNAME}.exe$\\" --autostarted"',
     ),
   );
+  assert.ok(script.includes("StartupApproved\\Run"));
   assert.ok(
     script.includes(
       'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${PRODUCTNAME}"',

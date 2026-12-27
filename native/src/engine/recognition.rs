@@ -638,7 +638,7 @@ impl Sentence {
                 } else {
                     Vec::new()
                 },
-                context: if manifest.supports_context() {
+                context: if live && manifest.supports_context() {
                     p.render_context_preview()
                 } else {
                     String::new()

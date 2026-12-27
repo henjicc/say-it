@@ -1,6 +1,6 @@
 {
-  "name": "说吧！测试版",
-  "id": "com.henjicc.sayit.nshbeta",
+  "name": "说吧!",
+  "id": "com.henjicc.sayit",
   "rust": ".",
   "root": "SayIt",
   "window": {

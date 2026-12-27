@@ -51,9 +51,14 @@ fn running_from_app_bundle() -> bool {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn development_bundle_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("binaries")
-        .join("SayItAppleSpeech.app")
+    let binaries_dir = if cfg!(sayit_sdk_host) {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("binaries")
+    } else {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries")
+    };
+    binaries_dir.join("SayItAppleSpeech.app")
 }
 
 #[cfg(target_os = "macos")]
@@ -242,5 +247,24 @@ mod tests {
         assert!(status.identity_valid);
         assert_eq!(status.bundle_identifier, "com.henjicc.sayit");
         assert!(status.usage_description_present);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn development_bundle_path_points_to_src_tauri_binaries() {
+        let path = development_bundle_path();
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("SayItAppleSpeech.app")
+        );
+        let binaries = path.parent().expect("binaries directory");
+        assert_eq!(binaries.file_name().and_then(|n| n.to_str()), Some("binaries"));
+        let tauri_root = binaries.parent().expect("src-tauri root");
+        let canonical =
+            std::fs::canonicalize(tauri_root).unwrap_or_else(|_| tauri_root.to_path_buf());
+        assert_eq!(
+            canonical.file_name().and_then(|n| n.to_str()),
+            Some("src-tauri")
+        );
     }
 }

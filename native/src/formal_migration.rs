@@ -2,7 +2,8 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
-const MARKER: &str = "formal_preferences_import_v19";
+const MARKER: &str = "formal_preferences_import_v20";
+const FORMAL_V20_BACKFILL: &str = "formal_preferences_import_v20_backfill";
 const FORMAL_V19_BACKFILL: &str = "formal_preferences_import_v19_backfill";
 const PRIVACY_POLISH_V18_IMPORTED: &str = "formal_preferences_import_privacy_polish_v18";
 const PROFILES_RULES_V17_IMPORTED: &str = "formal_preferences_import_profiles_rules_v17";
@@ -15,25 +16,64 @@ const INDICATOR_IMPORTED: &str = "formal_preferences_import_v10";
 const ROUTES_IMPORTED: &str = "formal_preferences_import_v9";
 const BASE_IMPORTED: &str = "formal_preferences_import_v8";
 const PREVIOUS_MARKER: &str = "formal_preferences_import_v7";
+const PENDING_PLUGIN_ROUTES_KEY: &str = "formal_pending_plugin_routes_v1";
+
+const ADDABLE_OFFICIAL_ASR_PROVIDERS: [(&str, &str); 5] = [
+    ("llm-deepseek", "deepseek"),
+    ("llm-mimo", "mimo"),
+    ("llm-bigmodel", "bigmodel"),
+    ("llm-minimax", "minimax"),
+    ("llm-gemini", "gemini"),
+];
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct PendingPluginRoutes {
+    default_llm: Option<(String, String)>,
+    task_llms: std::collections::BTreeMap<String, (String, String)>,
+    caption_llm: Option<(String, String)>,
+    caption_dedicated: Option<(Option<String>, String)>,
+    asr: std::collections::BTreeMap<Recognition, (Option<String>, String)>,
+    ocr: Option<(Option<String>, String)>,
+    ocr_legacy_approved: Vec<String>,
+    extra_local_asr: std::collections::BTreeMap<Recognition, String>,
+    grant_online_context: bool,
+}
+
+impl PendingPluginRoutes {
+    fn is_empty(&self) -> bool {
+        self.default_llm.is_none()
+            && self.task_llms.is_empty()
+            && self.caption_llm.is_none()
+            && self.caption_dedicated.is_none()
+            && self.asr.is_empty()
+            && self.ocr.is_none()
+            && self.ocr_legacy_approved.is_empty()
+            && self.extra_local_asr.is_empty()
+            && !self.grant_online_context
+    }
+}
 
 pub(crate) fn import_once(
     current: Option<&Preferences>,
     fresh: &Preferences,
 ) -> Result<Option<Preferences>, String> {
-    if nsh_core::storage::Storage::get_item(MARKER).is_some() {
+    if crate::settings::storage_get_item(MARKER)?.is_some() {
         return Ok(None);
     }
     let import_inject_method_v15 =
-        nsh_core::storage::Storage::get_item(INJECT_METHOD_V15_IMPORTED).is_none();
+        crate::settings::storage_get_item(INJECT_METHOD_V15_IMPORTED)?.is_none();
     let import_context_blocked_v16 =
-        nsh_core::storage::Storage::get_item(CONTEXT_BLOCKED_V16_IMPORTED).is_none();
+        crate::settings::storage_get_item(CONTEXT_BLOCKED_V16_IMPORTED)?.is_none();
     let import_v17 =
-        nsh_core::storage::Storage::get_item(PROFILES_RULES_V17_IMPORTED).is_none();
+        crate::settings::storage_get_item(PROFILES_RULES_V17_IMPORTED)?.is_none();
     let import_v18 =
-        nsh_core::storage::Storage::get_item(PRIVACY_POLISH_V18_IMPORTED).is_none();
+        crate::settings::storage_get_item(PRIVACY_POLISH_V18_IMPORTED)?.is_none();
     let import_v19 =
-        nsh_core::storage::Storage::get_item(FORMAL_V19_BACKFILL).is_none();
-    let Some(state) = read_formal_state()? else {
+        crate::settings::storage_get_item(FORMAL_V19_BACKFILL)?.is_none();
+    let import_v20 =
+        crate::settings::storage_get_item(FORMAL_V20_BACKFILL)?.is_none();
+    let Some(mut state) = read_formal_state()? else {
         // 从未安装正式版的早期测试版 Windows 老用户：若本地配置曾落盘为 paste=false，一次性恢复默认粘贴模式。
         if import_inject_method_v15
             && cfg!(windows)
@@ -47,21 +87,40 @@ pub(crate) fn import_once(
         mark_all_markers("no-formal-state")?;
         return Ok(None);
     };
+    // 在剥离/归一化任何字段前，先把 schemaVersion < 4 的明文凭据与 OBS 密码安全写入加密凭据库（仅目标键为空时写入）。
+    if !crate::identity::IS_BETA
+        && let Some(cred_dir) = crate::services::directory()
+    {
+        let _ = migrate_legacy_plaintext_credentials(&cred_dir, &state);
+    }
+    normalize_legacy_formal_state(&mut state);
+
     let active_dir = crate::settings_ext::cached_effective_data_dir()
         .or_else(crate::settings_ext::effective_data_dir);
+    let had_native_prefs = current.is_some();
     let current = current.cloned().unwrap_or_else(|| fresh.clone());
     let current_value =
         serde_json::to_value(&current).map_err(|e| format!("当前偏好编码失败：{e}"))?;
     let fresh_value = serde_json::to_value(fresh).map_err(|e| format!("默认偏好编码失败：{e}"))?;
     let mut target = current_value.clone();
     let import_triggers_v14 =
-        nsh_core::storage::Storage::get_item(TRIGGERS_V14_IMPORTED).is_none();
+        crate::settings::storage_get_item(TRIGGERS_V14_IMPORTED)?.is_none();
     let import_history_prefs =
-        nsh_core::storage::Storage::get_item(HISTORY_PREFS_IMPORTED).is_none();
-    let import_llm = nsh_core::storage::Storage::get_item(DEFAULT_LLM_IMPORTED).is_none();
-    if import_llm && nsh_core::storage::Storage::get_item(INDICATOR_IMPORTED).is_none() {
-        if nsh_core::storage::Storage::get_item(ROUTES_IMPORTED).is_none() {
-            if nsh_core::storage::Storage::get_item(BASE_IMPORTED).is_none() {
+        crate::settings::storage_get_item(HISTORY_PREFS_IMPORTED)?.is_none();
+    let import_llm = crate::settings::storage_get_item(DEFAULT_LLM_IMPORTED)?.is_none();
+    let has_v7_marker = crate::settings::storage_get_item(PREVIOUS_MARKER)?.is_some();
+    let base_unimported = crate::settings::storage_get_item(BASE_IMPORTED)?.is_none();
+    let is_first_webview_to_native = !had_native_prefs
+        && import_v19
+        && import_v20
+        && import_v18
+        && import_v17
+        && import_inject_method_v15
+        && base_unimported
+        && !has_v7_marker;
+    if import_llm && crate::settings::storage_get_item(INDICATOR_IMPORTED)?.is_none() {
+        if crate::settings::storage_get_item(ROUTES_IMPORTED)?.is_none() {
+            if base_unimported {
                 apply_mapping_for_active_dir(
                     &mut target,
                     &current_value,
@@ -69,7 +128,7 @@ pub(crate) fn import_once(
                     &state,
                     active_dir.as_deref(),
                 );
-                repair_v7_cloud_asr(&mut target, &fresh_value, &state);
+                repair_v7_cloud_asr(&mut target, &fresh_value, &state, has_v7_marker);
             }
             copy_transcription_model(&mut target, &current_value, &fresh_value, &state);
         }
@@ -90,9 +149,12 @@ pub(crate) fn import_once(
     if import_v19 {
         copy_v19_backfill(&mut target, &current_value, &fresh_value, &state);
     }
+    if import_v20 {
+        copy_v20_backfill(&mut target, &current_value, &fresh_value, &state);
+    }
     let mut imported: Preferences =
         serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
-    if import_llm || import_v19 {
+    if import_llm || import_v19 || import_v20 {
         copy_default_llm(&mut imported, &state);
     }
     if import_triggers_v14 {
@@ -138,6 +200,35 @@ pub(crate) fn import_once(
             let _ = migrate_disabled_formal_plugins(target_dir, &state);
         }
     }
+    if import_v20 {
+        imported.sync_provider_services_preserving_unscanned();
+        if let Some(dir) = crate::services::directory()
+            && let Ok(discovered) = crate::services::scan_saved_keys_in_vault(&dir, &imported)
+            && !discovered.is_empty()
+        {
+            crate::services::apply_discovered_saved_keys_initial(&mut imported, &discovered);
+        }
+        grant_migrated_online_context(&mut imported, &state, is_first_webview_to_native);
+        let pending =
+            collect_pending_plugin_routes(&state, &imported, is_first_webview_to_native);
+        if !pending.is_empty()
+            && let Ok(encoded) = serde_json::to_string(&pending)
+        {
+            let _ = crate::settings::storage_set_item(PENDING_PLUGIN_ROUTES_KEY, &encoded);
+        }
+        if imported.expression.trim().is_empty()
+            && let Some(formal_root) = state.get("_formal_root_dir").and_then(Value::as_str)
+            && let Some(active_expr) =
+                crate::history_db::read_formal_active_expression(Path::new(formal_root))
+        {
+            imported.expression = active_expr;
+        }
+        if let Some(target_dir) = active_dir.as_deref()
+            && let Some(formal_root) = state.get("_formal_root_dir").and_then(Value::as_str)
+        {
+            let _ = migrate_custom_cue_audio(Path::new(formal_root), target_dir);
+        }
+    }
     if imported == current {
         mark_all_markers("no-compatible-settings")?;
         return Ok(None);
@@ -158,15 +249,238 @@ fn mark_all_markers(marker_value: &str) -> Result<(), String> {
         (PROFILES_RULES_V17_IMPORTED, "v17"),
         (PRIVACY_POLISH_V18_IMPORTED, "v18"),
         (FORMAL_V19_BACKFILL, "v19"),
+        (FORMAL_V20_BACKFILL, "v20"),
     ] {
-        let _ = nsh_core::storage::Storage::set_item(key, val);
+        let _ = crate::settings::storage_set_item(key, val);
     }
-    nsh_core::storage::Storage::set_item(MARKER, marker_value)
+    crate::settings::storage_set_item(MARKER, marker_value)
         .map_err(|e| format!("迁移标记写入失败：{e}"))
 }
 
 pub(crate) fn mark_imported() -> Result<(), String> {
-    mark_all_markers("v19")
+    mark_all_markers("v20")
+}
+
+/// 在首次 `Packages::Scan` 填充 `p.extensions` 后调用，把迁移阶段暂存的插件 LLM/ASR/OCR
+/// 与额外本地模型包 ASR 路由结合真实扩展摘要写回 `p.selection` / `p.ocr_model`；全部完成后自动清理暂存键。
+pub(crate) fn apply_pending_plugin_routes(p: &mut crate::application::Preferences) -> bool {
+    let raw = match crate::settings::storage_get_item(PENDING_PLUGIN_ROUTES_KEY) {
+        Ok(Some(raw)) if !raw.trim().is_empty() => raw,
+        Ok(Some(_)) => {
+            let _ = crate::settings::storage_remove_item(PENDING_PLUGIN_ROUTES_KEY);
+            return false;
+        }
+        _ => return false,
+    };
+    let mut pending: PendingPluginRoutes = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = crate::settings::storage_remove_item(PENDING_PLUGIN_ROUTES_KEY);
+            return false;
+        }
+    };
+    if pending.is_empty() {
+        let _ = crate::settings::storage_remove_item(PENDING_PLUGIN_ROUTES_KEY);
+        return false;
+    }
+    let before_pending = pending.clone();
+    let extra_packs = crate::packs::installed_extra_packs();
+    let changed = apply_pending_plugin_routes_inner(p, &mut pending, &extra_packs);
+    if pending.is_empty() {
+        let _ = crate::settings::storage_remove_item(PENDING_PLUGIN_ROUTES_KEY);
+    } else if pending != before_pending
+        && let Ok(encoded) = serde_json::to_string(&pending)
+    {
+        let _ = crate::settings::storage_set_item(PENDING_PLUGIN_ROUTES_KEY, &encoded);
+    }
+    changed
+}
+
+fn find_plugin_llm_route(p: &Preferences, plugin_id: &str, model: &str) -> Option<String> {
+    p.extensions
+        .iter()
+        .find(|ext| ext.id == plugin_id)
+        .filter(|ext| {
+            p.resolved_plugin_llm_models(ext)
+                .iter()
+                .any(|m| m.id == model)
+        })
+        .map(|ext| format!("plugin:{}:{}:{}", ext.id, ext.digest, model))
+}
+
+fn apply_pending_plugin_routes_inner(
+    p: &mut Preferences,
+    pending: &mut PendingPluginRoutes,
+    extra_packs: &[crate::packs::ExtraPack],
+) -> bool {
+    use crate::application::ExecutionMode;
+    use crate::services::{DEFAULT_MODEL, DICTATION_POLISH};
+    let mut changed = false;
+
+    if let Some((pid, model)) = pending.default_llm.clone() {
+        if p.execution == ExecutionMode::Local || p.selection.routes.contains_key(DEFAULT_MODEL) {
+            pending.default_llm = None;
+        } else if let Some(route) = find_plugin_llm_route(p, &pid, &model) {
+            p.selection.routes.insert(DEFAULT_MODEL.into(), route);
+            pending.default_llm = None;
+            changed = true;
+        }
+    }
+
+    let task_keys: Vec<String> = pending.task_llms.keys().cloned().collect();
+    for route_key in task_keys {
+        let Some((pid, model)) = pending.task_llms.get(&route_key).cloned() else {
+            continue;
+        };
+        if p.execution == ExecutionMode::Local || p.selection.routes.contains_key(&route_key) {
+            pending.task_llms.remove(&route_key);
+        } else if let Some(route) = find_plugin_llm_route(p, &pid, &model) {
+            p.selection.routes.insert(route_key.clone(), route);
+            pending.task_llms.remove(&route_key);
+            changed = true;
+        }
+    }
+
+    if let Some((pid, model)) = pending.caption_llm.clone() {
+        if p.execution == ExecutionMode::Local || p.selection.caption_route.is_some() {
+            pending.caption_llm = None;
+        } else if let Some(route) = find_plugin_llm_route(p, &pid, &model) {
+            p.selection.caption_route = Some(route);
+            p.selection.shared_translation = false;
+            pending.caption_llm = None;
+            changed = true;
+        }
+    }
+
+    if let Some((opt_pid, model)) = pending.caption_dedicated.clone() {
+        if p.execution == ExecutionMode::Local || p.selection.caption_route.is_some() {
+            pending.caption_dedicated = None;
+        } else if let Some(ext) = p.extensions.iter().find(|ext| {
+            opt_pid.as_deref().is_none_or(|id| ext.id == id)
+                && ext
+                    .models
+                    .iter()
+                    .any(|m| m.category == "translation" && m.id == model)
+        }) {
+            p.selection.caption_route = Some(format!("plugin:{}:{}:{}", ext.id, ext.digest, model));
+            p.selection.shared_translation = false;
+            pending.caption_dedicated = None;
+            changed = true;
+        }
+    }
+
+    let asr_usages: Vec<Recognition> = pending.asr.keys().copied().collect();
+    for usage in asr_usages {
+        let Some((opt_pid, model)) = pending.asr.get(&usage).cloned() else {
+            continue;
+        };
+        if p.execution == ExecutionMode::Local || p.selection.online_asr.contains_key(&usage) {
+            pending.asr.remove(&usage);
+        } else if let Some(ext) = p.extensions.iter().find(|ext| {
+            opt_pid.as_deref().is_none_or(|id| ext.id == id)
+                && ext.models.iter().any(|m| {
+                    matches!(m.category.as_str(), "file" | "realtime")
+                        && m.id == model
+                        && (m.scenes.is_empty()
+                            || crate::engine::cloud::scene_matches(&m.scenes, usage))
+                })
+        }) {
+            p.selection.extra_local_asr.remove(&usage);
+            p.selection
+                .online_asr
+                .insert(usage, format!("plugin:{}:{}:{}", ext.id, ext.digest, model));
+            pending.asr.remove(&usage);
+            changed = true;
+        } else if p.execution != ExecutionMode::Cloud
+            && !p.selection.extra_local_asr.contains_key(&usage)
+            && let Some(pack) = extra_packs.iter().find(|pack| {
+                pack.kind() == crate::packs::ExtraPackKind::Asr
+                    && (pack.manifest.id == model
+                        || pack.manifest.models.iter().any(|m| m.id == model))
+                    && pack.supports_scene(usage)
+            })
+        {
+            p.select_extra_local_asr(usage, pack.manifest.id.clone());
+            pending.asr.remove(&usage);
+            changed = true;
+        }
+    }
+
+    if let Some((opt_pid, model)) = pending.ocr.clone() {
+        if !p.ocr_model.trim().is_empty() {
+            pending.ocr = None;
+            pending.ocr_legacy_approved.clear();
+        } else if let Some(ext) = p.extensions.iter().find(|ext| {
+            opt_pid.as_deref().is_none_or(|id| ext.id == id)
+                && ext.models.iter().any(|m| m.category == "ocr" && m.id == model)
+        }) {
+            p.ocr_model = format!("plugin:{}:{}:{}", ext.id, ext.digest, model);
+            let bound_approval = format!("plugin:{}:{}:{}", ext.id, ext.digest, ext.provider);
+            let matches_legacy = |k: &String| {
+                k == &ext.provider || k == &ext.id || k == &format!("plugin:{}", ext.id)
+            };
+            // 仅当正式版明确指定插件 ID 与已扫扩展一致时才将旧裸项绑定为摘要审批，并清理旧裸项。
+            let legacy_approved = opt_pid.as_deref() == Some(ext.id.as_str())
+                && (pending.ocr_legacy_approved.iter().any(matches_legacy)
+                    || p.ocr_approved_providers.iter().any(matches_legacy));
+            if legacy_approved {
+                p.ocr_approved_providers.retain(|k| !matches_legacy(k));
+                if !p.ocr_approved_providers.contains(&bound_approval) {
+                    p.ocr_approved_providers.push(bound_approval);
+                }
+            }
+            pending.ocr = None;
+            pending.ocr_legacy_approved.clear();
+            changed = true;
+        }
+    } else if !pending.ocr_legacy_approved.is_empty() {
+        pending.ocr_legacy_approved.clear();
+    }
+
+    let extra_usages: Vec<Recognition> = pending.extra_local_asr.keys().copied().collect();
+    for usage in extra_usages {
+        let Some(raw_id) = pending.extra_local_asr.get(&usage).cloned() else {
+            continue;
+        };
+        if p.execution == ExecutionMode::Cloud
+            || p.selection.extra_local_asr.contains_key(&usage)
+            || p.selection.online_asr.contains_key(&usage)
+        {
+            pending.extra_local_asr.remove(&usage);
+        } else if let Some(pack) = extra_packs.iter().find(|pack| {
+            pack.kind() == crate::packs::ExtraPackKind::Asr
+                && (pack.manifest.id == raw_id
+                    || pack.manifest.models.iter().any(|m| m.id == raw_id))
+                && pack.supports_scene(usage)
+        }) {
+            p.select_extra_local_asr(usage, pack.manifest.id.clone());
+            pending.extra_local_asr.remove(&usage);
+            changed = true;
+        }
+    }
+
+    if changed {
+        p.sync_provider_services_preserving_unscanned();
+    }
+
+    if pending.grant_online_context {
+        if !p.polish
+            || p.read_context == crate::context::Permission::Off
+            || matches!(p.read_context, crate::context::Permission::Online(_))
+        {
+            pending.grant_online_context = false;
+        } else if let Some(svc) = p.dictation_service().cloned() {
+            p.read_context = crate::context::Permission::Online(svc);
+            pending.grant_online_context = false;
+            changed = true;
+        } else if pending.default_llm.is_none()
+            && !pending.task_llms.contains_key(DICTATION_POLISH)
+        {
+            pending.grant_online_context = false;
+        }
+    }
+
+    changed
 }
 
 /// 独立于 v8..v11 的 v15 增量迁移：补迁悬浮球位置、会议录制条位置、字幕鼠标穿透与字幕偏移换算。
@@ -363,19 +677,23 @@ fn copy_indicator(target: &mut Value, current: &Value, fresh: &Value, state: &Va
     }
 }
 
-fn repair_v7_cloud_asr(target: &mut Value, fresh: &Value, state: &Value) {
-    if nsh_core::storage::Storage::get_item(PREVIOUS_MARKER).is_none() {
+fn repair_v7_cloud_asr(target: &mut Value, fresh: &Value, state: &Value, has_v7_marker: bool) {
+    if !has_v7_marker {
         return;
     }
-    let Some(model) = value_at(state, &["app_settings", "subtitlePrefs", "asrModel"])
+    let Some(raw_model) = value_at(state, &["app_settings", "subtitlePrefs", "asrModel"])
         .and_then(Value::as_str)
-        .filter(|model| is_supported_online_speech_model(model, Recognition::Captions))
     else {
         return;
     };
+    let model = crate::engine::cloud::registry::current_asr_model_id(raw_model.trim());
+    if !is_supported_online_speech_model(model, Recognition::Captions) {
+        return;
+    }
+    let resolved = resolve_cloud_asr_model_id(state, model);
     let already_online = value_at(target, &["online_asr", "Captions"])
         .and_then(Value::as_str)
-        .is_some_and(|value| value == model);
+        .is_some_and(|value| value == resolved);
     if already_online
         || value_at(target, &["recognition", "Captions"]).and_then(Value::as_str) != Some("FunAsr")
     {
@@ -384,22 +702,18 @@ fn repair_v7_cloud_asr(target: &mut Value, fresh: &Value, state: &Value) {
     if let Some(default) = value_at(fresh, &["recognition", "Captions"]).cloned() {
         set_value(target, &["recognition", "Captions"], default);
     }
-    set_value(
-        target,
-        &["online_asr", "Captions"],
-        Value::String(model.to_owned()),
-    );
+    set_value(target, &["online_asr", "Captions"], Value::String(resolved));
 }
 
-/// 解析指定目录下的 `data-root.json` 指针；指针有效且指向非符号链接的绝对目录时返回目标路径。
+/// 解析指定目录下的 `data-root.json` 指针；指针有效且指向非符号链接的绝对目录时返回目标路径；
+/// 若指针文件存在但指向的自定义目录当前离线/不可访问，返回明确错误以阻止永久写入 `"no-formal-state"`。
 fn resolve_data_root_pointer(base: &Path) -> Result<Option<PathBuf>, String> {
     let pointer_path = base.join("data-root.json");
     match std::fs::symlink_metadata(&pointer_path) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Ok(None),
         Ok(_) => {
-            let Ok(bytes) = std::fs::read(&pointer_path) else {
-                return Ok(None);
-            };
+            let bytes = std::fs::read(&pointer_path)
+                .map_err(|e| format!("读取正式版数据目录指针失败：{e}"))?;
             let pointer: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("正式版数据目录指针无效：{e}"))?;
             let Some(root) = pointer
@@ -418,17 +732,57 @@ fn resolve_data_root_pointer(base: &Path) -> Result<Option<PathBuf>, String> {
             {
                 return Ok(None);
             }
-            let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            let meta = std::fs::symlink_metadata(&candidate).map_err(|e| {
+                format!(
+                    "正式版自定义数据目录当前不可访问（{}）：{e}。请确认目录存在或外置磁盘已连接后重试",
+                    candidate.display()
+                )
+            })?;
+            if meta.file_type().is_symlink() {
                 return Ok(None);
-            };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Ok(None);
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "正式版自定义数据目录不是有效文件夹（{}）",
+                    candidate.display()
+                ));
             }
             Ok(Some(candidate))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Ok(None),
+        Err(error) => Err(format!("读取正式版数据目录指针属性失败：{error}")),
     }
+}
+
+fn read_single_formal_state_file(path: &Path) -> Result<Option<Value>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "读取正式版状态文件属性失败（{}）：{error}",
+                path.display()
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("读取正式版状态文件失败（{}）：{error}", path.display()))?;
+    let state: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("正式版状态文件无效（{}）：{error}", path.display()))?;
+    if state
+        .get("app_settings")
+        .and_then(Value::as_object)
+        .is_none()
+    {
+        return Err(format!(
+            "正式版状态文件缺少有效的 app_settings 对象（{}）",
+            path.display()
+        ));
+    }
+    Ok(Some(state))
 }
 
 fn read_formal_state_from_dir(root: &Path) -> Result<Option<Value>, String> {
@@ -444,27 +798,22 @@ fn read_formal_state_from_dir(root: &Path) -> Result<Option<Value>, String> {
     let canon = std::fs::canonicalize(root)
         .map(crate::settings_ext::strip_verbatim)
         .map_err(|_| "正式版数据目录无法规范化".to_owned())?;
-    let state_path = canon.join("say-it-state.json");
-    let meta = match std::fs::symlink_metadata(&state_path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("读取正式版状态文件失败：{error}")),
+    let primary_path = canon.join("say-it-state.json");
+    let bak_path = canon.join("say-it-state.json.bak");
+    let state = match read_single_formal_state_file(&primary_path) {
+        Ok(Some(state)) => Some(state),
+        Ok(None) => read_single_formal_state_file(&bak_path)?,
+        Err(primary_err) => match read_single_formal_state_file(&bak_path) {
+            Ok(Some(bak_state)) => Some(bak_state),
+            Ok(None) => return Err(primary_err),
+            Err(bak_err) => {
+                return Err(format!("{primary_err}；备份文件同样不可用：{bak_err}"));
+            }
+        },
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Ok(None);
-    }
-    let Ok(bytes) = std::fs::read(&state_path) else {
+    let Some(mut state) = state else {
         return Ok(None);
     };
-    let mut state: Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("正式版状态文件无效：{e}"))?;
-    if state
-        .get("app_settings")
-        .and_then(Value::as_object)
-        .is_none()
-    {
-        return Ok(None);
-    }
     if let Some(object) = state.as_object_mut() {
         let models = canon.join("models").to_string_lossy().into_owned();
         let root_str = canon.to_string_lossy().into_owned();
@@ -490,15 +839,20 @@ fn formal_candidates_for_default(default: &Path) -> Result<Vec<PathBuf>, String>
 }
 
 fn has_regular_state_file(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join("say-it-state.json"))
-        .ok()
-        .is_some_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+    ["say-it-state.json", "say-it-state.json.bak"]
+        .into_iter()
+        .any(|name| {
+            std::fs::symlink_metadata(dir.join(name))
+                .ok()
+                .is_some_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        })
 }
 
-fn formal_data_dir_with(
+fn formal_data_dir_with_legacy(
     override_dir: Option<PathBuf>,
     active_dir: Option<PathBuf>,
     default_dir: Option<PathBuf>,
+    legacy_default_dir: Option<PathBuf>,
 ) -> Option<PathBuf> {
     if let Some(isolated) = override_dir {
         return has_regular_state_file(&isolated).then_some(isolated);
@@ -513,21 +867,32 @@ fn formal_data_dir_with(
             return Some(relocated);
         }
     }
-    let default = default_dir?;
-    if let Ok(candidates) = formal_candidates_for_default(&default) {
-        for dir in candidates {
-            if has_regular_state_file(&dir) {
-                return Some(dir);
+    for root in [default_dir, legacy_default_dir].into_iter().flatten() {
+        if let Ok(candidates) = formal_candidates_for_default(&root) {
+            for dir in candidates {
+                if has_regular_state_file(&dir) {
+                    return Some(dir);
+                }
             }
         }
     }
     None
 }
 
-fn read_formal_state_with(
+#[cfg(test)]
+fn formal_data_dir_with(
     override_dir: Option<PathBuf>,
     active_dir: Option<PathBuf>,
     default_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    formal_data_dir_with_legacy(override_dir, active_dir, default_dir, None)
+}
+
+fn read_formal_state_with_legacy(
+    override_dir: Option<PathBuf>,
+    active_dir: Option<PathBuf>,
+    default_dir: Option<PathBuf>,
+    legacy_default_dir: Option<PathBuf>,
 ) -> Result<Option<Value>, String> {
     if let Some(isolated) = override_dir {
         return read_formal_state_from_dir(&isolated);
@@ -542,42 +907,71 @@ fn read_formal_state_with(
             return Ok(Some(state));
         }
     }
-    let Some(default) = default_dir else {
-        return Ok(None);
-    };
-    for candidate in formal_candidates_for_default(&default)? {
-        if let Some(state) = read_formal_state_from_dir(&candidate)? {
-            return Ok(Some(state));
+    for root in [default_dir, legacy_default_dir].into_iter().flatten() {
+        for candidate in formal_candidates_for_default(&root)? {
+            if let Some(state) = read_formal_state_from_dir(&candidate)? {
+                return Ok(Some(state));
+            }
         }
     }
     Ok(None)
 }
 
+#[cfg(test)]
+fn read_formal_state_with(
+    override_dir: Option<PathBuf>,
+    active_dir: Option<PathBuf>,
+    default_dir: Option<PathBuf>,
+) -> Result<Option<Value>, String> {
+    read_formal_state_with_legacy(override_dir, active_dir, default_dir, None)
+}
+
 /// 定位包含正式版数据的根目录：若显式传入 `--data-dir` / `SAYIT_DATA_DIR` 则严格限定在该隔离目录内，
-/// 否则优先检查当前活跃数据目录，最后回退到系统正式版默认目录及其 `data-root.json` 指向的目录。
+/// 否则优先检查当前活跃数据目录，最后依次回退到系统正式版默认目录（`com.henjicc.sayit`）及旧包名目录（`com.vibecode.sayit`）。
 #[allow(dead_code)]
 pub(crate) fn formal_data_dir() -> Option<PathBuf> {
     if let Some(isolated) = crate::identity::cli_or_env_data_dir() {
-        return formal_data_dir_with(Some(isolated), None, None);
+        return formal_data_dir_with_legacy(Some(isolated), None, None, None);
     }
-    formal_data_dir_with(
+    formal_data_dir_with_legacy(
         None,
         crate::settings_ext::cached_effective_data_dir()
             .or_else(crate::settings_ext::effective_data_dir),
         formal_default_dir(),
+        legacy_formal_default_dir(),
     )
 }
 
 fn read_formal_state() -> Result<Option<Value>, String> {
     if let Some(isolated) = crate::identity::cli_or_env_data_dir() {
-        return read_formal_state_with(Some(isolated), None, None);
+        return read_formal_state_with_legacy(Some(isolated), None, None, None);
     }
-    read_formal_state_with(
+    read_formal_state_with_legacy(
         None,
         crate::settings_ext::cached_effective_data_dir()
             .or_else(crate::settings_ext::effective_data_dir),
         formal_default_dir(),
+        legacy_formal_default_dir(),
     )
+}
+
+fn legacy_formal_default_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        return std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|dir| dir.join("com.vibecode.sayit"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME").map(PathBuf::from).map(|dir| {
+            dir.join("Library")
+                .join("Application Support")
+                .join("com.vibecode.sayit")
+        });
+    }
+    #[allow(unreachable_code)]
+    None
 }
 
 fn formal_default_dir() -> Option<PathBuf> {
@@ -742,6 +1136,7 @@ fn apply_mapping_for_active_dir(
         target,
         current,
         fresh,
+        state,
         "Dictation",
         Recognition::Dictation,
         dict.get("asrModel"),
@@ -750,6 +1145,7 @@ fn apply_mapping_for_active_dir(
         target,
         current,
         fresh,
+        state,
         "Captions",
         Recognition::Captions,
         subtitle.get("asrModel"),
@@ -758,6 +1154,7 @@ fn apply_mapping_for_active_dir(
         target,
         current,
         fresh,
+        state,
         "Recording",
         Recognition::Recording,
         value(app, &["transcriptionPrefs", "asrModel"]),
@@ -937,9 +1334,10 @@ fn apply_mapping_for_active_dir(
     copy_profiles(target, current, fresh, state);
     copy_shortcuts(target, current, fresh, state);
     copy_local_model_modes(target, current, fresh, state);
-    copy_assistant_preferences(target, current, fresh, app);
+    copy_assistant_preferences(target, current, fresh, app, state);
     copy_v18_privacy_polish_and_assistant(target, current, fresh, state);
     copy_v19_backfill(target, current, fresh, state);
+    copy_v20_backfill(target, current, fresh, state);
 }
 
 fn polish_level_index(raw: &str) -> Option<usize> {
@@ -2049,7 +2447,7 @@ fn copy_v19_transcription(target: &mut Value, current: &Value, fresh: &Value, st
             .get("aiOptimizeProviderId")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "default")
+            .filter(|s| !s.is_empty())
         {
             let model = trans
                 .get("aiOptimizeModel")
@@ -2057,7 +2455,17 @@ fn copy_v19_transcription(target: &mut Value, current: &Value, fresh: &Value, st
                 .map(str::trim)
                 .unwrap_or("");
             let route_key = crate::engine::Task::Optimize.usage();
-            if let Some(local) = crate::application::Polish::from_key(pid)
+            if pid == "default" {
+                if has_effective_cloud_default_llm(state) {
+                    set_map_entry_if_absent(
+                        target,
+                        current,
+                        "routes",
+                        route_key,
+                        Value::String(crate::services::FOLLOW.into()),
+                    );
+                }
+            } else if let Some(local) = crate::application::Polish::from_key(pid)
                 .or_else(|| crate::application::Polish::from_key(model))
             {
                 set_if_default(
@@ -2067,7 +2475,7 @@ fn copy_v19_transcription(target: &mut Value, current: &Value, fresh: &Value, st
                     &["assistant_models", route_key],
                     serde_json::to_value(local).expect("本地整理模型可序列化"),
                 );
-            } else if !model.is_empty() {
+            } else if resolve_plugin_id_for_provider(state, pid).is_none() && !model.is_empty() {
                 set_map_entry_if_absent(
                     target,
                     current,
@@ -2145,15 +2553,26 @@ fn copy_v19_ocr_and_misc(target: &mut Value, current: &Value, fresh: &Value, sta
             .get("smartLlmProviderId")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "default")
+            .filter(|s| !s.is_empty())
         {
             let model = dict
                 .get("smartLlmModel")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if crate::application::Polish::from_key(pid).is_none()
+            if pid == "default" {
+                if has_effective_cloud_default_llm(state) {
+                    set_map_entry_if_absent(
+                        target,
+                        current,
+                        "routes",
+                        crate::services::DICTATION_POLISH,
+                        Value::String(crate::services::FOLLOW.into()),
+                    );
+                }
+            } else if crate::application::Polish::from_key(pid).is_none()
                 && crate::application::Polish::from_key(model).is_none()
+                && resolve_plugin_id_for_provider(state, pid).is_none()
                 && !model.is_empty()
             {
                 set_map_entry_if_absent(
@@ -2181,6 +2600,8 @@ fn copy_v19_ocr_and_misc(target: &mut Value, current: &Value, fresh: &Value, sta
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != "none")
+                && (is_builtin_dedicated_translation_model(model)
+                    || is_digest_bound_plugin_ocr(model))
             {
                 set_if_default(
                     target,
@@ -2201,14 +2622,31 @@ fn copy_v19_ocr_and_misc(target: &mut Value, current: &Value, fresh: &Value, sta
             .get("llmProviderId")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "default")
+            .filter(|s| !s.is_empty())
         {
             let model = trans
                 .get("llmModel")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if let Some(local) = crate::application::Polish::from_key(pid)
+            if pid == "default" {
+                if has_effective_cloud_default_llm(state) {
+                    set_if_default(
+                        target,
+                        current,
+                        fresh,
+                        &["caption_route"],
+                        Value::String(crate::services::FOLLOW.into()),
+                    );
+                    set_if_default(
+                        target,
+                        current,
+                        fresh,
+                        &["shared_translation"],
+                        Value::Bool(false),
+                    );
+                }
+            } else if let Some(local) = crate::application::Polish::from_key(pid)
                 .or_else(|| crate::application::Polish::from_key(model))
             {
                 set_if_default(
@@ -2225,7 +2663,7 @@ fn copy_v19_ocr_and_misc(target: &mut Value, current: &Value, fresh: &Value, sta
                     &["shared_translation"],
                     Value::Bool(false),
                 );
-            } else if !model.is_empty() {
+            } else if resolve_plugin_id_for_provider(state, pid).is_none() && !model.is_empty() {
                 set_if_default(
                     target,
                     current,
@@ -2247,6 +2685,8 @@ fn copy_v19_ocr_and_misc(target: &mut Value, current: &Value, fresh: &Value, sta
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "none")
+        && (is_builtin_dedicated_translation_model(legacy_model)
+            || is_digest_bound_plugin_ocr(legacy_model))
     {
         set_if_default(
             target,
@@ -2836,10 +3276,11 @@ fn copy_profiles(target: &mut Value, current: &Value, fresh: &Value, state: &Val
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|raw| {
-                    if let Some(local) = native_speech_model_key(raw) {
+                    let norm = crate::engine::cloud::registry::current_asr_model_id(raw);
+                    if let Some(local) = native_speech_model_key(norm) {
                         local.to_owned()
                     } else {
-                        raw.to_owned()
+                        resolve_cloud_asr_model_id(state, norm)
                     }
                 });
             let pid = item
@@ -2881,7 +3322,11 @@ fn copy_profiles(target: &mut Value, current: &Value, fresh: &Value, state: &Val
                 .or(profile_pack_id)
             {
                 Some(pack_id)
-            } else if !pid.is_empty() && pid != "default" && !model.is_empty() {
+            } else if !pid.is_empty()
+                && pid != "default"
+                && resolve_plugin_id_for_provider(state, pid).is_none()
+                && !model.is_empty()
+            {
                 Some(format!("provider:{pid}:{model}"))
             } else {
                 None
@@ -3087,7 +3532,13 @@ fn repair_v17_profiles_and_rules(imported: &mut Preferences, current: &Preferenc
     }
 }
 
-fn copy_assistant_preferences(target: &mut Value, current: &Value, fresh: &Value, app: &Value) {
+fn copy_assistant_preferences(
+    target: &mut Value,
+    current: &Value,
+    fresh: &Value,
+    app: &Value,
+    state: &Value,
+) {
     let Some(source) = value(app, &["assistantPrefs"]) else {
         return;
     };
@@ -3123,7 +3574,7 @@ fn copy_assistant_preferences(target: &mut Value, current: &Value, fresh: &Value
             Value::Array(collections),
         );
     }
-    copy_assistant_model_routes(target, current, fresh, source);
+    copy_assistant_model_routes(target, current, fresh, source, state);
     if let Some(value) = source.get("reasoningEffort").and_then(Value::as_str) {
         let effort = match value {
             "off" | "none" | "zero" => "off",
@@ -3144,7 +3595,13 @@ fn copy_assistant_preferences(target: &mut Value, current: &Value, fresh: &Value
     }
 }
 
-fn copy_assistant_model_routes(target: &mut Value, current: &Value, fresh: &Value, source: &Value) {
+fn copy_assistant_model_routes(
+    target: &mut Value,
+    current: &Value,
+    fresh: &Value,
+    source: &Value,
+    state: &Value,
+) {
     for (source_key, route_key) in [
         ("translateSpeech", "翻译输入"),
         ("editSelection", "选区编辑"),
@@ -3153,10 +3610,24 @@ fn copy_assistant_model_routes(target: &mut Value, current: &Value, fresh: &Valu
         let Some(feature) = value(source, &[source_key]) else {
             continue;
         };
-        let Some(provider) = feature.get("llmProviderId").and_then(Value::as_str) else {
+        let Some(provider) = feature
+            .get("llmProviderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
-        if provider.trim().is_empty() || provider == "default" {
+        if provider == "default" {
+            if has_effective_cloud_default_llm(state) {
+                set_map_entry_if_absent(
+                    target,
+                    current,
+                    "routes",
+                    route_key,
+                    Value::String(crate::services::FOLLOW.into()),
+                );
+            }
             continue;
         }
         let model = feature
@@ -3174,12 +3645,12 @@ fn copy_assistant_model_routes(target: &mut Value, current: &Value, fresh: &Valu
                 &["assistant_models", route_key],
                 serde_json::to_value(local).expect("本地整理模型可序列化"),
             );
-        } else if !model.is_empty() {
-            set_if_default(
+        } else if resolve_plugin_id_for_provider(state, provider).is_none() && !model.is_empty() {
+            set_map_entry_if_absent(
                 target,
                 current,
-                fresh,
-                &["routes", route_key],
+                "routes",
+                route_key,
                 Value::String(format!("provider:{provider}:{model}")),
             );
         }
@@ -3441,37 +3912,42 @@ fn copy_default_llm(p: &mut Preferences, state: &Value) {
 fn copy_transcription_model(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
     if current.pointer("/recognition/File").is_some()
         || current.pointer("/online_asr/File").is_some()
+        || current.pointer("/extra_local_asr/File").is_some()
     {
         return;
     }
     let model = default_profile(state, "asr")
         .and_then(|profile| profile.pointer("/config/transcription/model"));
     if let Some(id) = model.and_then(Value::as_str) {
-        let local = native_speech_model(id.trim()).is_some();
+        let norm = crate::engine::cloud::registry::current_asr_model_id(id.trim());
+        let local = native_speech_model(norm).is_some()
+            || find_installed_extra_asr_pack_id(norm, Recognition::File).is_some();
         match target.get("execution").and_then(Value::as_str) {
             Some("Local") if !local => return,
             Some("Cloud") if local => return,
             _ => {}
         }
     }
-    copy_speech_model(target, current, fresh, "File", Recognition::File, model);
+    copy_speech_model(target, current, fresh, state, "File", Recognition::File, model);
 }
 
 fn copy_speech_model(
     target: &mut Value,
     current: &Value,
     fresh: &Value,
+    state: &Value,
     usage: &str,
     recognition: Recognition,
     source: Option<&Value>,
 ) {
-    let Some(model) = source
+    let Some(raw_model) = source
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|m| !m.is_empty())
     else {
         return;
     };
+    let model = crate::engine::cloud::registry::current_asr_model_id(raw_model);
     if let Some(local) = native_speech_model(model) {
         set_if_default(
             target,
@@ -3481,12 +3957,21 @@ fn copy_speech_model(
             Value::String(local.into()),
         );
     } else if is_supported_online_speech_model(model, recognition) {
+        let resolved = resolve_cloud_asr_model_id(state, model);
         set_if_default(
             target,
             current,
             fresh,
             &["online_asr", usage],
-            Value::String(model.into()),
+            Value::String(resolved),
+        );
+    } else if let Some(pack_id) = find_installed_extra_asr_pack_id(model, recognition) {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["extra_local_asr", usage],
+            Value::String(pack_id),
         );
     }
 }
@@ -3603,8 +4088,12 @@ fn copy_theme(target: &mut Value, current: &Value, fresh: &Value, theme: &Value)
     }
     let accent = hex_color(value(theme, &["accent"]).and_then(Value::as_str));
     let background = hex_color(value(theme, &["background"]).and_then(Value::as_str));
-    if accent.is_some() || background.is_some() {
-        let base = value_at(current, &["colors"])
+    let follow_accent = value(theme, &["backgroundMode"])
+        .and_then(Value::as_str)
+        .map(|s| s.trim() == "followAccent");
+    if accent.is_some() || background.is_some() || follow_accent.is_some() {
+        let base = value_at(target, &["colors"])
+            .or_else(|| value_at(current, &["colors"]))
             .cloned()
             .unwrap_or_else(|| Value::Object(Map::new()));
         let mut colors = base.as_object().cloned().unwrap_or_default();
@@ -3618,6 +4107,11 @@ fn copy_theme(target: &mut Value, current: &Value, fresh: &Value, theme: &Value)
                 == value_at(fresh, &["colors", "background"])
         {
             colors.insert("background".into(), Value::from(v));
+        }
+        if let Some(soft) = follow_accent
+            && value_at(current, &["colors", "soft"]) == value_at(fresh, &["colors", "soft"])
+        {
+            colors.insert("soft".into(), Value::Bool(soft));
         }
         set_value(target, &["colors"], Value::Object(colors));
     }
@@ -4300,7 +4794,7 @@ fn copy_snippets(target: &mut Value, current: &Value, fresh: &Value, dict: &Valu
 }
 
 fn copy_ime(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
-    let Some(source) = state.get("ime") else {
+    let Some(source) = state.get("ime").filter(|v| v.is_object()) else {
         return;
     };
     for (source_key, dest) in [
@@ -4318,21 +4812,41 @@ fn copy_ime(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
             set_if_default(target, current, fresh, &["ime", dest], Value::Bool(v));
         }
     }
-    for (source_key, dest) in [("schemaId", "schema_id"), ("rankingMode", "ranking_mode")] {
-        if let Some(v) = source
-            .get(source_key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            set_if_default(
-                target,
-                current,
-                fresh,
-                &["ime", dest],
-                Value::String(v.to_owned()),
-            );
-        }
+    if let Some(v) = source
+        .get("schemaId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["ime", "schema_id"],
+            Value::String(v.to_owned()),
+        );
+    }
+    if let Some(v) = source
+        .get("rankingMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["ime", "ranking_mode"],
+            Value::String(v.to_owned()),
+        );
+    } else if let Some(rerank) = source.get("aiRerankEnabled").and_then(Value::as_bool) {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["ime", "ranking_mode"],
+            Value::String(if rerank { "sayit" } else { "basic" }.into()),
+        );
     }
     if let Some(v) = source.get("shuangpinScheme") {
         if v.is_null() {
@@ -4829,6 +5343,1553 @@ fn native_speech_model_key(model: &str) -> Option<&'static str> {
     }
 }
 
+fn speech_model_enum(model: &str) -> Option<crate::application::SpeechModel> {
+    use crate::application::SpeechModel;
+    match native_speech_model(model)? {
+        "Qwen17" => Some(SpeechModel::Qwen17),
+        "Qwen06" => Some(SpeechModel::Qwen06),
+        "FunAsr" => Some(SpeechModel::FunAsr),
+        "Cohere" => Some(SpeechModel::Cohere),
+        "CohereNano" => Some(SpeechModel::CohereNano),
+        "SenseVoice" => Some(SpeechModel::SenseVoice),
+        _ => None,
+    }
+}
+
+fn is_builtin_dedicated_translation_model(model: &str) -> bool {
+    let model = model.trim();
+    crate::engine::cloud::wire::QWEN_MT
+        .iter()
+        .any(|p| p.value == model)
+        || crate::engine::cloud::registry::model_info(model)
+            .is_some_and(|info| info.category == "translation")
+}
+
+fn resolve_plugin_id_for_provider(state: &Value, pid: &str) -> Option<String> {
+    let trimmed = pid.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("plugin:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(rest.to_owned());
+    }
+    formal_providers(state)
+        .and_then(|p| p.get("profiles"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|prof| prof.get("id").and_then(Value::as_str) == Some(trimmed))
+                .and_then(|prof| prof.get("kind").and_then(Value::as_str))
+                .and_then(|kind| kind.trim().strip_prefix("plugin:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+fn has_effective_cloud_default_llm(state: &Value) -> bool {
+    if state
+        .pointer("/app_settings/executionModePrefs/mode")
+        .and_then(Value::as_str)
+        == Some("local")
+    {
+        return false;
+    }
+    let Some(profile) = default_profile(state, "llm") else {
+        return false;
+    };
+    if profile.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    let id = profile
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let kind = profile
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if id.is_empty() || kind.starts_with("model-pack:") || kind.starts_with("builtin-") {
+        return false;
+    }
+    if !(kind.starts_with("llm:")
+        || kind.starts_with("sdk:")
+        || kind.starts_with("acp:")
+        || kind.starts_with("plugin:"))
+    {
+        return false;
+    }
+    let config = &profile["config"];
+    let model = config
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            kind.starts_with("acp:")
+                .then(|| {
+                    config
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter().find_map(|item| {
+                                item.get("name")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| item.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
+                        })
+                })
+                .flatten()
+        });
+    let Some(model) = model else {
+        return false;
+    };
+    if kind.starts_with("llm:") || kind.starts_with("sdk:") {
+        let adapter = kind
+            .strip_prefix("llm:")
+            .or_else(|| kind.strip_prefix("sdk:"))
+            .unwrap_or(kind);
+        if crate::services::is_hidden_llm_model(adapter, model) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 若裸云端 ASR 模型归属于 5 家可添加型官方 ASR+LLM 供应商（DeepSeek / MiMo / 智谱 / MiniMax / Gemini），
+/// 且正式版中启用的是带后缀的实例（如 `llm-bigmodel-xxxx`）而非固定内置 ID，则映射为 `custom-asr:{profile_id}:{model}`。
+fn resolve_cloud_asr_model_id(state: &Value, raw_model: &str) -> String {
+    let model = crate::engine::cloud::registry::current_asr_model_id(raw_model.trim());
+    let Some(info) = crate::engine::cloud::registry::model_info(model) else {
+        return model.to_owned();
+    };
+    let Some(&(_, adapter)) = ADDABLE_OFFICIAL_ASR_PROVIDERS
+        .iter()
+        .find(|&&(pid, _)| pid == info.provider_id)
+    else {
+        return model.to_owned();
+    };
+    let Some(profiles) = formal_providers(state)
+        .and_then(|p| p.get("profiles"))
+        .and_then(Value::as_array)
+    else {
+        return model.to_owned();
+    };
+    let expected_kind = format!("llm:{adapter}");
+    let enabled_matching: Vec<&str> = profiles
+        .iter()
+        .filter(|p| {
+            p.get("enabled").and_then(Value::as_bool) != Some(false)
+                && p.get("kind").and_then(Value::as_str).map(str::trim) == Some(expected_kind.as_str())
+        })
+        .filter_map(|p| {
+            p.get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    if enabled_matching.is_empty() || enabled_matching.contains(&info.provider_id.as_str()) {
+        return model.to_owned();
+    }
+    let default_asr = formal_providers(state)
+        .and_then(|p| p.pointer("/defaults/asr"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let chosen_id = default_asr
+        .filter(|id| enabled_matching.contains(id))
+        .unwrap_or(enabled_matching[0]);
+    format!("custom-asr:{chosen_id}:{model}")
+}
+
+fn find_installed_extra_asr_pack_id(model: &str, usage: Recognition) -> Option<String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    crate::packs::installed_extra_packs()
+        .into_iter()
+        .find(|pack| {
+            pack.kind() == crate::packs::ExtraPackKind::Asr
+                && (pack.manifest.id == model
+                    || pack.manifest.models.iter().any(|m| m.id == model))
+                && pack.supports_scene(usage)
+        })
+        .map(|pack| pack.manifest.id)
+}
+
+fn find_state_extra_pack_asr_id(state: &Value, raw_model: &str) -> Option<String> {
+    let trimmed = raw_model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(pack_id) = trimmed
+        .strip_prefix("model-pack:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(pack_id.to_owned());
+    }
+    let profiles = formal_providers(state)
+        .and_then(|p| p.get("profiles"))
+        .and_then(Value::as_array)?;
+    for profile in profiles {
+        let Some(pack_id) = profile
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(|k| k.trim().strip_prefix("model-pack:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let pid = profile
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if pack_id == trimmed || pid == trimmed {
+            return Some(pack_id.to_owned());
+        }
+    }
+    None
+}
+
+const LEGACY_OBS_PASSWORD_VAULT_KEY: &str = "credential:v1:provider:obs-websocket:password";
+
+/// 对 `schema_version < 4` 的旧状态，在剥离明文密钥前将 `providers.profiles[*].config` 中的明文
+/// `apiKey`/`secret`/`token` 以及 `obs_overlay.obsPassword` 安全写入 `LocalCredentialVault`（仅目标键为空时写入，不覆盖已有凭据）。
+fn migrate_legacy_plaintext_credentials(cred_dir: &Path, state: &Value) -> Result<usize, String> {
+    let mut migrated = 0usize;
+    let save_if_empty = |key: &str, secret: &str| -> Result<bool, String> {
+        let secret = secret.trim();
+        if secret.is_empty() {
+            return Ok(false);
+        }
+        if crate::services::credential(Some(cred_dir.to_path_buf()), key)?
+            .is_some_and(|existing| !existing.trim().is_empty())
+        {
+            return Ok(false);
+        }
+        crate::services::save_credential_only(cred_dir.to_path_buf(), key, secret)?;
+        Ok(true)
+    };
+
+    if let Some(obs_pw) = state
+        .pointer("/obs_overlay/obsPassword")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && save_if_empty(LEGACY_OBS_PASSWORD_VAULT_KEY, obs_pw)?
+    {
+        migrated += 1;
+    }
+
+    let schema_version = state
+        .get("schema_version")
+        .and_then(|v| json_to_clamped_u64(v, 0, u64::MAX))
+        .unwrap_or(1);
+    if schema_version >= 4 {
+        return Ok(migrated);
+    }
+
+    let Some(profiles) = formal_providers(state)
+        .and_then(|p| p.get("profiles"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(migrated);
+    };
+    for profile in profiles {
+        let raw_id = profile
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let raw_kind = profile
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_id.is_empty() {
+            continue;
+        }
+        let (profile_id, kind) = if raw_id == "funasr" || raw_kind == "alibabacloud-funasr" {
+            ("bailian", "sdk:bailian")
+        } else {
+            (raw_id, raw_kind)
+        };
+        let mut declared_secrets = std::collections::HashSet::new();
+        if let Some(fields) = profile.get("configFields").and_then(Value::as_array) {
+            for field in fields {
+                let is_secret = field.get("secret").and_then(Value::as_bool) == Some(true)
+                    || field
+                        .get("fieldType")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("password"));
+                if is_secret
+                    && let Some(key) = field
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    declared_secrets.insert(key.to_owned());
+                }
+            }
+        }
+        let Some(cfg) = profile.get("config").and_then(Value::as_object) else {
+            continue;
+        };
+        for (field, val) in cfg {
+            if !is_sensitive_provider_config_key(field) && !declared_secrets.contains(field) {
+                continue;
+            }
+            let Some(secret) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let account_key = if let Some(plugin_id) = kind
+                .strip_prefix("plugin:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("credential:v1:plugin:{plugin_id}:{profile_id}:{field}")
+            } else {
+                format!("credential:v1:provider:{profile_id}:{field}")
+            };
+            if save_if_empty(&account_key, secret)? {
+                migrated += 1;
+            }
+        }
+    }
+    Ok(migrated)
+}
+
+fn normalize_asr_model_value(val: &mut Value) {
+    if let Some(raw) = val.as_str() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let norm = crate::engine::cloud::registry::current_asr_model_id(trimmed);
+            if norm != raw {
+                *val = Value::String(norm.to_owned());
+            }
+        }
+    }
+}
+
+/// 在内存中将跨老版本正式态 JSON 归一化到当前语义（对齐 `src-tauri/src/persistence.rs` 与 `application/settings.rs`）：
+/// - `funasr`/`alibabacloud-funasr` → `bailian`/`sdk:bailian`（LLM 默认回落 `llm-groq`），并合入遗留 `profile.config.hotwords`；
+/// - 已下线 ASR 模型 ID 统一映射至现行模型 ID；
+/// - v2（`rapidClickCount` 3→4）、v5（`mouse_gesture.enabled == false => rapidClickEnabled = false`）与顶层 `subtitle_translation_model`。
+fn normalize_legacy_formal_state(state: &mut Value) {
+    let schema_version = state
+        .get("schema_version")
+        .and_then(|v| json_to_clamped_u64(v, 0, u64::MAX))
+        .unwrap_or(1);
+
+    // 1. funasr / alibabacloud-funasr -> bailian + 收集遗留 profile.config.hotwords + 归一化 profile 转写模型
+    let mut legacy_hotwords: Vec<Value> = Vec::new();
+    for prov_key in ["providers", "provider_settings"] {
+        let Some(providers) = state.get_mut(prov_key).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if let Some(profiles) = providers.get_mut("profiles").and_then(Value::as_array_mut) {
+            let mut seen_ids = std::collections::HashSet::new();
+            let mut deduped = Vec::with_capacity(profiles.len());
+            for mut profile in std::mem::take(profiles) {
+                if let Some(obj) = profile.as_object_mut() {
+                    let is_legacy_funasr = obj.get("id").and_then(Value::as_str) == Some("funasr")
+                        || obj.get("kind").and_then(Value::as_str) == Some("alibabacloud-funasr");
+                    if is_legacy_funasr {
+                        obj.insert("id".into(), Value::String("bailian".into()));
+                        obj.insert("kind".into(), Value::String("sdk:bailian".into()));
+                    }
+                    if let Some(cfg) = obj.get_mut("config").and_then(Value::as_object_mut) {
+                        if let Some(hw) = cfg.remove("hotwords").and_then(|v| v.as_array().cloned())
+                        {
+                            legacy_hotwords.extend(hw);
+                        }
+                        if let Some(trans_model) = cfg
+                            .get_mut("transcription")
+                            .and_then(Value::as_object_mut)
+                            .and_then(|t| t.get_mut("model"))
+                        {
+                            normalize_asr_model_value(trans_model);
+                        }
+                    }
+                    let id = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if id.is_empty() || seen_ids.insert(id) {
+                        deduped.push(profile);
+                    }
+                } else {
+                    deduped.push(profile);
+                }
+            }
+            *profiles = deduped;
+        }
+        if let Some(defaults) = providers.get_mut("defaults").and_then(Value::as_object_mut) {
+            for usage in ["asr", "translation", "ocr"] {
+                if defaults.get(usage).and_then(Value::as_str) == Some("funasr") {
+                    defaults.insert(usage.into(), Value::String("bailian".into()));
+                }
+            }
+            if defaults.get("llm").and_then(Value::as_str) == Some("funasr") {
+                defaults.insert("llm".into(), Value::String("llm-groq".into()));
+            }
+        }
+    }
+
+    // 把遗留 profile.config.hotwords 并入 customizationPrefs.hotwords（仅在目标热词与上下文模板均为空时）
+    if !legacy_hotwords.is_empty() {
+        let mut normalized_hw = Vec::new();
+        let mut seen_hw = std::collections::HashSet::new();
+        for item in legacy_hotwords {
+            let text_opt = item
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| item.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(text) = text_opt else {
+                continue;
+            };
+            if !seen_hw.insert(text.to_lowercase()) {
+                continue;
+            }
+            let weight = item
+                .get("weight")
+                .and_then(|w| {
+                    json_to_clamped_i64(
+                        w,
+                        crate::application::MIN_HOTWORD_WEIGHT as i64,
+                        crate::application::MAX_HOTWORD_WEIGHT as i64,
+                    )
+                })
+                .unwrap_or(crate::application::DEFAULT_HOTWORD_WEIGHT as i64);
+            normalized_hw.push(serde_json::json!({ "text": text, "weight": weight }));
+        }
+        if !normalized_hw.is_empty() {
+            let target_empty = state
+                .pointer("/app_settings/customizationPrefs/hotwords")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            let ctx_empty = state
+                .pointer("/app_settings/customizationPrefs/contextTemplate")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if target_empty && ctx_empty {
+                set_value(
+                    state,
+                    &["app_settings", "customizationPrefs", "hotwords"],
+                    Value::Array(normalized_hw),
+                );
+            }
+        }
+    }
+
+    // 2. 重写各处遗留 "funasr" LLM 引用与已下线 ASR 模型 ID
+    if let Some(app) = state.get_mut("app_settings").and_then(Value::as_object_mut) {
+        if let Some(dict) = app.get_mut("dictationPrefs").and_then(Value::as_object_mut) {
+            if dict.get("smartLlmProviderId").and_then(Value::as_str) == Some("funasr") {
+                dict.insert("smartLlmProviderId".into(), Value::String("llm-groq".into()));
+            }
+            if let Some(m) = dict.get_mut("asrModel") {
+                normalize_asr_model_value(m);
+            }
+        }
+        if let Some(sub) = app.get_mut("subtitlePrefs").and_then(Value::as_object_mut)
+            && let Some(m) = sub.get_mut("asrModel")
+        {
+            normalize_asr_model_value(m);
+        }
+        if let Some(trans) = app
+            .get_mut("transcriptionPrefs")
+            .and_then(Value::as_object_mut)
+        {
+            if trans.get("aiOptimizeProviderId").and_then(Value::as_str) == Some("funasr") {
+                trans.insert(
+                    "aiOptimizeProviderId".into(),
+                    Value::String("llm-groq".into()),
+                );
+            }
+            if let Some(m) = trans.get_mut("asrModel") {
+                normalize_asr_model_value(m);
+            }
+        }
+        if let Some(tr) = app
+            .get_mut("translationPrefs")
+            .and_then(Value::as_object_mut)
+            && tr.get("llmProviderId").and_then(Value::as_str) == Some("funasr")
+        {
+            tr.insert("llmProviderId".into(), Value::String("llm-groq".into()));
+        }
+        if let Some(asst) = app.get_mut("assistantPrefs").and_then(Value::as_object_mut) {
+            for feat in ["translateSpeech", "editSelection", "ask"] {
+                if let Some(obj) = asst.get_mut(feat).and_then(Value::as_object_mut)
+                    && obj.get("llmProviderId").and_then(Value::as_str) == Some("funasr")
+                {
+                    obj.insert("llmProviderId".into(), Value::String("llm-groq".into()));
+                }
+            }
+        }
+        if let Some(cmp) = app.get_mut("comparePrefs").and_then(Value::as_object_mut)
+            && let Some(cells) = cmp.get_mut("cellModels").and_then(Value::as_array_mut)
+        {
+            for cell in cells {
+                normalize_asr_model_value(cell);
+            }
+        }
+        if let Some(exec) = app
+            .get_mut("executionModePrefs")
+            .and_then(Value::as_object_mut)
+        {
+            for mode in ["custom", "local", "cloud"] {
+                if let Some(snap) = exec.get_mut(mode).and_then(Value::as_object_mut) {
+                    for key in ["dictationAsrModel", "subtitleAsrModel", "transcriptionModel"] {
+                        if let Some(m) = snap.get_mut(key) {
+                            normalize_asr_model_value(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(profiles) = state
+        .pointer_mut("/dictation/profiles")
+        .and_then(Value::as_array_mut)
+    {
+        for prof in profiles {
+            if let Some(obj) = prof.as_object_mut() {
+                for key in ["asrModel", "asr_model"] {
+                    if let Some(m) = obj.get_mut(key) {
+                        normalize_asr_model_value(m);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. v2（rapidClickCount 3->4）与 v5（mouse_gesture.enabled == false => rapidClickEnabled = false）
+    if let Some(mg) = state.get_mut("mouse_gesture").and_then(Value::as_object_mut) {
+        if schema_version < 2
+            && mg
+                .get("rapidClickCount")
+                .and_then(|v| json_to_clamped_u64(v, 0, 100))
+                == Some(3)
+        {
+            mg.insert("rapidClickCount".into(), Value::from(4));
+        }
+        if schema_version < 5 && mg.get("enabled").and_then(Value::as_bool) == Some(false) {
+            mg.insert("rapidClickEnabled".into(), Value::Bool(false));
+        }
+    }
+
+    // 4. 顶层旧字段 subtitle_translation_model 与旧版 subtitlePrefs.translationModel 迁移至共享 translationPrefs
+    let legacy_top_sub_trans = state
+        .get("subtitle_translation_model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "none")
+        .map(str::to_owned);
+    if let Some(model) = legacy_top_sub_trans {
+        let has_sub_enabled = state
+            .pointer("/app_settings/subtitlePrefs/translationEnabled")
+            .is_some();
+        let has_sub_model = state
+            .pointer("/app_settings/subtitlePrefs/translationModel")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "none");
+        if !has_sub_enabled && !has_sub_model {
+            set_value(
+                state,
+                &["app_settings", "subtitlePrefs", "translationModel"],
+                Value::String(model.clone()),
+            );
+            set_value(
+                state,
+                &["app_settings", "subtitlePrefs", "translationEnabled"],
+                Value::Bool(true),
+            );
+        }
+        let trans_prefs_empty = state
+            .pointer("/app_settings/translationPrefs")
+            .and_then(Value::as_object)
+            .is_none_or(Map::is_empty);
+        if trans_prefs_empty {
+            set_value(
+                state,
+                &["app_settings", "translationPrefs"],
+                serde_json::json!({
+                    "engine": "dedicated",
+                    "model": model,
+                }),
+            );
+        }
+    } else {
+        let sub_model = state
+            .pointer("/app_settings/subtitlePrefs/translationModel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "none")
+            .map(str::to_owned);
+        if let Some(model) = sub_model {
+            if state
+                .pointer("/app_settings/subtitlePrefs/translationEnabled")
+                .is_none()
+            {
+                set_value(
+                    state,
+                    &["app_settings", "subtitlePrefs", "translationEnabled"],
+                    Value::Bool(true),
+                );
+            }
+            let trans_prefs_empty = state
+                .pointer("/app_settings/translationPrefs")
+                .and_then(Value::as_object)
+                .is_none_or(Map::is_empty);
+            if trans_prefs_empty {
+                set_value(
+                    state,
+                    &["app_settings", "translationPrefs"],
+                    serde_json::json!({
+                        "engine": "dedicated",
+                        "model": model,
+                    }),
+                );
+            }
+        }
+    }
+}
+
+fn copy_dsp(target: &mut Value, current: &Value, fresh: &Value, dict: &Value) {
+    let src = dict.get("dsp").filter(|v| v.is_object()).unwrap_or(dict);
+    let Some(obj) = src.as_object() else {
+        return;
+    };
+    const DSP_KEYS: [&str; 7] = [
+        "targetLufs",
+        "peakLimitDbfs",
+        "maxGainDb",
+        "bassGainDb",
+        "trebleGainDb",
+        "denoiseStrength",
+        "vadGate",
+    ];
+    if !DSP_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return;
+    }
+    let mut dsp = crate::audio_dsp::DspParams::default();
+    if let Some(v) = obj.get("targetLufs").and_then(|n| json_to_clamped_f64(n, -60.0, 0.0)) {
+        dsp.target_lufs = v as f32;
+    }
+    if let Some(v) = obj
+        .get("peakLimitDbfs")
+        .and_then(|n| json_to_clamped_f64(n, -24.0, 0.0))
+    {
+        dsp.peak_limit_dbfs = v as f32;
+    }
+    if let Some(v) = obj.get("maxGainDb").and_then(|n| json_to_clamped_f64(n, 0.0, 80.0)) {
+        dsp.max_gain_db = v as f32;
+    }
+    if let Some(v) = obj.get("bassGainDb").and_then(|n| json_to_clamped_f64(n, -24.0, 24.0)) {
+        dsp.bass_gain_db = v as f32;
+    }
+    if let Some(v) = obj
+        .get("trebleGainDb")
+        .and_then(|n| json_to_clamped_f64(n, -24.0, 24.0))
+    {
+        dsp.treble_gain_db = v as f32;
+    }
+    if let Some(v) = obj
+        .get("denoiseStrength")
+        .and_then(|n| json_to_clamped_f64(n, 0.0, 1.0))
+    {
+        dsp.denoise_strength = v as f32;
+    }
+    if let Some(v) = obj.get("vadGate").and_then(|n| json_to_clamped_f64(n, 0.0, 1.0)) {
+        dsp.vad_gate = v as f32;
+    }
+    crate::audio_dsp::normalize(&mut dsp);
+    if let Ok(encoded) = serde_json::to_value(&dsp) {
+        set_if_default(target, current, fresh, &["dsp"], encoded);
+    }
+}
+
+fn copy_execution_mode_snapshots(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    use crate::application::{ModelChoices, Polish};
+    use crate::services::{DEFAULT_MODEL, DICTATION_POLISH, FOLLOW};
+
+    let Some(exec) = state
+        .pointer("/app_settings/executionModePrefs")
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    let _ = fresh;
+    for (src_key, dest_key, is_local_mode, is_cloud_mode) in [
+        ("custom", "Custom", false, false),
+        ("local", "Local", true, false),
+        ("cloud", "Cloud", false, true),
+    ] {
+        if value_at(current, &["saved_choices", dest_key]).is_some() {
+            continue;
+        }
+        let Some(snap) = exec.get(src_key).and_then(Value::as_object) else {
+            continue;
+        };
+        let mut choices = ModelChoices::default();
+        for (field, usage) in [
+            ("dictationAsrModel", Recognition::Dictation),
+            ("subtitleAsrModel", Recognition::Captions),
+            ("transcriptionModel", Recognition::File),
+        ] {
+            let Some(raw) = snap
+                .get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let norm = crate::engine::cloud::registry::current_asr_model_id(raw);
+            if let Some(local) = speech_model_enum(norm) {
+                if !is_cloud_mode {
+                    choices.recognition.insert(usage, local);
+                }
+            } else if is_supported_online_speech_model(norm, usage) {
+                if !is_local_mode {
+                    choices
+                        .online_asr
+                        .insert(usage, resolve_cloud_asr_model_id(state, norm));
+                }
+            } else if !is_cloud_mode
+                && let Some(pack_id) = find_installed_extra_asr_pack_id(norm, usage)
+                    .or_else(|| find_state_extra_pack_asr_id(state, norm))
+            {
+                choices.extra_local_asr.insert(usage, pack_id);
+            }
+        }
+        if let Some(ocr) = snap
+            .get("ocrModel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && ((cfg!(target_os = "macos")
+                && matches!(ocr, "system-ocr" | "system" | "builtin-apple-vision"))
+                || is_digest_bound_plugin_ocr(ocr))
+        {
+            choices.ocr_choice = Some(ocr.to_owned());
+        }
+        if !is_local_mode
+            && let (Some(pid), Some(model)) = (
+                snap.get("defaultLlmProviderId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                snap.get("defaultLlmModel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
+            && Polish::from_key(pid).is_none()
+            && !pid.starts_with("model-pack:")
+            && resolve_plugin_id_for_provider(state, pid).is_none()
+        {
+            choices
+                .routes
+                .insert(DEFAULT_MODEL.into(), format!("provider:{pid}:{model}"));
+        }
+        let snap_has_default = !is_local_mode
+            && (choices.routes.contains_key(DEFAULT_MODEL) || has_effective_cloud_default_llm(state));
+
+        if let Some(pid) = snap
+            .get("smartLlmProviderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let model = snap
+                .get("smartLlmModel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if let Some(local) = Polish::from_key(pid).or_else(|| Polish::from_key(model)) {
+                choices.local_polish = local;
+            } else if pid == "default" {
+                if snap_has_default {
+                    choices.routes.insert(DICTATION_POLISH.into(), FOLLOW.into());
+                }
+            } else if !is_local_mode
+                && resolve_plugin_id_for_provider(state, pid).is_none()
+                && !model.is_empty()
+            {
+                choices
+                    .routes
+                    .insert(DICTATION_POLISH.into(), format!("provider:{pid}:{model}"));
+            }
+        }
+        for (pid_key, model_key, route_key) in [
+            (
+                "subtitleOptimizeProviderId",
+                "subtitleOptimizeModel",
+                crate::engine::Task::Optimize.usage(),
+            ),
+            ("assistantEditProviderId", "assistantEditModel", "选区编辑"),
+            ("assistantAskProviderId", "assistantAskModel", "智能助手"),
+        ] {
+            let Some(pid) = snap
+                .get(pid_key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let model = snap
+                .get(model_key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if let Some(local) = Polish::from_key(pid).or_else(|| Polish::from_key(model)) {
+                choices.assistant_models.insert(route_key.into(), local);
+            } else if pid == "default" {
+                if snap_has_default {
+                    choices.routes.insert(route_key.into(), FOLLOW.into());
+                }
+            } else if !is_local_mode
+                && resolve_plugin_id_for_provider(state, pid).is_none()
+                && !model.is_empty()
+            {
+                choices
+                    .routes
+                    .insert(route_key.into(), format!("provider:{pid}:{model}"));
+            }
+        }
+        let trans_engine = snap
+            .get("translationEngine")
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if trans_engine == Some("dedicated") {
+            if !is_local_mode
+                && let Some(model) = snap
+                    .get("translationModel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "none")
+                && (is_builtin_dedicated_translation_model(model)
+                    || is_digest_bound_plugin_ocr(model))
+            {
+                choices.caption_route = Some(model.to_owned());
+                choices.shared_translation = false;
+            }
+        } else if trans_engine == Some("llm") || snap.contains_key("translationLlmProviderId") {
+            let pid = snap
+                .get("translationLlmProviderId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let model = snap
+                .get("translationLlmModel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if let Some(local) = Polish::from_key(pid).or_else(|| Polish::from_key(model)) {
+                choices.caption_model = Some(local);
+                choices.shared_translation = false;
+            } else if pid == "default" {
+                if snap_has_default {
+                    choices.caption_route = Some(FOLLOW.into());
+                    choices.shared_translation = false;
+                }
+            } else if !is_local_mode
+                && !pid.is_empty()
+                && resolve_plugin_id_for_provider(state, pid).is_none()
+                && !model.is_empty()
+            {
+                choices.caption_route = Some(format!("provider:{pid}:{model}"));
+                choices.shared_translation = false;
+            }
+        }
+        if choices != ModelChoices::default()
+            && let Ok(encoded) = serde_json::to_value(&choices)
+        {
+            set_map_entry_if_absent(target, current, "saved_choices", dest_key, encoded);
+        }
+    }
+}
+
+fn copy_compare_prefs(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let Some(cmp) = state
+        .pointer("/app_settings/comparePrefs")
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    if let Some(mode) = cmp.get("sourceMode").and_then(Value::as_str).map(str::trim) {
+        if matches!(mode, "upload" | "record") {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["comparison", "upload"],
+                Value::Bool(mode == "upload"),
+            );
+        }
+    }
+    if let Some(cells) = cmp.get("cellModels").and_then(Value::as_array) {
+        let mut slots: Vec<Value> = cells
+            .iter()
+            .take(crate::application::Comparison::LIMIT)
+            .map(|item| {
+                let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Value::Null;
+                };
+                let norm = crate::engine::cloud::registry::current_asr_model_id(raw);
+                if let Some(local) = native_speech_model_key(norm) {
+                    Value::String(local.to_owned())
+                } else {
+                    Value::String(resolve_cloud_asr_model_id(state, norm))
+                }
+            })
+            .collect();
+        if slots.iter().any(|v| !v.is_null()) {
+            let count = slots
+                .len()
+                .clamp(2, crate::application::Comparison::LIMIT)
+                .next_multiple_of(2);
+            slots.resize(count, Value::Null);
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["comparison", "slots"],
+                Value::Array(slots),
+            );
+        }
+    }
+}
+
+fn copy_updater_ignored(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let updater_src = value_at(state, &["app_settings", "updaterPrefs"])
+        .or_else(|| value_at(state, &["updater"]))
+        .unwrap_or(&Value::Null);
+    if let Some(ver) = updater_src
+        .get("ignoredVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["updater", "ignored_app_version"],
+            Value::String(ver.to_owned()),
+        );
+    }
+    if let Some(models) = updater_src
+        .get("ignoredModelVersions")
+        .and_then(Value::as_object)
+    {
+        for (pack_id, ver_val) in models {
+            let pack_id = pack_id.trim();
+            let Some(ver) = ver_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !pack_id.is_empty() {
+                set_map_entry_if_absent(
+                    target,
+                    current,
+                    "ignored_model_updates",
+                    pack_id,
+                    Value::String(ver.to_owned()),
+                );
+            }
+        }
+    }
+}
+
+fn copy_ocr_approved_providers(target: &mut Value, current: &Value, fresh: &Value, dict: &Value) {
+    let Some(items) = dict
+        .get("activeAppContextOcrApprovedProviders")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let mut approved: Vec<Value> = Vec::new();
+    for raw in items.iter().filter_map(Value::as_str) {
+        let trimmed = raw.trim();
+        // 仅直接迁移已绑定扩展摘要的审批项，旧版裸项改由 PendingPluginRoutes 按插件 ID 校验后绑定摘要。
+        if is_digest_bound_plugin_ocr(trimmed)
+            && !approved
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s == trimmed))
+        {
+            approved.push(Value::String(trimmed.to_owned()));
+        }
+    }
+    if !approved.is_empty() {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["ocr_approved_providers"],
+            Value::Array(approved),
+        );
+    }
+}
+
+/// v20 增量补迁：覆盖 DSP、执行模式快照、模型对比、更新忽略版本、OCR 审批列表、
+/// 主题 `followAccent`、IME 兼容别名与默认值、自定义模式 `"default"`→`FOLLOW` 路由以及 5 家可添加官方 ASR 实例映射。
+fn copy_v20_backfill(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let app = formal_app(state).unwrap_or(&Value::Null);
+    let dict = value(app, &["dictationPrefs"]).unwrap_or(&Value::Null);
+    let theme = value(app, &["theme"]).unwrap_or(&Value::Null);
+
+    copy_dsp(target, current, fresh, dict);
+    copy_execution_mode_snapshots(target, current, fresh, state);
+    copy_compare_prefs(target, current, fresh, state);
+    copy_updater_ignored(target, current, fresh, state);
+    copy_ocr_approved_providers(target, current, fresh, dict);
+    copy_theme(target, current, fresh, theme);
+    copy_ime(target, current, fresh, state);
+
+    // 针对已跑过 v19 的旧原生配置，补齐自定义模式下 `"default"`→`FOLLOW` 路由与 5 家可添加官方供应商带后缀 ASR 路由。
+    if has_effective_cloud_default_llm(state) {
+        if value(app, &["transcriptionPrefs", "aiOptimizeProviderId"])
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some("default")
+        {
+            set_map_entry_if_absent(
+                target,
+                current,
+                "routes",
+                crate::engine::Task::Optimize.usage(),
+                Value::String(crate::services::FOLLOW.into()),
+            );
+        }
+        if dict
+            .get("smartLlmProviderId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some("default")
+        {
+            set_map_entry_if_absent(
+                target,
+                current,
+                "routes",
+                crate::services::DICTATION_POLISH,
+                Value::String(crate::services::FOLLOW.into()),
+            );
+        }
+        if let Some(trans) = value(app, &["translationPrefs"])
+            .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+            && trans
+                .get("engine")
+                .and_then(Value::as_str)
+                .unwrap_or("llm")
+                .trim()
+                != "dedicated"
+            && trans
+                .get("llmProviderId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some("default")
+        {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["caption_route"],
+                Value::String(crate::services::FOLLOW.into()),
+            );
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["shared_translation"],
+                Value::Bool(false),
+            );
+        }
+        if let Some(asst) = value(app, &["assistantPrefs"]) {
+            for (src_key, route_key) in [
+                ("translateSpeech", "翻译输入"),
+                ("editSelection", "选区编辑"),
+                ("ask", "智能助手"),
+            ] {
+                if value(asst, &[src_key, "llmProviderId"])
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some("default")
+                {
+                    set_map_entry_if_absent(
+                        target,
+                        current,
+                        "routes",
+                        route_key,
+                        Value::String(crate::services::FOLLOW.into()),
+                    );
+                }
+            }
+        }
+    }
+
+    // 修正早期迁移直接落盘的 5 家可添加官方 ASR 裸模型 ID -> custom-asr:{profile_id}:{model}
+    for (usage_str, usage, src_val) in [
+        ("Dictation", Recognition::Dictation, dict.get("asrModel")),
+        (
+            "Captions",
+            Recognition::Captions,
+            value(app, &["subtitlePrefs", "asrModel"]),
+        ),
+        (
+            "Recording",
+            Recognition::Recording,
+            value(app, &["transcriptionPrefs", "asrModel"]),
+        ),
+        (
+            "File",
+            Recognition::File,
+            default_profile(state, "asr")
+                .and_then(|p| p.pointer("/config/transcription/model")),
+        ),
+    ] {
+        let Some(raw) = src_val
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let norm = crate::engine::cloud::registry::current_asr_model_id(raw);
+        if is_supported_online_speech_model(norm, usage) {
+            let resolved = resolve_cloud_asr_model_id(state, norm);
+            if resolved != norm
+                && value_at(target, &["online_asr", usage_str]).and_then(Value::as_str) == Some(norm)
+            {
+                set_value(target, &["online_asr", usage_str], Value::String(resolved));
+            }
+        } else if value_at(current, &["online_asr", usage_str]).is_none()
+            && value_at(current, &["extra_local_asr", usage_str]).is_none()
+            && let Some(pack_id) = find_installed_extra_asr_pack_id(norm, usage)
+        {
+            set_value(
+                target,
+                &["extra_local_asr", usage_str],
+                Value::String(pack_id),
+            );
+        }
+    }
+}
+
+fn formal_state_had_online_dictation_context(state: &Value) -> bool {
+    let Some(dict) = state.pointer("/app_settings/dictationPrefs") else {
+        return false;
+    };
+    if dict.get("activeAppContextEnabled").and_then(Value::as_bool) != Some(true)
+        || dict.get("smartProcessingEnabled").and_then(Value::as_bool) != Some(true)
+    {
+        return false;
+    }
+    if state
+        .pointer("/app_settings/executionModePrefs/mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some("local")
+    {
+        return false;
+    }
+    let smart_pid = dict
+        .get("smartLlmProviderId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let smart_model = dict
+        .get("smartLlmModel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if smart_pid.is_empty() || smart_pid == "default" {
+        return has_effective_cloud_default_llm(state);
+    }
+    if native_polish_model(smart_pid).is_some()
+        || crate::application::Polish::from_key(smart_pid).is_some()
+        || native_polish_model(smart_model).is_some()
+        || crate::application::Polish::from_key(smart_model).is_some()
+        || smart_pid.starts_with("local-")
+        || smart_pid.starts_with("local:")
+        || smart_pid.starts_with("model-pack:")
+    {
+        return false;
+    }
+    if let Some(profile) = formal_providers(state)
+        .and_then(|p| p.get("profiles"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|p| p.get("id").and_then(Value::as_str).map(str::trim) == Some(smart_pid))
+        })
+    {
+        let kind = profile
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if kind.starts_with("model-pack:") || kind.starts_with("builtin-") {
+            return false;
+        }
+    }
+    true
+}
+
+/// 仅在真正的首次 WebView→Native 迁移且原 WebView 已同时开启读屏与在线听写润色时，
+/// 将 `read_context` 承接为绑定该服务的 `Permission::Online(svc)`；绝不对老原生用户静默提权。
+fn grant_migrated_online_context(
+    imported: &mut Preferences,
+    state: &Value,
+    is_first_formal_import: bool,
+) -> bool {
+    if !is_first_formal_import
+        || !imported.polish
+        || !formal_state_had_online_dictation_context(state)
+    {
+        return false;
+    }
+    if imported.read_context == crate::context::Permission::Off
+        || matches!(imported.read_context, crate::context::Permission::Online(_))
+    {
+        return false;
+    }
+    let Some(svc) = imported.dictation_service().cloned() else {
+        return false;
+    };
+    imported.read_context = crate::context::Permission::Online(svc);
+    true
+}
+
+fn parse_unhashed_plugin_ref(raw: &str) -> Option<(String, String)> {
+    let rest = raw.trim().strip_prefix("plugin:")?;
+    let mut parts = rest.split(':');
+    let id = parts.next()?.trim();
+    let model = parts.next()?.trim();
+    if id.is_empty() || model.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some((id.to_owned(), model.to_owned()))
+}
+
+fn collect_pending_plugin_routes(
+    state: &Value,
+    imported: &Preferences,
+    allow_grant_online_context: bool,
+) -> PendingPluginRoutes {
+    use crate::application::ExecutionMode;
+    use crate::services::{DEFAULT_MODEL, DICTATION_POLISH};
+
+    let mut pending = PendingPluginRoutes::default();
+    let app = formal_app(state).unwrap_or(&Value::Null);
+
+    // 1. 插件默认大模型
+    if imported.execution != ExecutionMode::Local
+        && !imported.selection.routes.contains_key(DEFAULT_MODEL)
+        && let Some(profile) = default_profile(state, "llm")
+        && profile.get("enabled").and_then(Value::as_bool) != Some(false)
+        && let Some(plugin_id) = profile
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(|k| k.trim().strip_prefix("plugin:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Some(model) = profile
+            .pointer("/config/model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        pending.default_llm = Some((plugin_id.to_owned(), model.to_owned()));
+    }
+
+    // 2. 插件任务大模型（润色 / 字幕优化 / 助手）
+    if imported.execution != ExecutionMode::Local {
+        for (pid_opt, model_opt, route_key) in [
+            (
+                value(app, &["dictationPrefs", "smartLlmProviderId"]).and_then(Value::as_str),
+                value(app, &["dictationPrefs", "smartLlmModel"]).and_then(Value::as_str),
+                DICTATION_POLISH,
+            ),
+            (
+                value(app, &["transcriptionPrefs", "aiOptimizeProviderId"]).and_then(Value::as_str),
+                value(app, &["transcriptionPrefs", "aiOptimizeModel"]).and_then(Value::as_str),
+                crate::engine::Task::Optimize.usage(),
+            ),
+            (
+                value(app, &["assistantPrefs", "translateSpeech", "llmProviderId"])
+                    .and_then(Value::as_str),
+                value(app, &["assistantPrefs", "translateSpeech", "llmModel"])
+                    .and_then(Value::as_str),
+                "翻译输入",
+            ),
+            (
+                value(app, &["assistantPrefs", "editSelection", "llmProviderId"])
+                    .and_then(Value::as_str),
+                value(app, &["assistantPrefs", "editSelection", "llmModel"])
+                    .and_then(Value::as_str),
+                "选区编辑",
+            ),
+            (
+                value(app, &["assistantPrefs", "ask", "llmProviderId"]).and_then(Value::as_str),
+                value(app, &["assistantPrefs", "ask", "llmModel"]).and_then(Value::as_str),
+                "智能助手",
+            ),
+        ] {
+            if imported.selection.routes.contains_key(route_key) {
+                continue;
+            }
+            let Some(pid) = pid_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(model) = model_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Some(plugin_id) = resolve_plugin_id_for_provider(state, pid) {
+                pending
+                    .task_llms
+                    .insert(route_key.into(), (plugin_id, model.to_owned()));
+            }
+        }
+    }
+
+    // 3. 插件字幕翻译（LLM 或专用翻译模型）
+    if imported.execution != ExecutionMode::Local && imported.selection.caption_route.is_none() {
+        if let Some(trans) = value(app, &["translationPrefs"])
+            .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        {
+            let engine = trans
+                .get("engine")
+                .and_then(Value::as_str)
+                .unwrap_or("llm")
+                .trim();
+            if engine == "dedicated" {
+                if let Some(model) = trans
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "none")
+                    && !is_builtin_dedicated_translation_model(model)
+                    && !is_digest_bound_plugin_ocr(model)
+                {
+                    let (opt_pid, clean_model) = parse_unhashed_plugin_ref(model)
+                        .map(|(pid, m)| (Some(pid), m))
+                        .unwrap_or_else(|| {
+                            let def_pid = default_profile(state, "translation")
+                                .and_then(|p| p.get("kind").and_then(Value::as_str))
+                                .and_then(|k| k.trim().strip_prefix("plugin:"))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            (def_pid, model.to_owned())
+                        });
+                    pending.caption_dedicated = Some((opt_pid, clean_model));
+                }
+            } else if let (Some(pid), Some(model)) = (
+                trans
+                    .get("llmProviderId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                trans
+                    .get("llmModel")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) && let Some(plugin_id) = resolve_plugin_id_for_provider(state, pid)
+            {
+                pending.caption_llm = Some((plugin_id, model.to_owned()));
+            }
+        }
+    }
+
+    // 4. 插件 ASR 与额外本地模型包 ASR
+    let default_asr_plugin = default_profile(state, "asr")
+        .and_then(|p| p.get("kind").and_then(Value::as_str))
+        .and_then(|k| k.trim().strip_prefix("plugin:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    for (usage, raw_opt) in [
+        (
+            Recognition::Dictation,
+            value(app, &["dictationPrefs", "asrModel"]).and_then(Value::as_str),
+        ),
+        (
+            Recognition::Captions,
+            value(app, &["subtitlePrefs", "asrModel"]).and_then(Value::as_str),
+        ),
+        (
+            Recognition::Recording,
+            value(app, &["transcriptionPrefs", "asrModel"]).and_then(Value::as_str),
+        ),
+        (
+            Recognition::File,
+            default_profile(state, "asr")
+                .and_then(|p| p.pointer("/config/transcription/model"))
+                .and_then(Value::as_str),
+        ),
+    ] {
+        if imported.selection.online_asr.contains_key(&usage)
+            || imported.selection.extra_local_asr.contains_key(&usage)
+        {
+            continue;
+        }
+        let Some(raw) = raw_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let norm = crate::engine::cloud::registry::current_asr_model_id(raw);
+        if native_speech_model(norm).is_some()
+            || is_supported_online_speech_model(norm, usage)
+            || is_digest_bound_plugin_ocr(norm)
+        {
+            continue;
+        }
+        if let Some(pack_id) = find_state_extra_pack_asr_id(state, norm) {
+            if imported.execution != ExecutionMode::Cloud {
+                pending.extra_local_asr.insert(usage, pack_id);
+            }
+        } else if imported.execution != ExecutionMode::Local {
+            let (opt_pid, clean_model) = parse_unhashed_plugin_ref(norm)
+                .map(|(pid, m)| (Some(pid), m))
+                .unwrap_or_else(|| (default_asr_plugin.clone(), norm.to_owned()));
+            pending.asr.insert(usage, (opt_pid, clean_model));
+        }
+    }
+
+    // 5. 插件 OCR
+    if imported.ocr_model.trim().is_empty() {
+        let raw_ocr = value(app, &["dictationPrefs", "activeAppContextOcrModel"])
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                formal_providers(state)
+                    .and_then(|p| p.pointer("/defaults/ocr"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(raw_ocr) = raw_ocr
+            && !matches!(
+                raw_ocr,
+                "local-ppocr-v6-tiny"
+                    | "local-ppocr"
+                    | "ppocr"
+                    | "system-ocr"
+                    | "system"
+                    | "builtin-apple-vision"
+                    | "builtin-windows-ocr"
+            )
+            && !is_digest_bound_plugin_ocr(raw_ocr)
+        {
+            let (opt_pid, clean_model) = parse_unhashed_plugin_ref(raw_ocr)
+                .map(|(pid, m)| (Some(pid), m))
+                .unwrap_or_else(|| {
+                    let def_pid = default_profile(state, "ocr")
+                        .and_then(|p| p.get("kind").and_then(Value::as_str))
+                        .and_then(|k| k.trim().strip_prefix("plugin:"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    (def_pid, raw_ocr.to_owned())
+                });
+            if opt_pid.is_some()
+                && let Some(items) = value(
+                    app,
+                    &["dictationPrefs", "activeAppContextOcrApprovedProviders"],
+                )
+                .and_then(Value::as_array)
+            {
+                for raw in items.iter().filter_map(Value::as_str) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty()
+                        && !is_digest_bound_plugin_ocr(trimmed)
+                        && !pending.ocr_legacy_approved.iter().any(|k| k == trimmed)
+                    {
+                        pending.ocr_legacy_approved.push(trimmed.to_owned());
+                    }
+                }
+            }
+            pending.ocr = Some((opt_pid, clean_model));
+        }
+    }
+
+    // 6. 仅首次 WebView→Native 迁移且原状态确已开启在线读屏+在线润色时，记录延迟授予标志
+    if allow_grant_online_context
+        && imported.polish
+        && formal_state_had_online_dictation_context(state)
+        && imported.read_context != crate::context::Permission::Off
+        && !matches!(imported.read_context, crate::context::Permission::Online(_))
+        && (pending.default_llm.is_some() || pending.task_llms.contains_key(DICTATION_POLISH))
+    {
+        pending.grant_online_context = true;
+    }
+
+    pending
+}
+
+/// 若正式版 `cues/start.audio` 或 `cues/end.audio` 存在且目标目录尚无对应的 `.wav` 文件，
+/// 调用 `engine::import_sound` 转码生成原生版所需的 `start.wav` / `end.wav`，同时保留原 `.audio` 以便回退 WebView。
+fn migrate_custom_cue_audio(formal_root: &Path, target_dir: &Path) -> Result<usize, String> {
+    if !formal_root.is_absolute() || !target_dir.is_absolute() {
+        return Ok(0);
+    }
+    let src_cues = formal_root.join("cues");
+    let dst_cues = target_dir.join("cues");
+    let mut converted = 0usize;
+    for (src_name, dst_name) in [("start.audio", "start.wav"), ("end.audio", "end.wav")] {
+        let src = src_cues.join(src_name);
+        let Ok(src_meta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+            continue;
+        }
+        let dst = dst_cues.join(dst_name);
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        match crate::engine::import_sound(&src) {
+            Ok(wav_bytes) => {
+                std::fs::create_dir_all(&dst_cues)
+                    .map_err(|e| format!("创建提示音目录失败：{e}"))?;
+                if let Ok(meta) = std::fs::symlink_metadata(&dst_cues)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err("拒绝写入符号链接提示音目录".into());
+                }
+                crate::services::write_private_file_atomically(&dst, &wav_bytes)
+                    .map_err(|e| format!("写入迁移提示音文件失败（{dst_name}）：{e}"))?;
+                converted += 1;
+            }
+            Err(err) => {
+                crate::dlog!("[migration] 转码正式版提示音 {src_name} 失败（已跳过）：{err}");
+            }
+        }
+    }
+    Ok(converted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4996,8 +7057,9 @@ mod tests {
             .insert(crate::engine::Task::Translate.usage().into(), FOLLOW.into());
         crate::provider::apply_secret_saved(&mut p, "llm-deepseek");
         assert_eq!(p.default_service().unwrap().model, "deepseek-flash");
-        assert!(!p.polish);
-        assert!(!p.style.translate);
+        assert!(!p.context_enabled(), "补填密钥不应自动导入在线读屏授权");
+        assert!(p.polish);
+        assert!(p.style.translate);
         let mut existing = Preferences::default();
         existing
             .selection
@@ -6925,5 +8987,926 @@ mod tests {
         assert_eq!(migrate_disabled_formal_plugins(&active_root, &state).unwrap(), 0);
 
         let _ = std::fs::remove_dir_all(&active_root);
+    }
+
+    #[test]
+    fn read_formal_state_falls_back_to_bak_and_surfaces_errors_without_swallowing() {
+        let base_tmp = std::env::temp_dir().join(format!(
+            "sayit-formal-bak-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base_tmp).unwrap();
+
+        // 1. 主文件缺失但 .bak 有效：自动回退读取 .bak
+        let bak_only = base_tmp.join("bak-only");
+        std::fs::create_dir_all(&bak_only).unwrap();
+        std::fs::write(
+            bak_only.join("say-it-state.json.bak"),
+            serde_json::to_vec(&serde_json::json!({
+                "app_settings": { "uiPrefs": { "locale": "zh-Hant" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded_bak = read_formal_state_from_dir(&bak_only).unwrap().unwrap();
+        assert_eq!(
+            loaded_bak
+                .pointer("/app_settings/uiPrefs/locale")
+                .and_then(Value::as_str),
+            Some("zh-Hant")
+        );
+
+        // 2. 主文件损坏且 .bak 有效：回退读取 .bak
+        let primary_bad = base_tmp.join("primary-bad");
+        std::fs::create_dir_all(&primary_bad).unwrap();
+        std::fs::write(primary_bad.join("say-it-state.json"), b"{corrupt").unwrap();
+        std::fs::write(
+            primary_bad.join("say-it-state.json.bak"),
+            serde_json::to_vec(&serde_json::json!({
+                "app_settings": { "uiPrefs": { "locale": "en" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let recovered = read_formal_state_from_dir(&primary_bad).unwrap().unwrap();
+        assert_eq!(
+            recovered
+                .pointer("/app_settings/uiPrefs/locale")
+                .and_then(Value::as_str),
+            Some("en")
+        );
+
+        // 3. 主文件与 .bak 均损坏：必须返回 Err，绝不吞错返回 Ok(None)
+        let both_bad = base_tmp.join("both-bad");
+        std::fs::create_dir_all(&both_bad).unwrap();
+        std::fs::write(both_bad.join("say-it-state.json"), b"{corrupt-1").unwrap();
+        std::fs::write(both_bad.join("say-it-state.json.bak"), b"{corrupt-2").unwrap();
+        assert!(read_formal_state_from_dir(&both_bad).is_err());
+
+        // 4. 仅主文件损坏且无 .bak：同样返回 Err
+        let primary_only_bad = base_tmp.join("primary-only-bad");
+        std::fs::create_dir_all(&primary_only_bad).unwrap();
+        std::fs::write(primary_only_bad.join("say-it-state.json"), b"{corrupt").unwrap();
+        assert!(read_formal_state_from_dir(&primary_only_bad).is_err());
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn resolve_data_root_pointer_errors_on_offline_target_and_legacy_pkg_dir_fallback() {
+        let base_tmp = std::env::temp_dir().join(format!(
+            "sayit-formal-offline-legacy-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let default_dir = base_tmp.join("com.henjicc.sayit");
+        let legacy_dir = base_tmp.join("com.vibecode.sayit");
+        let offline_dir = base_tmp.join("disconnected-drive").join("SayItData");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+
+        // 1. data-root.json 指向当前不可访问/离线目录：必须返回 Err（避免永久跳过迁移）
+        std::fs::write(
+            default_dir.join("data-root.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "root": offline_dir.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(resolve_data_root_pointer(&default_dir).is_err());
+        assert!(
+            read_formal_state_with_legacy(
+                None,
+                None,
+                Some(default_dir.clone()),
+                Some(legacy_dir.clone()),
+            )
+            .is_err()
+        );
+
+        // 2. 移除离线指针后，新默认目录无状态文件时自动回退读取旧包名目录 com.vibecode.sayit
+        std::fs::remove_file(default_dir.join("data-root.json")).unwrap();
+        std::fs::write(
+            legacy_dir.join("say-it-state.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "app_settings": { "uiPrefs": { "locale": "zh-Hans" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            formal_data_dir_with_legacy(
+                None,
+                None,
+                Some(default_dir.clone()),
+                Some(legacy_dir.clone()),
+            )
+            .as_deref(),
+            Some(legacy_dir.as_path())
+        );
+        let state = read_formal_state_with_legacy(
+            None,
+            None,
+            Some(default_dir),
+            Some(legacy_dir),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            state
+                .pointer("/app_settings/uiPrefs/locale")
+                .and_then(Value::as_str),
+            Some("zh-Hans")
+        );
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn legacy_v1_state_migrates_credentials_funasr_hotwords_superseded_asr_and_mouse_gestures() {
+        let cred_dir = std::env::temp_dir().join(format!(
+            "sayit-legacy-v1-cred-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&cred_dir).unwrap();
+
+        // 预先在凭据库写入 bailian:existingSecret，验证明文迁移不覆盖已有凭据
+        crate::services::save_credential_only(
+            cred_dir.clone(),
+            "credential:v1:provider:bailian:secretToken",
+            "existing-vault-secret",
+        )
+        .unwrap();
+
+        let mut state = serde_json::json!({
+            "schema_version": 1,
+            "subtitle_translation_model": "qwen-mt-flash",
+            "mouse_gesture": {
+                "enabled": false,
+                "rapidClickEnabled": true,
+                "rapidClickCount": 3
+            },
+            "obs_overlay": {
+                "obsPassword": "legacy-obs-pass"
+            },
+            "providers": {
+                "defaults": { "asr": "funasr", "llm": "funasr" },
+                "profiles": [
+                    {
+                        "id": "funasr",
+                        "kind": "alibabacloud-funasr",
+                        "enabled": true,
+                        "configFields": [
+                            { "key": "customPass", "fieldType": "password", "secret": false }
+                        ],
+                        "config": {
+                            "apiKey": "sk-legacy-funasr",
+                            "secretToken": "should-not-overwrite",
+                            "customPass": "pw-from-fieldType",
+                            "hotwords": [
+                                { "text": "水杉输入法", "weight": 5 },
+                                { "text": "Antigravity" }
+                            ],
+                            "transcription": { "model": "qwen3-asr-flash" }
+                        }
+                    }
+                ]
+            },
+            "app_settings": {
+                "dictationPrefs": {
+                    "asrModel": "qwen3-asr-flash-realtime",
+                    "smartLlmProviderId": "funasr"
+                },
+                "subtitlePrefs": {
+                    "asrModel": "fun-asr-realtime"
+                }
+            }
+        });
+
+        let migrated_creds = migrate_legacy_plaintext_credentials(&cred_dir, &state).unwrap();
+        assert!(migrated_creds >= 2);
+        assert_eq!(
+            crate::services::credential(
+                Some(cred_dir.clone()),
+                "credential:v1:provider:bailian:apiKey"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("sk-legacy-funasr")
+        );
+        assert_eq!(
+            crate::services::credential(
+                Some(cred_dir.clone()),
+                "credential:v1:provider:bailian:secretToken"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("existing-vault-secret"),
+            "不得覆盖凭据库中已有密钥"
+        );
+        assert_eq!(
+            crate::services::credential(Some(cred_dir.clone()), LEGACY_OBS_PASSWORD_VAULT_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("legacy-obs-pass")
+        );
+        assert_eq!(
+            crate::services::credential(
+                Some(cred_dir.clone()),
+                "credential:v1:provider:bailian:customPass"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("pw-from-fieldType")
+        );
+
+        normalize_legacy_formal_state(&mut state);
+        assert_eq!(
+            state.pointer("/providers/profiles/0/id").and_then(Value::as_str),
+            Some("bailian")
+        );
+        assert_eq!(
+            state
+                .pointer("/providers/profiles/0/kind")
+                .and_then(Value::as_str),
+            Some("sdk:bailian")
+        );
+        assert_eq!(
+            state.pointer("/providers/defaults/asr").and_then(Value::as_str),
+            Some("bailian")
+        );
+        assert_eq!(
+            state.pointer("/providers/defaults/llm").and_then(Value::as_str),
+            Some("llm-groq")
+        );
+        assert_eq!(
+            state
+                .pointer("/app_settings/dictationPrefs/smartLlmProviderId")
+                .and_then(Value::as_str),
+            Some("llm-groq")
+        );
+        assert_eq!(
+            state
+                .pointer("/app_settings/dictationPrefs/asrModel")
+                .and_then(Value::as_str),
+            Some(crate::engine::cloud::registry::current_asr_model_id(
+                "qwen3-asr-flash-realtime"
+            ))
+        );
+        assert_eq!(
+            state
+                .pointer("/app_settings/subtitlePrefs/asrModel")
+                .and_then(Value::as_str),
+            Some(crate::engine::cloud::registry::current_asr_model_id(
+                "fun-asr-realtime"
+            ))
+        );
+        assert_eq!(
+            state
+                .pointer("/mouse_gesture/rapidClickCount")
+                .and_then(Value::as_i64),
+            Some(4)
+        );
+        assert_eq!(
+            state
+                .pointer("/mouse_gesture/rapidClickEnabled")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let fresh_val = serde_json::to_value(&fresh).unwrap();
+        let mut target = fresh_val.clone();
+        apply_mapping(&mut target, &fresh_val, &fresh_val, &state);
+        let imported: Preferences = serde_json::from_value(target).unwrap();
+        assert_eq!(imported.hotwords.len(), 2);
+        assert_eq!(imported.hotwords[0].text, "水杉输入法");
+        assert_eq!(imported.hotwords[0].weight, 5);
+        assert_eq!(imported.mouse_gesture.count, 4);
+        assert!(!imported.mouse_gesture.rapid);
+        assert!(imported.style.translate);
+        assert_eq!(
+            imported.selection.caption_route.as_deref(),
+            Some("qwen-mt-flash")
+        );
+
+        let _ = std::fs::remove_dir_all(&cred_dir);
+    }
+
+    #[test]
+    fn suffixed_addable_official_asr_maps_to_custom_asr_and_default_llm_writes_follow() {
+        use crate::services::{DEFAULT_MODEL, DICTATION_POLISH, FOLLOW};
+
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let fresh_val = serde_json::to_value(&fresh).unwrap();
+        let state = serde_json::json!({
+            "providers": {
+                "defaults": {
+                    "asr": "llm-mimo-work1",
+                    "llm": "llm-bigmodel-work1"
+                },
+                "profiles": [
+                    {
+                        "id": "llm-bigmodel-work1",
+                        "kind": "llm:bigmodel",
+                        "displayName": "智谱工作号",
+                        "enabled": true,
+                        "config": {
+                            "model": "glm-5.3-flash"
+                        }
+                    },
+                    {
+                        "id": "llm-mimo-work1",
+                        "kind": "llm:mimo",
+                        "displayName": "小米工作号",
+                        "enabled": true,
+                        "config": {
+                            "model": "mimo-v2.6-flash",
+                            "transcription": { "model": "mimo-v2.5-asr" }
+                        }
+                    }
+                ]
+            },
+            "dictation": {
+                "profiles": [
+                    {
+                        "id": "prof-glm",
+                        "name": "智谱听写",
+                        "enabled": true,
+                        "asrModel": "glm-asr-2512"
+                    }
+                ]
+            },
+            "app_settings": {
+                "executionModePrefs": { "mode": "custom" },
+                "dictationPrefs": {
+                    "asrModel": "glm-asr-2512",
+                    "smartLlmProviderId": "default"
+                },
+                "transcriptionPrefs": {
+                    "asrModel": "mimo-v2.5-asr",
+                    "aiOptimizeProviderId": "default"
+                },
+                "translationPrefs": {
+                    "engine": "llm",
+                    "llmProviderId": "default"
+                },
+                "assistantPrefs": {
+                    "translateSpeech": { "llmProviderId": "default" },
+                    "editSelection": { "llmProviderId": "default" },
+                    "ask": { "llmProviderId": "default" }
+                }
+            }
+        });
+        let mut target = fresh_val.clone();
+        apply_mapping(&mut target, &fresh_val, &fresh_val, &state);
+        copy_transcription_model(&mut target, &fresh_val, &fresh_val, &state);
+        let mut imported: Preferences = serde_json::from_value(target).unwrap();
+        copy_default_llm(&mut imported, &state);
+
+        // 1. 5 家可添加型官方供应商带后缀实例映射为 custom-asr:{profile_id}:{model}
+        assert_eq!(
+            imported
+                .selection
+                .online_asr
+                .get(&Recognition::Dictation)
+                .map(String::as_str),
+            Some("custom-asr:llm-bigmodel-work1:glm-asr-2512")
+        );
+        assert_eq!(
+            imported
+                .selection
+                .online_asr
+                .get(&Recognition::Recording)
+                .map(String::as_str),
+            Some("custom-asr:llm-mimo-work1:mimo-v2.5-asr")
+        );
+        assert_eq!(
+            imported
+                .selection
+                .online_asr
+                .get(&Recognition::File)
+                .map(String::as_str),
+            Some("custom-asr:llm-mimo-work1:mimo-v2.5-asr")
+        );
+        assert_eq!(
+            imported.profiles[0].asr_model.as_deref(),
+            Some("custom-asr:llm-bigmodel-work1:glm-asr-2512")
+        );
+
+        // 2. 自定义模式下各槽位 llmProviderId == "default" 显式写入 FOLLOW，绝不漏写误切本地模型
+        assert_eq!(
+            imported.selection.routes.get(DEFAULT_MODEL).map(String::as_str),
+            Some("provider:llm-bigmodel-work1:glm-5.3-flash")
+        );
+        assert_eq!(
+            imported
+                .selection
+                .routes
+                .get(DICTATION_POLISH)
+                .map(String::as_str),
+            Some(FOLLOW)
+        );
+        assert_eq!(
+            imported
+                .selection
+                .routes
+                .get(crate::engine::Task::Optimize.usage())
+                .map(String::as_str),
+            Some(FOLLOW)
+        );
+        assert_eq!(
+            imported.selection.routes.get("翻译输入").map(String::as_str),
+            Some(FOLLOW)
+        );
+        assert_eq!(
+            imported.selection.routes.get("选区编辑").map(String::as_str),
+            Some(FOLLOW)
+        );
+        assert_eq!(
+            imported.selection.routes.get("智能助手").map(String::as_str),
+            Some(FOLLOW)
+        );
+        assert_eq!(imported.selection.caption_route.as_deref(), Some(FOLLOW));
+        assert!(!imported.selection.shared_translation);
+    }
+
+    #[test]
+    fn pending_plugin_routes_and_extra_pack_asr_resolve_on_scan_and_grant_online_context() {
+        use crate::engine::cloud::wire::{Extension, ExtensionLlmModel, ExtensionModel};
+        use crate::services::{DEFAULT_MODEL, DICTATION_POLISH, FOLLOW};
+
+        let state = serde_json::json!({
+            "providers": {
+                "defaults": {
+                    "llm": "demo-plugin",
+                    "asr": "demo-plugin",
+                    "ocr": "demo-plugin"
+                },
+                "profiles": [
+                    {
+                        "id": "demo-plugin",
+                        "kind": "plugin:official.demo",
+                        "enabled": true,
+                        "config": { "model": "demo-llm-v1" }
+                    },
+                    {
+                        "id": "extra-whisper",
+                        "kind": "model-pack:official.extra-asr",
+                        "enabled": true
+                    }
+                ]
+            },
+            "app_settings": {
+                "executionModePrefs": { "mode": "custom" },
+                "dictationPrefs": {
+                    "asrModel": "demo-asr-rt",
+                    "smartProcessingEnabled": true,
+                    "smartLlmProviderId": "default",
+                    "activeAppContextEnabled": true,
+                    "activeAppContextOcrModel": "demo-ocr-v1",
+                    "activeAppContextOcrApprovedProviders": ["demo-provider"]
+                },
+                "subtitlePrefs": {
+                    "asrModel": "official.extra-asr"
+                },
+                "assistantPrefs": {
+                    "ask": {
+                        "llmProviderId": "demo-plugin",
+                        "llmModel": "demo-llm-v1"
+                    }
+                },
+                "translationPrefs": {
+                    "engine": "dedicated",
+                    "model": "demo-mt-v1"
+                }
+            }
+        });
+
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let fresh_val = serde_json::to_value(&fresh).unwrap();
+        let mut target = fresh_val.clone();
+        apply_mapping(&mut target, &fresh_val, &fresh_val, &state);
+        let mut imported: Preferences = serde_json::from_value(target).unwrap();
+        copy_default_llm(&mut imported, &state);
+
+        // 迁移阶段尚未扫描插件，不应写入非法 provider:demo-plugin:...，而是记入 PendingPluginRoutes
+        assert!(!imported.selection.routes.contains_key(DEFAULT_MODEL));
+        assert!(!imported.selection.routes.contains_key("智能助手"));
+        assert_eq!(
+            imported
+                .selection
+                .routes
+                .get(DICTATION_POLISH)
+                .map(String::as_str),
+            Some(FOLLOW)
+        );
+        assert!(imported.selection.caption_route.is_none());
+        assert!(imported.ocr_model.is_empty());
+        assert!(imported.ocr_approved_providers.is_empty());
+
+        // 非首次 WebView→Native 迁移（如 v19 升 v20）不得设置延迟 grant_online_context。
+        let non_first_pending = collect_pending_plugin_routes(&state, &imported, false);
+        assert!(!non_first_pending.grant_online_context);
+
+        let mut pending = collect_pending_plugin_routes(&state, &imported, true);
+        assert_eq!(
+            pending.default_llm,
+            Some(("official.demo".into(), "demo-llm-v1".into()))
+        );
+        assert_eq!(
+            pending.task_llms.get("智能助手"),
+            Some(&("official.demo".into(), "demo-llm-v1".into()))
+        );
+        assert_eq!(
+            pending.asr.get(&Recognition::Dictation),
+            Some(&(Some("official.demo".into()), "demo-asr-rt".into()))
+        );
+        assert_eq!(
+            pending.extra_local_asr.get(&Recognition::Captions),
+            Some(&"official.extra-asr".to_owned())
+        );
+        assert_eq!(
+            pending.ocr,
+            Some((Some("official.demo".into()), "demo-ocr-v1".into()))
+        );
+        assert_eq!(pending.ocr_legacy_approved, vec!["demo-provider"]);
+        assert!(pending.grant_online_context);
+
+        // 模拟已有历史裸项混入 ocr_approved_providers，绑定摘要后必须同步清理旧裸项。
+        imported.ocr_approved_providers.push("demo-provider".into());
+
+        // 模拟 Packages::Scan 填充 extensions 与 ExtraPack 后延迟绑定
+        let ext = Extension {
+            id: "official.demo".into(),
+            digest: "sha256-xyz".into(),
+            provider: "demo-provider".into(),
+            display_name: "Demo".into(),
+            models: vec![
+                ExtensionModel {
+                    id: "demo-asr-rt".into(),
+                    label: "Demo ASR".into(),
+                    category: "realtime".into(),
+                    supports_alignment_timestamps: false,
+                    scenes: vec!["dictationRealtime".into()],
+                },
+                ExtensionModel {
+                    id: "demo-ocr-v1".into(),
+                    label: "Demo OCR".into(),
+                    category: "ocr".into(),
+                    supports_alignment_timestamps: false,
+                    scenes: Vec::new(),
+                },
+                ExtensionModel {
+                    id: "demo-mt-v1".into(),
+                    label: "Demo MT".into(),
+                    category: "translation".into(),
+                    supports_alignment_timestamps: false,
+                    scenes: Vec::new(),
+                },
+            ],
+            llm_models: vec![ExtensionLlmModel {
+                id: "demo-llm-v1".into(),
+                label: "Demo LLM".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        imported.extensions.push(ext);
+        let extra_pack = crate::packs::ExtraPack {
+            manifest: crate::packs::Manifest {
+                id: "official.extra-asr".into(),
+                name: "Extra ASR".into(),
+                description: String::new(),
+                version: "1.0.0".into(),
+                provider: Some(crate::packs::ProviderMeta {
+                    id: "extra-asr".into(),
+                    display_name: "Extra ASR".into(),
+                    capabilities: vec!["asr".into()],
+                }),
+                models: vec![crate::packs::Capability {
+                    id: "extra-asr-model".into(),
+                    label: "Extra ASR".into(),
+                    category: "realtime".into(),
+                    scenes: vec!["subtitles".into()],
+                    ..Default::default()
+                }],
+                data: crate::packs::Data {
+                    engine: "transcribe-cpp".into(),
+                    params: Value::Object(Map::new()),
+                    files: Vec::new(),
+                },
+            },
+            dir: PathBuf::from(r"C:\Users\example\models\extra"),
+        };
+
+        assert!(apply_pending_plugin_routes_inner(
+            &mut imported,
+            &mut pending,
+            &[extra_pack]
+        ));
+        assert!(pending.is_empty(), "全部待绑定项应已解析清空：{pending:?}");
+        assert_eq!(
+            imported.selection.routes.get(DEFAULT_MODEL).map(String::as_str),
+            Some("plugin:official.demo:sha256-xyz:demo-llm-v1")
+        );
+        assert_eq!(
+            imported.selection.routes.get("智能助手").map(String::as_str),
+            Some("plugin:official.demo:sha256-xyz:demo-llm-v1")
+        );
+        assert_eq!(
+            imported.selection.caption_route.as_deref(),
+            Some("plugin:official.demo:sha256-xyz:demo-mt-v1")
+        );
+        assert_eq!(
+            imported
+                .selection
+                .online_asr
+                .get(&Recognition::Dictation)
+                .map(String::as_str),
+            Some("plugin:official.demo:sha256-xyz:demo-asr-rt")
+        );
+        assert_eq!(
+            imported
+                .selection
+                .extra_local_asr
+                .get(&Recognition::Captions)
+                .map(String::as_str),
+            Some("official.extra-asr")
+        );
+        assert_eq!(
+            imported.ocr_model,
+            "plugin:official.demo:sha256-xyz:demo-ocr-v1"
+        );
+        assert_eq!(
+            imported.ocr_approved_providers,
+            vec!["plugin:official.demo:sha256-xyz:demo-provider".to_owned()],
+            "绑定摘要后必须清理旧裸项 demo-provider"
+        );
+        assert!(matches!(
+            imported.read_context,
+            crate::context::Permission::Online(ref svc)
+                if svc.id == "plugin:official.demo:sha256-xyz:demo-llm-v1"
+        ));
+
+        // opt_pid 为 None 时不得宽泛自动批准任意匹配模型名的第三方 OCR 插件。
+        let mut ambiguous_prefs = Preferences::default();
+        ambiguous_prefs.extensions = imported.extensions.clone();
+        ambiguous_prefs
+            .ocr_approved_providers
+            .push("demo-provider".into());
+        let mut ambiguous_pending = PendingPluginRoutes {
+            ocr: Some((None, "demo-ocr-v1".into())),
+            ocr_legacy_approved: vec!["demo-provider".into()],
+            ..Default::default()
+        };
+        assert!(apply_pending_plugin_routes_inner(
+            &mut ambiguous_prefs,
+            &mut ambiguous_pending,
+            &[]
+        ));
+        assert_eq!(
+            ambiguous_prefs.ocr_model,
+            "plugin:official.demo:sha256-xyz:demo-ocr-v1"
+        );
+        assert!(
+            !ambiguous_prefs
+                .ocr_approved_providers
+                .contains(&"plugin:official.demo:sha256-xyz:demo-provider".to_owned()),
+            "缺少 opt_pid 时绝不得自动批准 OCR 插件"
+        );
+        assert!(ambiguous_pending.is_empty());
+
+        // 当 changed == false 但 pending 有条目被裁剪（如切到纯本地）时，pending != before_pending 必须成立以触发回写。
+        let mut local_only = Preferences::default();
+        local_only.execution = crate::application::ExecutionMode::Local;
+        let mut stale_pending = PendingPluginRoutes {
+            default_llm: Some(("official.demo".into(), "demo-llm-v1".into())),
+            ocr: Some((Some("missing.ocr".into()), "ocr-v1".into())),
+            ..Default::default()
+        };
+        let before = stale_pending.clone();
+        assert!(!apply_pending_plugin_routes_inner(
+            &mut local_only,
+            &mut stale_pending,
+            &[]
+        ));
+        assert_ne!(stale_pending, before);
+        assert!(stale_pending.default_llm.is_none());
+        assert!(stale_pending.ocr.is_some());
+    }
+
+    #[test]
+    fn v20_backfills_dsp_saved_choices_compare_updater_theme_ime_and_online_context() {
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let fresh_val = serde_json::to_value(&fresh).unwrap();
+        let state = serde_json::json!({
+            "ime": {
+                "enabled": true,
+                "aiRerankEnabled": false
+            },
+            "providers": {
+                "defaults": { "llm": "bailian" },
+                "profiles": [
+                    {
+                        "id": "bailian",
+                        "kind": "sdk:bailian",
+                        "enabled": true,
+                        "config": { "model": "qwen4-max" }
+                    }
+                ]
+            },
+            "app_settings": {
+                "theme": {
+                    "tone": "dark",
+                    "backgroundMode": "followAccent"
+                },
+                "dictationPrefs": {
+                    "smartProcessingEnabled": true,
+                    "activeAppContextEnabled": true,
+                    "smartLlmProviderId": "default",
+                    "activeAppContextOcrApprovedProviders": [
+                        "plugin:demo.ocr:sha256-abc:demo-provider",
+                        "bare-untrusted-plugin"
+                    ],
+                    "dsp": {
+                        "targetLufs": -18.0,
+                        "peakLimitDbfs": -1.5,
+                        "maxGainDb": 40.0,
+                        "bassGainDb": 2.5,
+                        "trebleGainDb": -1.5
+                    }
+                },
+                "executionModePrefs": {
+                    "mode": "custom",
+                    "local": {
+                        "dictationAsrModel": "local-qwen3-asr-1.7b-sentence-q5",
+                        "smartLlmProviderId": "local-polish-4b"
+                    },
+                    "cloud": {
+                        "dictationAsrModel": "fun-asr-realtime-2026-02-28",
+                        "defaultLlmProviderId": "bailian",
+                        "defaultLlmModel": "qwen4-max",
+                        "smartLlmProviderId": "default"
+                    }
+                },
+                "comparePrefs": {
+                    "sourceMode": "upload",
+                    "cellModels": [
+                        "local-qwen3-asr-1.7b-sentence-q5",
+                        "fun-asr-realtime-2026-02-28",
+                        ""
+                    ]
+                },
+                "updaterPrefs": {
+                    "ignoredVersion": "2.3.0-beta.1",
+                    "ignoredModelVersions": {
+                        "official.transcribe-qwen3-asr-1.7b": "1.2.0"
+                    }
+                }
+            }
+        });
+
+        let mut target = fresh_val.clone();
+        apply_mapping(&mut target, &fresh_val, &fresh_val, &state);
+        let mut imported: Preferences = serde_json::from_value(target).unwrap();
+        copy_default_llm(&mut imported, &state);
+        // 模拟凭据已就绪后，校验云端看屏权限仅在首次 WebView→Native 且开启在线润色时承接
+        imported.asr_keys.insert("bailian".into());
+        imported.sync_provider_services_preserving_unscanned();
+        // v19 老原生用户升 v20（is_first_formal_import = false）绝不得把 WindowLocal 静默提权为 Online。
+        assert!(!grant_migrated_online_context(&mut imported, &state, false));
+        assert_eq!(
+            imported.read_context,
+            crate::context::Permission::WindowLocal
+        );
+
+        // smartProcessingEnabled = false 或本地听写润色时绝不得授予 Online。
+        let mut disabled_polish_state = state.clone();
+        disabled_polish_state["app_settings"]["dictationPrefs"]["smartProcessingEnabled"] =
+            serde_json::json!(false);
+        assert!(!grant_migrated_online_context(
+            &mut imported,
+            &disabled_polish_state,
+            true
+        ));
+        let mut local_polish_state = state.clone();
+        local_polish_state["app_settings"]["dictationPrefs"]["smartLlmProviderId"] =
+            serde_json::json!("local-polish-4b");
+        assert!(!grant_migrated_online_context(
+            &mut imported,
+            &local_polish_state,
+            true
+        ));
+
+        // 真正首次 WebView→Native 且满足全部条件时才承接为 Permission::Online。
+        assert!(grant_migrated_online_context(&mut imported, &state, true));
+
+        assert!(imported.colors.soft);
+        assert_eq!(imported.ime.ranking_mode, "basic");
+        assert!(!imported.ime.grammar_model_enabled);
+        assert_eq!(imported.dsp.target_lufs, -18.0);
+        assert_eq!(imported.dsp.peak_limit_dbfs, -1.5);
+        assert_eq!(imported.dsp.max_gain_db, 40.0);
+        assert_eq!(imported.dsp.bass_gain_db, 2.5);
+        assert_eq!(imported.dsp.treble_gain_db, -1.5);
+        assert!(imported.comparison.upload);
+        assert_eq!(
+            imported.comparison.slots,
+            vec![
+                Some("local:qwen17".into()),
+                Some("fun-asr-realtime-2026-02-28".into()),
+                None,
+                None,
+            ]
+        );
+        assert_eq!(imported.updater.ignored_app_version, "2.3.0-beta.1");
+        assert_eq!(
+            imported
+                .ignored_model_updates
+                .get("official.transcribe-qwen3-asr-1.7b")
+                .map(String::as_str),
+            Some("1.2.0")
+        );
+        assert_eq!(
+            imported.ocr_approved_providers,
+            vec!["plugin:demo.ocr:sha256-abc:demo-provider"]
+        );
+
+        let local_snap = imported
+            .saved_choices
+            .get(&crate::application::ExecutionMode::Local)
+            .expect("local snapshot migrated");
+        assert_eq!(
+            local_snap.recognition.get(&Recognition::Dictation),
+            Some(&crate::application::SpeechModel::Qwen17)
+        );
+        assert_eq!(local_snap.local_polish, crate::application::Polish::Balanced);
+
+        let cloud_snap = imported
+            .saved_choices
+            .get(&crate::application::ExecutionMode::Cloud)
+            .expect("cloud snapshot migrated");
+        assert_eq!(
+            cloud_snap
+                .online_asr
+                .get(&Recognition::Dictation)
+                .map(String::as_str),
+            Some("fun-asr-realtime-2026-02-28")
+        );
+        assert_eq!(
+            cloud_snap
+                .routes
+                .get(crate::services::DICTATION_POLISH)
+                .map(String::as_str),
+            Some(crate::services::FOLLOW)
+        );
+        assert!(matches!(
+            imported.read_context,
+            crate::context::Permission::Online(ref svc) if svc.provider_id.as_deref() == Some("bailian")
+        ));
+    }
+
+    #[test]
+    fn migrate_custom_cue_audio_transcodes_audio_to_wav_and_keeps_original_audio() {
+        let base_tmp = std::env::temp_dir().join(format!(
+            "sayit-cue-audio-mig-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let formal_root = base_tmp.join("formal");
+        let target_dir = base_tmp.join("native");
+        std::fs::create_dir_all(formal_root.join("cues")).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let src_audio = formal_root.join("cues").join("start.audio");
+        {
+            let mut writer = hound::WavWriter::create(
+                &src_audio,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 16_000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for i in 0..800 {
+                let sample = ((i as f32 * 0.1).sin() * 8000.0) as i16;
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+
+        assert_eq!(migrate_custom_cue_audio(&formal_root, &target_dir).unwrap(), 1);
+        let dst_wav = target_dir.join("cues").join("start.wav");
+        assert!(dst_wav.is_file(), "应已转码生成 start.wav");
+        assert!(src_audio.is_file(), "原 start.audio 必须保留以支持回退 WebView");
+        let reader = hound::WavReader::open(&dst_wav).unwrap();
+        assert!(reader.len() > 0);
+
+        // 二次迁移幂等（已有 .wav 时不覆盖）
+        assert_eq!(migrate_custom_cue_audio(&formal_root, &target_dir).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

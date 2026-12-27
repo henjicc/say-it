@@ -390,7 +390,17 @@ fn is_probe_active() -> bool {
 
 fn save_probe_report(data: &pointer_probe::ProbeReport) -> (Option<String>, Option<String>) {
     let Some(dir) = crate::settings_ext::effective_data_dir().map(|d| d.join("dev-traces")) else {
-        return (None, Some("无法定位测试版数据目录".into()));
+        return (
+            None,
+            Some(
+                if crate::identity::IS_BETA {
+                    "无法定位测试版数据目录"
+                } else {
+                    "无法定位数据目录"
+                }
+                .into(),
+            ),
+        );
     };
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

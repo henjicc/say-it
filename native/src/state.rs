@@ -588,6 +588,9 @@ pub struct Studio {
     pub downloads: crate::packs::Manager,
     pub installed: Signal<crate::engine::Models>,
     pub exiting: Stored<bool>,
+    restarting: Stored<bool>,
+    shutdown_pending: Stored<bool>,
+    exit_dispatched: Stored<bool>,
     pub output: Signal<Option<(crate::delivery::Target, crate::delivery::Origin)>>,
     previous: Stored<Option<crate::delivery::Previous>>,
     external_clipboard_fallback: Stored<bool>,
@@ -892,6 +895,13 @@ impl CaptionBuffer {
             }
         }
     }
+    fn clear_translations(&mut self) {
+        self.translations.clear();
+        self.in_flight_translations.clear();
+        self.partial_clauses.clear();
+        self.final_clauses.clear();
+        self.final_tails.clear();
+    }
     fn flush_pending_partial(&mut self) {
         let pending = std::mem::take(&mut self.partial);
         let trimmed = pending.trim();
@@ -1095,7 +1105,8 @@ impl CaptionBuffer {
                         tr_lines.clear();
                         tr_lines.push(filtered);
                     } else {
-                        if translation_only && tr_lines.len() >= lines {
+                        let limit = lines.max(1);
+                        while tr_lines.len() >= limit {
                             tr_lines.remove(0);
                         }
                         tr_lines.push(filtered);
@@ -1244,10 +1255,12 @@ impl Studio {
         let models = untracked(|| self.available());
         self.message.set(String::new());
         self.update_models(|p| p.switch_execution(mode, models));
-        if mode == crate::application::ExecutionMode::Local
-            && (prev_online_captions || prev_interpreting)
-        {
-            self.stop();
+        if mode == crate::application::ExecutionMode::Local {
+            if prev_interpreting {
+                self.cancel_active();
+            } else if prev_online_captions {
+                self.stop();
+            }
         }
         if (prev == crate::application::ExecutionMode::Local)
             != (mode == crate::application::ExecutionMode::Local)
@@ -1589,6 +1602,9 @@ impl Studio {
             composing: signal(false),
 
             exiting: stored(false),
+            restarting: stored(false),
+            shutdown_pending: stored(false),
+            exit_dispatched: stored(false),
             output: signal(None),
             previous: stored(None),
             external_clipboard_fallback: stored(false),
@@ -1635,7 +1651,12 @@ impl Studio {
             let (enabled, langs, visible_lines, _, _, _, _) = translate_key.get();
             let prefs = Arc::new(s.prefs.get_untracked());
             let live_translate = s.live_translate.with(|l| l.clone());
+            let mut clear_stale = false;
             if let Ok(mut guard) = live_translate.lock() {
+                clear_stale = !enabled
+                    || guard.enabled != enabled
+                    || guard.source != langs.source
+                    || guard.target != langs.target;
                 let next_rev = guard.revision.wrapping_add(1);
                 *guard = crate::engine::LiveTranslateState {
                     enabled,
@@ -1645,6 +1666,15 @@ impl Studio {
                     revision: next_rev,
                     prefs,
                 };
+            }
+            if clear_stale {
+                s.recent.with(|buf| buf.clear_translations());
+                s.translation_error.set(false);
+                if s.busy.get_untracked() == Some((Page::Captions, Activity::Mic)) {
+                    s.show_caption(|_| {});
+                } else if !s.interpreting.sync.get_untracked() {
+                    s.translated.set(String::new());
+                }
             }
             s.live_translate_notify.with(|n| n.notify_one());
         });
@@ -1669,6 +1699,9 @@ impl Studio {
                         s.tab.set(target);
                     } else {
                         return;
+                    }
+                    if next == Layout::Pro {
+                        s.trying.set(false);
                     }
                 }
                 if page == Page::Assistant && before == Layout::Pro {
@@ -1740,6 +1773,7 @@ impl Studio {
                     p.subtitle_filter.clone(),
                     p.style.scroll,
                     p.style.lines,
+                    p.style.translate,
                     p.style.translation_only,
                 )
             })
@@ -1977,24 +2011,7 @@ impl Studio {
         if self.preview {
             return;
         }
-        if let Ok(exe) = std::env::current_exe() {
-            let mut cmd = std::process::Command::new(exe);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const DETACHED_PROCESS: u32 = 0x0000_0008;
-                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-                cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-            }
-            #[cfg(target_os = "macos")]
-            crate::release_macos_instance_lock();
-            if let Err(e) = cmd.spawn() {
-                #[cfg(target_os = "macos")]
-                let _ = crate::acquire_macos_instance_lock();
-                self.message.set(format!("重启应用失败：{e}"));
-                return;
-            }
-        }
+        self.restarting.replace(true);
         self.quit();
     }
 
@@ -2189,7 +2206,14 @@ impl Studio {
     pub fn meetings_dir(self) -> Option<std::path::PathBuf> {
         let dir = crate::settings_ext::effective_data_dir().map(|root| root.join("meetings"));
         if dir.is_none() {
-            self.message.set("找不到测试版数据目录".into())
+            self.message.set(
+                if crate::identity::IS_BETA {
+                    "找不到测试版数据目录"
+                } else {
+                    "找不到数据目录"
+                }
+                .into(),
+            )
         }
         dir
     }
@@ -2565,6 +2589,7 @@ impl Studio {
                 .sync
                 .set(self.prefs.with_untracked(|p| p.interpret.subtitles));
             self.floating.set(self.interpreting.sync.get_untracked());
+            self.live_caption.set(String::new());
             self.translated.set(String::new());
             self.job_tab.replace(3);
         } else if page == Page::Assistant {
@@ -2664,11 +2689,11 @@ impl Studio {
             }
             _ => page.name(),
         });
-        self.live_caption.set(String::new());
         if page == Page::Dictation && !external_start {
             self.trying.set(true)
         }
         if page == Page::Captions && activity == Activity::Mic {
+            self.live_caption.set(String::new());
             self.translation_error.set(false);
             self.translated.set(String::new());
             self.floating.set(true);
@@ -2829,35 +2854,67 @@ impl Studio {
         let result = std::thread::Builder::new()
             .name("sayit-local".into())
             .spawn(move || {
-                let tx = job.tx.clone();
-                // 等朗读进程释放音频输出后再启动采集，避免录入朗读尾音。只在工作线程等待。
-                if let Some(speaker) = speaker {
-                    drop(speaker.lock().unwrap_or_else(|e| e.into_inner()));
+                struct CompleteOnAbort {
+                    tx: tokio::sync::mpsc::UnboundedSender<Update>,
+                    sent: bool,
                 }
-                let event = match output {
-                    Some((target, crate::delivery::Origin::Assistant(tab))) => {
-                        crate::delivery::assistant(job, target, tab, previous, remember)
-                            .unwrap_or_else(|error| Update::Complete(Err(error)))
+                impl Drop for CompleteOnAbort {
+                    fn drop(&mut self) {
+                        if !self.sent {
+                            let _ = self
+                                .tx
+                                .send(Update::Complete(Err("后台听写任务异常中止".into())));
+                        }
                     }
-                    Some((target, crate::delivery::Origin::DockAsk)) => {
-                        crate::delivery::assistant(job, target, 2, previous, remember)
-                            .unwrap_or_else(|error| Update::Complete(Err(error)))
-                    }
-                    Some((target, origin)) => crate::delivery::run(
-                        job,
-                        target,
-                        origin,
-                        enter,
-                        remember,
-                        shortcut_profile_id,
-                        trace,
-                    )
-                    .unwrap_or_else(|e| Update::Complete(Err(e))),
-                    None => match trace {
-                        Some(trace) => job.trial_dictation_event(trace),
-                        None => job.run_event(),
-                    },
+                }
+                let tx = job.tx.clone();
+                let mut guard = CompleteOnAbort {
+                    tx: tx.clone(),
+                    sent: false,
                 };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    // 等朗读进程释放音频输出后再启动采集，避免录入朗读尾音。只在工作线程等待。
+                    if let Some(speaker) = speaker {
+                        drop(speaker.lock().unwrap_or_else(|e| e.into_inner()));
+                    }
+                    match output {
+                        Some((target, crate::delivery::Origin::Assistant(tab))) => {
+                            crate::delivery::assistant(job, target, tab, previous, remember)
+                                .unwrap_or_else(|error| Update::Complete(Err(error)))
+                        }
+                        Some((target, crate::delivery::Origin::DockAsk)) => {
+                            crate::delivery::assistant(job, target, 2, previous, remember)
+                                .unwrap_or_else(|error| Update::Complete(Err(error)))
+                        }
+                        Some((target, origin)) => crate::delivery::run(
+                            job,
+                            target,
+                            origin,
+                            enter,
+                            remember,
+                            shortcut_profile_id,
+                            trace,
+                        )
+                        .unwrap_or_else(|e| Update::Complete(Err(e))),
+                        None => match trace {
+                            Some(trace) => job.trial_dictation_event(trace),
+                            None => job.run_event(),
+                        },
+                    }
+                }));
+                let event = match outcome {
+                    Ok(ev) => ev,
+                    Err(payload) => {
+                        let detail = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("unknown panic");
+                        crate::dlog!("[sayit-local] panic intercepted: {detail}");
+                        Update::Complete(Err("后台听写任务异常中止".into()))
+                    }
+                };
+                guard.sent = true;
                 let _ = tx.send(event);
             });
         if let Err(e) = result {
@@ -2931,7 +2988,12 @@ impl Studio {
     }
 
     pub fn quit(self) {
-        self.exiting.replace(true);
+        let already_exiting = self.exiting.replace(true);
+        crate::system_mute::restore_system_mute_if_active();
+        if already_exiting {
+            self.finish_exit();
+            return;
+        }
         self.tools.cancel_bench();
         if self.meeting_state.get_untracked().is_some() {
             self.meeting_task.with(|task| {
@@ -2948,7 +3010,6 @@ impl Studio {
                 .with(|task| task.cancel.store(true, Ordering::Release));
             self.stop();
         }
-        crate::engine::cloud::acp_shutdown_daemon();
         crate::engine::residency::shutdown();
         self.pending_ask_targets.replace(None);
         self.cancel_summary();
@@ -2957,18 +3018,56 @@ impl Studio {
             c.cancel_pending_insert();
             c.stop_speech();
         });
-        #[cfg(windows)]
-        self.ime.stop_nonblocking();
         self.plugins.cancel_refresh();
         self.plugins.close_login_window_nonblocking(None);
         crate::settings_ext::cancel_update_download(self);
         if self.downloads.any_active_untracked() {
             self.downloads.cancel_all();
         }
-        self.finish_exit();
+        if self.preview {
+            self.finish_exit();
+            return;
+        }
+        self.shutdown_pending.replace(true);
+        spawn(async move {
+            let graceful = async move {
+                let acp = nsh_core::element::blocking(
+                    crate::engine::cloud::acp_shutdown_daemon_blocking,
+                );
+                let local_llm = nsh_core::element::blocking(|| {
+                    crate::engine::release_local_llm(None);
+                });
+                #[cfg(windows)]
+                {
+                    let ime = self.ime.stop_and_wait();
+                    let _ = tokio::join!(acp, local_llm, ime);
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = tokio::join!(acp, local_llm);
+                }
+            };
+            tokio::select! {
+                _ = graceful => {}
+                _ = nsh_core::prelude::timer(std::time::Duration::from_millis(1800)) => {
+                    crate::dlog!("[quit] bounded ACP/local-LLM/IME shutdown wait timed out");
+                }
+            }
+            self.shutdown_pending.replace(false);
+            self.finish_exit();
+        });
+        spawn(async move {
+            nsh_core::prelude::timer(std::time::Duration::from_secs(4)).await;
+            if self.exiting.get() && !self.exit_dispatched.get() {
+                crate::dlog!("[quit] graceful exit timed out after 4s, forcing exit");
+                self.dispatch_exit(true);
+            }
+        });
     }
     pub(crate) fn finish_exit(self) {
         if self.exiting.get()
+            && !self.exit_dispatched.get()
+            && !self.shutdown_pending.get()
             && !self.broadcast.busy.get_untracked()
             && !self.plugins.busy.get_untracked()
             && !self.plugins.refreshing()
@@ -2978,11 +3077,58 @@ impl Studio {
             && self.busy.get_untracked().is_none()
             && self.file_busy.get_untracked().is_none()
             && self.meeting_state.get_untracked().is_none()
+            && self.history.retranscribing.get_untracked().is_none()
             && !self.downloads.any_active_untracked()
         {
-            crate::engine::bench::shutdown_ft_local_server();
-            crate::history_db::release_cached_connection();
-            nsh_core::element::desktop::quit()
+            self.dispatch_exit(false);
+        }
+    }
+    fn dispatch_exit(self, forced: bool) {
+        if self.exit_dispatched.replace(true) {
+            return;
+        }
+        crate::system_mute::restore_system_mute_if_active();
+        crate::engine::bench::shutdown_ft_local_server();
+        crate::history_db::release_cached_connection();
+        nsh_core::element::desktop::set_tray(None);
+        #[cfg(target_os = "macos")]
+        crate::release_macos_instance_lock();
+        let restarting = self.restarting.get();
+        let used_clean_relaunch = if restarting {
+            let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            if forced || needs_clean_relaunch_args(&raw_args) {
+                let clean_args = clean_relaunch_args(&raw_args);
+                match spawn_clean_relaunch(&clean_args) {
+                    Ok(()) => {
+                        nsh_core::element::desktop::quit();
+                        true
+                    }
+                    Err(err) => {
+                        crate::dlog!(
+                            "[quit] clean relaunch failed, falling back to desktop::restart: {err}"
+                        );
+                        nsh_core::element::desktop::restart();
+                        false
+                    }
+                }
+            } else {
+                nsh_core::element::desktop::restart();
+                false
+            }
+        } else {
+            nsh_core::element::desktop::quit();
+            false
+        };
+        if forced {
+            let wait_ms = if restarting && !used_clean_relaunch {
+                2500
+            } else {
+                500
+            };
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                std::process::exit(0);
+            });
         }
     }
 
@@ -3059,7 +3205,7 @@ impl Studio {
             update(buffer);
             self.prefs.with_untracked(|p| {
                 let replace_mode = p.style.scroll == 0;
-                buffer.visible(
+                let (src, tr) = buffer.visible(
                     if replace_mode {
                         1
                     } else {
@@ -3068,7 +3214,8 @@ impl Studio {
                     replace_mode,
                     p.style.translation_only,
                     &p.subtitle_filter,
-                )
+                );
+                (src, if p.style.translate { tr } else { String::new() })
             })
         });
         self.live_caption.set(source);
@@ -3173,7 +3320,6 @@ impl Studio {
                     self.finish_exit();
                     return;
                 }
-                self.transcript_media.set(Some(path.clone()));
                 self.meeting_saved_path.set(Some(path.clone()));
                 self.meeting_error.set(String::new());
                 let from_overlay = crate::recorder_overlay::take_stopped_from_overlay();
@@ -3220,6 +3366,7 @@ impl Studio {
                     self.tab.set(0);
                 }
                 if skip_reason.is_none() {
+                    self.transcript_media.set(Some(path.clone()));
                     self.start(Page::Transcript, Source::File(path, Recognition::File));
                     if !warning.is_empty() {
                         self.message.set(warning);
@@ -3404,8 +3551,10 @@ impl Studio {
                             } else {
                                 0
                             };
-                            let ind_epoch = if !is_orb && !is_ask_capsule {
-                                crate::indicator::finish(None);
+                            let ind_epoch = if !is_ask_capsule {
+                                if !is_orb {
+                                    crate::indicator::finish(None);
+                                }
                                 crate::indicator::current_epoch()
                             } else {
                                 0
@@ -3458,7 +3607,9 @@ impl Studio {
                                         (orb_phase == sayit_overlay_core::orb::OrbPhase::Error)
                                             .then(|| toast_msg.clone()),
                                     );
-                                    crate::indicator::show_notice(&prefs, notice);
+                                    crate::indicator::show_notice_if_epoch(
+                                        &prefs, ind_epoch, notice,
+                                    );
                                 } else if !is_ask_capsule {
                                     crate::indicator::show_notice_if_epoch(
                                         &prefs, ind_epoch, notice,
@@ -4026,7 +4177,7 @@ impl Studio {
             }
             Update::DevSmartEvent(..) | Update::FileEvent(..) => {}
             Update::ResetCaptionUtterance(next_utt) => {
-                if page == Page::Captions {
+                if page == Page::Captions && activity == Activity::Mic {
                     self.show_caption(|buffer| buffer.reset_partial_utterance(next_utt));
                 }
             }
@@ -4160,7 +4311,7 @@ impl Studio {
                     });
                     self.answer.with(|c| c.partial(&preview));
                 }
-                if page == Page::Captions {
+                if page == Page::Captions && activity == Activity::Mic {
                     self.show_caption(|buffer| buffer.set_partial(text.clone()));
                 }
                 // 外部听写进行中不向主窗试说区泄漏实时部分文本（对齐主分支 inline_demo 隔离）。
@@ -4231,7 +4382,7 @@ impl Studio {
                             r.has_alignment_timestamps = file_has_word_timing;
                         });
                     }
-                    if page == Page::Captions {
+                    if page == Page::Captions && activity == Activity::Mic {
                         let replace_mode = self.prefs.with_untracked(|p| p.style.scroll == 0);
                         self.show_caption(|buffer| {
                             buffer.partial.clear();
@@ -4455,10 +4606,10 @@ impl Studio {
                 if page == Page::Captions && activity == Activity::Mic {
                     self.recent.with(|buffer| buffer.flush_pending_partial());
                     self.floating.set(false);
+                    self.live_caption.set(String::new());
                     self.translated.set(String::new());
                     self.translation_error.set(false);
                 }
-                self.live_caption.set(String::new());
                 self.busy.set(None);
                 self.status.set(String::new());
                 self.partial.set(String::new());
@@ -4545,6 +4696,8 @@ impl Studio {
                 }
                 match result {
                     Ok(text) => {
+                        let diag_content = (!is_sensitive_run && !self.session_sensitive.get())
+                            .then_some(text.as_str());
                         crate::settings_ext::record_diag(
                             self,
                             "task",
@@ -4553,7 +4706,7 @@ impl Studio {
                                 page.name(),
                                 text.chars().count()
                             ),
-                            Some(&text),
+                            diag_content,
                         );
                         if !external_job {
                             if page == Page::Transcript && activity == Activity::Processing {
@@ -4926,6 +5079,10 @@ impl Studio {
     pub fn retranscribe_history_record(self, id: uuid::Uuid, wav_name: String) {
         if self.preview
             || self.busy.get_untracked().is_some()
+            || self.file_busy.get_untracked().is_some()
+            || self.resetting.get_untracked()
+            || self.migrating_data_root.get_untracked()
+            || crate::settings_ext::is_data_root_op_active()
             || self.history.retranscribing.get_untracked().is_some()
         {
             return;
@@ -4947,6 +5104,7 @@ impl Studio {
             .map_err(|e| e.to_string())
             .and_then(|r| r);
             let _ = self.history.retranscribing.try_set(None);
+            self.finish_exit();
             match result {
                 Ok(text) => {
                     if self.history.update(id, self.message, |r| {
@@ -6102,6 +6260,142 @@ impl Studio {
     }
 }
 
+fn strip_data_dir_eq_arg(arg: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    let bytes = arg.as_encoded_bytes();
+    let prefix = b"--data-dir=";
+    if bytes.len() > prefix.len() && &bytes[..prefix.len()] == prefix {
+        // SAFETY: `prefix` 为纯 ASCII 且位于 `arg` 起始有效边界。
+        let rest =
+            unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&bytes[prefix.len()..]) };
+        let non_empty = rest
+            .to_str()
+            .map_or(!rest.is_empty(), |s| !s.trim().is_empty());
+        non_empty.then(|| rest.to_os_string())
+    } else {
+        None
+    }
+}
+
+fn is_sayit_package_arg(arg: &std::ffi::OsStr) -> bool {
+    std::path::Path::new(arg)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sayit"))
+}
+
+fn needs_clean_relaunch_args(args: &[std::ffi::OsString]) -> bool {
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--data-dir" {
+            if iter
+                .peek()
+                .is_some_and(|next| !next.to_str().is_some_and(|s| s.starts_with("--")))
+            {
+                iter.next();
+            }
+            continue;
+        }
+        if strip_data_dir_eq_arg(arg).is_some() {
+            continue;
+        }
+        if arg == "--autostarted" || arg == "--tray" || is_sayit_package_arg(arg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn clean_relaunch_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let mut data_dir: Option<std::ffi::OsString> = None;
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--data-dir" {
+            if iter
+                .peek()
+                .is_some_and(|next| !next.to_str().is_some_and(|s| s.starts_with("--")))
+            {
+                let val = iter.next().unwrap();
+                let non_empty = val
+                    .to_str()
+                    .map_or(!val.is_empty(), |s| !s.trim().is_empty());
+                if non_empty {
+                    data_dir = Some(val.clone());
+                }
+            }
+        } else if let Some(val) = strip_data_dir_eq_arg(arg) {
+            data_dir = Some(val);
+        }
+    }
+    match data_dir {
+        Some(dir) => vec![std::ffi::OsString::from("--data-dir"), dir],
+        None => Vec::new(),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_app_bundle(exe: &std::path::Path) -> Option<&std::path::Path> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app")
+        .then_some(bundle)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_relaunch_program(
+    exe: &std::path::Path,
+    args: &[std::ffi::OsString],
+) -> Vec<std::ffi::OsString> {
+    if let Some(bundle) = macos_app_bundle(exe) {
+        let mut program: Vec<std::ffi::OsString> = vec![
+            std::ffi::OsString::from("/usr/bin/open"),
+            std::ffi::OsString::from("-n"),
+            bundle.as_os_str().to_os_string(),
+        ];
+        if !args.is_empty() {
+            program.push(std::ffi::OsString::from("--args"));
+            program.extend(args.iter().cloned());
+        }
+        return program;
+    }
+    std::iter::once(exe.as_os_str().to_os_string())
+        .chain(args.iter().cloned())
+        .collect()
+}
+
+fn spawn_clean_relaunch(args: &[std::ffi::OsString]) -> std::io::Result<()> {
+    let exe = nsh_core::restart::program_path()?;
+    let pid = std::process::id();
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = std::process::Command::new(&exe);
+        c.args(args)
+            .env(nsh_core::restart::WAIT_FOR_ENV, pid.to_string());
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        use std::os::unix::process::CommandExt;
+        let tries = nsh_core::restart::WAIT_LIMIT.as_millis() / 100;
+        let script = format!(
+            "i=0; while kill -0 \"$0\" 2>/dev/null && [ $i -lt {tries} ]; do sleep 0.1; i=$((i+1)); done; exec \"$@\""
+        );
+        let mut c = std::process::Command::new("/bin/sh");
+        c.arg("-c")
+            .arg(script)
+            .arg(pid.to_string())
+            .args(macos_relaunch_program(&exe, args));
+        c.process_group(0);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.spawn().map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6828,6 +7122,43 @@ mod tests {
     }
 
     #[test]
+    fn caption_buffer_bilingual_scroll_caps_translation_lines_and_clears_stale_translations() {
+        let mut buf = CaptionBuffer::default();
+        let filter = crate::application::local_rules_schema::SubtitleFilterConfig::default();
+        buf.push_final(100, 500, "第一句".into(), false);
+        buf.push_translation(
+            100,
+            "Line one".into(),
+            crate::engine::CaptionTranslationKind::FinalFull,
+            false,
+        );
+        buf.push_final(600, 1000, "第二句".into(), false);
+        buf.push_translation(
+            600,
+            "Line two".into(),
+            crate::engine::CaptionTranslationKind::FinalFull,
+            false,
+        );
+        // 正在说第三句的 partial 子句译文到达时，双语 2 行滚动模式不得溢出成 3 行。
+        let next_utt = buf.current_utterance_id;
+        buf.push_translation(
+            1100,
+            "Draft three".into(),
+            crate::engine::CaptionTranslationKind::Clause(next_utt, 0),
+            true,
+        );
+        let (_, tr) = buf.visible(2, false, false, &filter);
+        let tr_lines: Vec<&str> = tr.lines().collect();
+        assert_eq!(tr_lines, vec!["Line two", "Draft three"]);
+
+        // 切换翻译开关或语言对时清空旧译文，同时保留已识别原文。
+        buf.clear_translations();
+        let (orig_after, tr_after) = buf.visible(2, false, false, &filter);
+        assert_eq!(orig_after, "第一句\n第二句");
+        assert!(tr_after.is_empty());
+    }
+
+    #[test]
     fn live_dictation_helpers_combine_throttle_and_preserve_text() {
         let cues = vec![
             Cue {
@@ -7090,5 +7421,61 @@ mod tests {
         core.mount_root(&nsh_core::element::Root::new::<SharedFileProbe>(|| ()));
         core.commit().expect("跨页文件共享与错误恢复验证");
         assert!(FINISHED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn relaunch_args_strip_autostart_and_sayit_packages_while_keeping_data_dir() {
+        let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+
+        assert!(!needs_clean_relaunch_args(&os(&[])));
+        assert!(!needs_clean_relaunch_args(&os(&[
+            "--data-dir",
+            r"C:\Users\example\SayItData"
+        ])));
+        assert!(!needs_clean_relaunch_args(&os(&[
+            r"--data-dir=C:\Users\example\SayItData"
+        ])));
+        assert!(needs_clean_relaunch_args(&os(&["--autostarted"])));
+        assert!(needs_clean_relaunch_args(&os(&["--tray"])));
+        assert!(needs_clean_relaunch_args(&os(&[
+            r"C:\Users\example\plugin.SAYIT"
+        ])));
+
+        assert_eq!(
+            clean_relaunch_args(&os(&[
+                "--autostarted",
+                "--data-dir",
+                r"C:\Users\example\SayItData",
+                r"C:\Users\example\demo.sayit",
+            ])),
+            os(&["--data-dir", r"C:\Users\example\SayItData"])
+        );
+        assert_eq!(
+            clean_relaunch_args(&os(&[
+                r"--data-dir=C:\Users\example\Isolated",
+                "--tray",
+            ])),
+            os(&["--data-dir", r"C:\Users\example\Isolated"])
+        );
+        assert!(clean_relaunch_args(&os(&["--autostarted", "demo.sayit"])).is_empty());
+
+        let bundle_exe = std::path::Path::new("/Applications/SayIt.app/Contents/MacOS/SayIt");
+        assert_eq!(
+            macos_relaunch_program(bundle_exe, &os(&[])),
+            os(&["/usr/bin/open", "-n", "/Applications/SayIt.app"])
+        );
+        assert_eq!(
+            macos_relaunch_program(bundle_exe, &os(&["--data-dir", "/tmp/example"])),
+            os(&[
+                "/usr/bin/open",
+                "-n",
+                "/Applications/SayIt.app",
+                "--args",
+                "--data-dir",
+                "/tmp/example",
+            ])
+        );
     }
 }

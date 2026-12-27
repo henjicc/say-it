@@ -3575,6 +3575,7 @@ mod tests {
             keep_loaded: true,
             command: String::new(),
             args: vec![],
+            acp_snapshot: None,
         })
         .is_ok());
         assert!(acp_wire_to_profile(crate::nsh_wire::AcpWireProfile {
@@ -3584,6 +3585,7 @@ mod tests {
             keep_loaded: false,
             command: String::new(),
             args: vec![],
+            acp_snapshot: None,
         })
         .is_err());
     }

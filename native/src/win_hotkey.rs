@@ -1131,7 +1131,7 @@ fn release_active_capslock_press_hold(generation: u32, now_ms: u32) {
                     slot: toggle_slot as u8,
                     generation,
                     sequence,
-                    target: crate::delivery::Target::foreground(),
+                    target: None,
                 },
                 0,
                 needs_modifier_mask_for_vk(mods, target_vk),
@@ -1198,7 +1198,7 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
                             slot: slot as u8,
                             generation,
                             sequence,
-                            target: crate::delivery::Target::foreground(),
+                            target: None,
                         },
                         PRESS_HOLD_START_MS.load(Ordering::SeqCst),
                         needs_modifier_mask(mods),
@@ -1238,7 +1238,7 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
                         PRESS_HOLD_START_MS.load(Ordering::SeqCst),
                         true,
                         needs_modifier_mask(mods),
-                        crate::delivery::Target::foreground(),
+                        None,
                     );
                 }
             }
@@ -1339,7 +1339,7 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
                     slot: toggle_slot as u8,
                     generation,
                     sequence,
-                    target: crate::delivery::Target::foreground(),
+                    target: None,
                 },
                 0,
                 needs_modifier_mask(mods),
@@ -1375,7 +1375,7 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
                 slot: slot as u8,
                 generation,
                 sequence,
-                target: crate::delivery::Target::foreground(),
+                target: None,
             },
             0,
             needs_modifier_mask(mods),
@@ -1429,7 +1429,7 @@ fn handle_capslock_modifier_key(is_down: bool, is_up: bool, now_ms: u32, generat
                 0,
                 false,
                 needs_modifier_mask(mods),
-                crate::delivery::Target::foreground(),
+                None,
             );
         }
     }
@@ -1710,7 +1710,7 @@ fn handle_binding_event(
                             slot: slot as u8,
                             generation,
                             sequence,
-                            target: crate::delivery::Target::foreground(),
+                            target: None,
                         },
                         press_hold_delay_ms(vk, mods, matching_toggle.is_some()),
                         needs_modifier_mask_for_vk(mods, vk),
@@ -1733,7 +1733,7 @@ fn handle_binding_event(
                         slot: slot as u8,
                         generation,
                         sequence,
-                        target: crate::delivery::Target::foreground(),
+                        target: None,
                     },
                     toggle_trigger_delay_ms(vk, is_injected),
                     needs_modifier_mask_for_vk(mods, vk),
@@ -1791,7 +1791,7 @@ fn handle_binding_event(
                         slot: toggle_slot as u8,
                         generation,
                         sequence,
-                        target: crate::delivery::Target::foreground(),
+                        target: None,
                     },
                     0,
                     needs_modifier_mask_for_vk(mods, vk),
@@ -1918,7 +1918,7 @@ fn handle_binding_event(
                         },
                         press_hold,
                         needs_modifier_mask_for_vk(mods, vk),
-                        crate::delivery::Target::foreground(),
+                        None,
                     );
                 }
                 if !lock {

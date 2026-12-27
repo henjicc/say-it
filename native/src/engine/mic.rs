@@ -100,24 +100,70 @@ impl Input {
     }
 }
 
+fn current_input_device_names() -> Option<Vec<String>> {
+    let mut names: Vec<String> = cpal::default_host()
+        .input_devices()
+        .ok()?
+        .filter_map(|d| d.name().ok())
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+fn should_retry_fallback_device(
+    requested: &str,
+    actual: &str,
+    fallback_devices: &mut Option<Vec<String>>,
+    current_devices: Option<Vec<String>>,
+) -> bool {
+    if requested.is_empty() || actual == requested {
+        return false;
+    }
+    let Some(current) = current_devices else {
+        return false;
+    };
+    if !current.iter().any(|n| n == requested) {
+        *fallback_devices = Some(current);
+        return false;
+    }
+    // 选定命名设备在打开时已出现却仍回退到默认设备（如被独占/不兼容），
+    // 仅在输入设备列表发生真实变化（热插拔）后重试切回，防止每 500ms 死循环销毁重建。
+    match fallback_devices.as_deref() {
+        Some(prev) if prev == current.as_slice() => false,
+        _ => true,
+    }
+}
+
 struct Live {
     name: String,
+    actual_name: String,
+    fallback_devices: Option<Vec<String>>,
     device: cpal::Device,
     _stream: cpal::Stream,
     capture: Capture,
     sink: Option<mpsc::SyncSender<Result<Chunk, String>>>,
-    meter: Option<(Meter, VoiceLevelMeter)>,
+    meter: Option<(Meter, DspParams, VoiceLevelMeter)>,
     idle: Option<Instant>,
     buffer: VecDeque<f32>,
     last_level: Instant,
+    last_device_check: Instant,
 }
 impl Live {
     fn open(name: String) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        crate::macos_native::ensure_microphone_access()?;
         let (device, fmt) = Device::Input(name.clone()).config()?;
+        let actual_name = device.name().unwrap_or_default();
+        let fallback_devices = (!name.is_empty() && actual_name != name)
+            .then(current_input_device_names)
+            .flatten();
         let (stream, capture) = Device::open_stream(&device, fmt)?;
         stream.play().map_err(|e| e.to_string())?;
+        let now = Instant::now();
         Ok(Self {
             name,
+            actual_name,
+            fallback_devices,
             device,
             _stream: stream,
             capture,
@@ -125,19 +171,35 @@ impl Live {
             meter: None,
             idle: None,
             buffer: VecDeque::new(),
-            last_level: Instant::now(),
+            last_level: now,
+            last_device_check: now,
         })
     }
-    fn matches_input(&self, name: &str) -> bool {
+    fn matches_input(&mut self, name: &str) -> bool {
         if self.name != name {
             return false;
         }
         if !name.is_empty() {
-            return true;
+            if self.actual_name == name {
+                return true;
+            }
+            if should_retry_fallback_device(
+                name,
+                &self.actual_name,
+                &mut self.fallback_devices,
+                current_input_device_names(),
+            ) {
+                return false;
+            }
         }
         let Some(default) = cpal::default_host().default_input_device() else {
             return false;
         };
+        if !self.actual_name.is_empty()
+            && default.name().ok().as_deref() != Some(self.actual_name.as_str())
+        {
+            return false;
+        }
         #[cfg(target_os = "macos")]
         use cpal::platform::DeviceInner::CoreAudio as Inner;
         #[cfg(windows)]
@@ -157,6 +219,7 @@ impl Live {
             .map_err(|_| "预录传送失败")?;
         } else {
             self.buffer.clear();
+            while self.capture.rx.try_recv().is_ok() {}
         }
         self.idle = None;
         self.sink = Some(tx);
@@ -176,7 +239,7 @@ impl Live {
             Err(mpsc::TryRecvError::Disconnected) => return Err("麦克风已断开".into()),
             Err(mpsc::TryRecvError::Empty) => None,
         } {
-            if let Some((meter, processor)) = &mut self.meter
+            if let Some((meter, _, processor)) = &mut self.meter
                 && let Some((display, rms)) = processor.levels(&chunk.samples)
                 && self.last_level.elapsed() >= Duration::from_millis(45)
             {
@@ -225,7 +288,10 @@ fn run(commands: mpsc::Receiver<Command>) {
                     selected = name;
                     hold = next;
                     if !recording && matches!(hold, MicHold::Always) {
-                        if live.as_ref().is_some_and(|v| !v.matches_input(&selected)) {
+                        if live
+                            .as_mut()
+                            .is_some_and(|v| v.meter.is_none() && !v.matches_input(&selected))
+                        {
                             live = None;
                         }
                         if live.is_none()
@@ -260,7 +326,7 @@ fn run(commands: mpsc::Receiver<Command>) {
                 }
                 Command::Meter(ref name, _, _) | Command::Begin(ref name, _, _) => {
                     if live
-                        .as_ref()
+                        .as_mut()
                         .is_some_and(|v| v.sink.is_none() && !v.matches_input(name))
                     {
                         live = None;
@@ -285,7 +351,8 @@ fn run(commands: mpsc::Receiver<Command>) {
                     let v = live.as_mut().unwrap();
                     match cmd {
                         Command::Meter(_, params, tx) => {
-                            v.meter = Some((tx, VoiceLevelMeter::new(params, v.capture.rate)))
+                            let processor = VoiceLevelMeter::new(params.clone(), v.capture.rate);
+                            v.meter = Some((tx, params, processor));
                         }
                         Command::Begin(_, preroll, tx) => {
                             let result = v.begin(preroll);
@@ -301,19 +368,55 @@ fn run(commands: mpsc::Receiver<Command>) {
             }
         }
         let Some(v) = &mut live else { continue };
-        if v.meter.as_ref().is_some_and(|(m, _)| m.is_closed()) {
+        if v.meter.as_ref().is_some_and(|(m, _, _)| m.is_closed()) {
             v.meter = None;
         }
+        let has_meter = v.meter.is_some();
+        let target_name = if has_meter {
+            v.name.clone()
+        } else {
+            selected.clone()
+        };
+        let device_changed = target_name != v.name
+            || (v.sink.is_none()
+                && v.last_device_check.elapsed() >= Duration::from_millis(500)
+                && {
+                    v.last_device_check = Instant::now();
+                    !v.matches_input(&target_name)
+                });
         if v.idle
-            .is_some_and(|i| !hold.active(i.elapsed()) || selected != v.name)
+            .is_some_and(|i| !hold.active(i.elapsed()) || selected != v.name || device_changed)
         {
             v.idle = None;
             v.buffer.clear();
         }
-        if v.sink.is_none() && (selected != v.name || (v.meter.is_none() && v.idle.is_none())) {
+        if v.sink.is_none() && (device_changed || (v.meter.is_none() && v.idle.is_none())) {
+            let preserved_meter = v.meter.take();
+            let reopen_always = !recording && matches!(hold, MicHold::Always);
             live = None;
+            if let Some((meter_tx, params, _)) = preserved_meter {
+                match Live::open(target_name) {
+                    Ok(mut opened) => {
+                        let processor = VoiceLevelMeter::new(params.clone(), opened.capture.rate);
+                        opened.meter = Some((meter_tx, params, processor));
+                        if reopen_always && opened.name == selected {
+                            opened.idle = Some(Instant::now());
+                        }
+                        live = Some(opened);
+                    }
+                    Err(e) => {
+                        let _ = meter_tx.send(Err(e));
+                    }
+                }
+            } else if device_changed
+                && reopen_always
+                && let Ok(mut opened) = Live::open(selected.clone())
+            {
+                opened.idle = Some(Instant::now());
+                live = Some(opened);
+            }
         } else if let Err(e) = v.read() {
-            if let Some((m, _)) = &v.meter {
+            if let Some((m, _, _)) = &v.meter {
                 let _ = m.send(Err(e.clone()));
             }
             if let Some(s) = &v.sink {
@@ -434,5 +537,45 @@ mod tests {
         assert_eq!((buf[99], buf[100]), (1., 2.));
         assert!(!MicHold::Off.active(Duration::ZERO));
         assert!(!MicHold::TenMinutes.active(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn fallback_device_only_retries_after_input_device_list_changes() {
+        let mut snapshot = Some(vec!["Built-in".to_owned(), "USB Mic".to_owned()]);
+        // 打开时目标设备已在列表内但仍回退到默认设备：设备列表未变时不得每 500ms 触发重建。
+        assert!(!should_retry_fallback_device(
+            "USB Mic",
+            "Built-in",
+            &mut snapshot,
+            Some(vec!["Built-in".to_owned(), "USB Mic".to_owned()]),
+        ));
+        // 拔掉目标设备后更新快照，仍不触发重建。
+        assert!(!should_retry_fallback_device(
+            "USB Mic",
+            "Built-in",
+            &mut snapshot,
+            Some(vec!["Built-in".to_owned()]),
+        ));
+        assert_eq!(snapshot, Some(vec!["Built-in".to_owned()]));
+        // 重新插回目标设备后，设备列表变化，立即触发切回目标设备。
+        assert!(should_retry_fallback_device(
+            "USB Mic",
+            "Built-in",
+            &mut snapshot,
+            Some(vec!["Built-in".to_owned(), "USB Mic".to_owned()]),
+        ));
+        // 已匹配目标设备或选择默认设备时永不触发回退重试。
+        assert!(!should_retry_fallback_device(
+            "USB Mic",
+            "USB Mic",
+            &mut snapshot,
+            Some(vec!["Built-in".to_owned(), "USB Mic".to_owned()]),
+        ));
+        assert!(!should_retry_fallback_device(
+            "",
+            "Built-in",
+            &mut snapshot,
+            Some(vec!["Built-in".to_owned()]),
+        ));
     }
 }

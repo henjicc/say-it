@@ -1097,7 +1097,12 @@ impl Pack {
         }
         if !removed {
             if skipped_external {
-                return Err("该模型位于正式版共享目录，为保护正式版数据不可在测试版中删除".into());
+                return Err(if beta_mode {
+                    "该模型位于正式版共享目录，为保护正式版数据不可在测试版中删除"
+                } else {
+                    "该模型位于外部共享目录，无法自动卸载，请手动清理"
+                }
+                .into());
             }
             return Err("未找到可卸载的本地模型目录".into());
         }
@@ -1164,11 +1169,31 @@ fn mark_dir_corrupt(dir: &Path) {
     }
 }
 
-fn clear_dir_corrupt(dir: &Path) {
+pub(crate) fn clear_dir_corrupt(dir: &Path) {
     let key = canonical_dir_key(dir);
     if let Ok(mut s) = CORRUPT_DIRS.lock() {
         s.remove(&key);
         s.remove(dir);
+    }
+}
+
+pub(crate) fn clear_pack_corrupt_marks(
+    data_root: &Path,
+    prefs: &Preferences,
+    pack_id: &str,
+    version: &str,
+) {
+    let packs_root = data_root.join("model-packs");
+    clear_dir_corrupt(&packs_root.join(format!("{pack_id}-{version}")));
+    clear_dir_corrupt(&data_root.join("models").join(pack_id));
+    clear_dir_corrupt(&data_root.join("plugins").join(pack_id));
+    if let Some(pack) = Pack::ALL
+        .into_iter()
+        .find(|p| p.manifest().id == pack_id || p.source().0 == pack_id)
+    {
+        clear_dir_corrupt(&packs_root.join(format!("{}-{version}", pack.source().0)));
+        clear_dir_corrupt(&data_root.join("models").join(pack.source().0));
+        clear_dir_corrupt(&pack.dir(prefs));
     }
 }
 
@@ -1638,6 +1663,7 @@ pub struct Manager {
     pending_jobs: Stored<VecDeque<DownloadJob>>,
     pending_extra_jobs: Stored<VecDeque<ExtraDownloadJob>>,
     controls: Stored<BTreeMap<Pack, watch::Sender<Command>>>,
+    pack_cancels: Stored<BTreeMap<Pack, std::sync::Arc<crate::cancellation::CancellationFlag>>>,
     extra_controls: Stored<BTreeMap<String, watch::Sender<Command>>>,
     extra_cancels: Stored<BTreeMap<String, std::sync::Arc<crate::cancellation::CancellationFlag>>>,
     available: Signal<engine::Models>,
@@ -1666,6 +1692,7 @@ impl Manager {
             pending_jobs: stored(VecDeque::new()),
             pending_extra_jobs: stored(VecDeque::new()),
             controls: stored(BTreeMap::new()),
+            pack_cancels: stored(BTreeMap::new()),
             extra_controls: stored(BTreeMap::new()),
             extra_cancels: stored(BTreeMap::new()),
             available,
@@ -2295,6 +2322,11 @@ impl Manager {
             self.cancel_queued(pack);
             return;
         }
+        self.pack_cancels.with(|map| {
+            if let Some(flag) = map.get(&pack) {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
         self.controls.with(|map| {
             if let Some(tx) = map.get(&pack) {
                 tx.send_replace(Command::Pause);
@@ -2311,6 +2343,11 @@ impl Manager {
             self.cancel_queued(pack);
             return;
         }
+        self.pack_cancels.with(|map| {
+            if let Some(flag) = map.get(&pack) {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
         let was_active = self.controls.with(|map| {
             if let Some(tx) = map.get(&pack) {
                 tx.send_replace(Command::Cancel);
@@ -2340,6 +2377,11 @@ impl Manager {
         self.queued.set(Vec::new());
         self.extra_queued.set(Vec::new());
         // 退出应用时按暂停方式收尾，保留磁盘 `.part` 断点以便下次续传。
+        self.pack_cancels.with(|map| {
+            for flag in map.values() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
         self.controls.with(|map| {
             for tx in map.values() {
                 tx.send_replace(Command::Pause);
@@ -2422,8 +2464,13 @@ impl Manager {
             pack.partial_bytes(&prefs)
         };
         let (tx, control) = watch::channel(Command::Run);
+        let manifest_cancel =
+            std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
         self.controls.with(|map| {
             map.insert(pack, tx);
+        });
+        self.pack_cancels.with(|map| {
+            map.insert(pack, manifest_cancel.clone());
         });
         self.active.update(|list| {
             list.retain(|p| p.pack != pack);
@@ -2436,7 +2483,9 @@ impl Manager {
         });
         spawn(async move {
             let (report, mut updates) = mpsc::unbounded_channel::<(u64, u64)>();
-            let work = nsh_core::element::blocking(move || install(job, control, report));
+            let work = nsh_core::element::blocking(move || {
+                install(job, control, manifest_cancel, report)
+            });
             tokio::pin!(work);
             let result = loop {
                 tokio::select! {
@@ -2454,6 +2503,9 @@ impl Manager {
                 }
             };
             self.controls.with(|map| {
+                map.remove(&pack);
+            });
+            self.pack_cancels.with(|map| {
                 map.remove(&pack);
             });
             self.active.update(|list| {
@@ -2508,6 +2560,7 @@ fn validate_remote_manifest(pack: Pack, manifest: &Manifest, expected_version: &
 fn install(
     job: DownloadJob,
     control: watch::Receiver<Command>,
+    manifest_cancel: std::sync::Arc<crate::cancellation::CancellationFlag>,
     report: mpsc::UnboundedSender<(u64, u64)>,
 ) -> Result<TransferOutcome, String> {
     let pack = job.pack;
@@ -2525,7 +2578,20 @@ fn install(
         ));
         (m, raw)
     } else if let Some(upd) = job.update {
-        let raw = crate::plugins::fetch_official_model_manifest(&upd.id, &upd.version, None)?;
+        let raw = match crate::plugins::fetch_official_model_manifest(
+            &upd.id,
+            &upd.version,
+            Some(manifest_cancel),
+        ) {
+            Ok(raw) => raw,
+            Err(err) => {
+                return match *control.borrow() {
+                    Command::Pause => Ok(TransferOutcome::Paused),
+                    Command::Cancel => Ok(TransferOutcome::Cancelled),
+                    Command::Run => Err(err),
+                };
+            }
+        };
         let parsed: Manifest =
             serde_json::from_str(&raw).map_err(|e| format!("解析官方模型清单失败：{e}"))?;
         validate_remote_manifest(pack, &parsed, &upd.version)?;
@@ -2670,6 +2736,7 @@ fn install_extra_manifest(
                 } else {
                     fs::rename(&stage, &dest).map_err(|e| e.to_string())?;
                 }
+                clear_dir_corrupt(&dest);
                 let mpath = root.join(format!("{}.manifest.json", manifest.id));
                 crate::services::write_private_file_atomically(&mpath, raw_json.as_bytes())?;
                 // 清理同一额外模型包的旧版本目录，防止更新遗留 GB 级旧权重。
@@ -2684,6 +2751,7 @@ fn install_extra_manifest(
                                 .to_str()
                                 .is_some_and(|n| pack_dir_matches(&path, n, &prefix, &manifest.id))
                         {
+                            clear_dir_corrupt(&path);
                             let _ = fs::remove_dir_all(path);
                         }
                     }
@@ -2723,6 +2791,33 @@ fn verify(entry: &Entry, offset: u64, hasher: Sha256) -> Result<(), String> {
     {
         return Err(format!("{} 校验失败，请重新下载", entry.path));
     }
+    Ok(())
+}
+
+fn check_stream_eof(offset: u64, expected_size: u64, output: &fs::File) -> Result<(), String> {
+    if offset < expected_size {
+        let _ = output.sync_data();
+        return Err("下载中断，请重试".into());
+    }
+    Ok(())
+}
+
+fn finalize_verified_part(
+    entry: &Entry,
+    offset: u64,
+    hash: Sha256,
+    output: fs::File,
+    part_dest: &Path,
+    file_dest: &Path,
+) -> Result<(), String> {
+    if let Err(err) = verify(entry, offset, hash) {
+        drop(output);
+        let _ = fs::remove_file(part_dest);
+        return Err(err);
+    }
+    output.sync_all().map_err(|e| e.to_string())?;
+    drop(output);
+    fs::rename(part_dest, file_dest).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2860,7 +2955,10 @@ async fn transfer(
                     _=control.changed()=>continue 'resume,
                     chunk=res.chunk()=>chunk.map_err(|_|"下载中断，请重试")?
                 };
-                let Some(chunk) = next else { break 'resume };
+                let Some(chunk) = next else {
+                    check_stream_eof(offset, entry.size_bytes, &output)?;
+                    break 'resume;
+                };
                 checked_write(entry, &mut output, &mut hash, &mut offset, &chunk)?;
                 if last.elapsed() >= Duration::from_millis(80) {
                     report
@@ -2870,10 +2968,7 @@ async fn transfer(
                 }
             }
         }
-        verify(entry, offset, hash)?;
-        output.sync_all().map_err(|e| e.to_string())?;
-        drop(output);
-        fs::rename(&part_dest, &file_dest).map_err(|e| e.to_string())?;
+        finalize_verified_part(entry, offset, hash, output, &part_dest, &file_dest)?;
         total += offset;
         let _ = report.send((total, manifest_total));
     }
@@ -3347,6 +3442,71 @@ mod tests {
         beta_prefs.models = shared_formal_models.to_string_lossy().into_owned();
         assert!(pack.uninstall_in(&beta_prefs, Some(&beta_root)).is_err());
         assert!(shared_pack_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn premature_eof_preserves_part_and_verify_failure_removes_corrupted_part() {
+        let root = std::env::temp_dir().join(format!("sayit-part-eof-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let entry = Entry {
+            path: "weights.bin".into(),
+            size_bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            download: Download { url: String::new() },
+        };
+        let file_dest = root.join(&entry.path);
+        let part_dest = partial_path(&file_dest);
+
+        // 1. 提前 EOF：返回网络中断文案且保留 `.part` 以支持断点续传
+        let mut partial = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&part_dest)
+            .unwrap();
+        partial.write_all(b"ab").unwrap();
+        let eof_err = check_stream_eof(2, entry.size_bytes, &partial).unwrap_err();
+        assert_eq!(eof_err, "下载中断，请重试");
+        drop(partial);
+        assert!(part_dest.is_file());
+
+        // 2. 完整写入但哈希校验失败：自动清理损坏 `.part`
+        let mut corrupt = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&part_dest)
+            .unwrap();
+        corrupt.write_all(b"abd").unwrap();
+        let verify_err = finalize_verified_part(
+            &entry,
+            3,
+            Sha256::new_with_prefix(b"abd"),
+            corrupt,
+            &part_dest,
+            &file_dest,
+        )
+        .unwrap_err();
+        assert!(verify_err.contains("校验失败"));
+        assert!(!part_dest.exists());
+        assert!(!file_dest.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_pack_corrupt_marks_clears_known_and_extra_directories() {
+        let root = std::env::temp_dir().join(format!("sayit-corrupt-clear-{}", uuid::Uuid::new_v4()));
+        let extra_dir = root.join("model-packs").join("community.asr-1.0.0");
+        fs::create_dir_all(&extra_dir).unwrap();
+        mark_dir_corrupt(&extra_dir);
+        assert!(is_dir_marked_corrupt(&extra_dir));
+
+        let prefs = Preferences::default();
+        clear_pack_corrupt_marks(&root, &prefs, "community.asr", "1.0.0");
+        assert!(!is_dir_marked_corrupt(&extra_dir));
 
         let _ = fs::remove_dir_all(&root);
     }

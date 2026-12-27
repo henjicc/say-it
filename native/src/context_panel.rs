@@ -604,15 +604,42 @@ fn apply_screen_notice_choice(
                 if remember {
                     p.context_online_notice_dismissed = true;
                 }
+                let target_service_id = route_value
+                    .as_deref()
+                    .and_then(|r| {
+                        p.services
+                            .iter()
+                            .find(|svc| svc.id == r)
+                            .map(|svc| svc.id.clone())
+                    })
+                    .or_else(|| {
+                        route_value
+                            .is_none()
+                            .then(|| p.dictation_service().map(|svc| svc.id.clone()))
+                            .flatten()
+                    });
                 if let Some(prof) = p.profiles.iter_mut().find(|pr| pr.id == profile_id) {
                     if let Some(next_ctx) = target_context {
                         if keep_screen_context {
                             prof.screen_context = next_ctx;
+                            prof.screen_context_approved_service = if next_ctx == Some(true) {
+                                target_service_id
+                            } else {
+                                None
+                            };
                         }
                     } else {
                         prof.llm_route = route_value;
-                        if !keep_screen_context {
+                        if keep_screen_context {
+                            prof.screen_context_approved_service = if prof.screen_context == Some(true)
+                            {
+                                target_service_id
+                            } else {
+                                None
+                            };
+                        } else {
                             prof.screen_context = Some(false);
+                            prof.screen_context_approved_service = None;
                         }
                     }
                 }

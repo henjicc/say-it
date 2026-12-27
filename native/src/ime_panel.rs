@@ -243,26 +243,70 @@ fn build_host_snippets(p: &application::Preferences) -> Vec<ImeSnippet> {
         .collect()
 }
 
+fn convert_learned_rules(
+    learned: &[crate::history::LearnedRule],
+    retention_days: u32,
+    now_ts: i64,
+) -> Vec<sayit_sdk_host::LearningRule> {
+    let cutoff = now_ts - i64::from(retention_days.clamp(1, 3650)) * 86_400;
+    let mut out = Vec::new();
+    for rule in learned {
+        if !rule.active || rule.candidate {
+            continue;
+        }
+        let ts = rule.effective_ts();
+        if ts > 0 && ts < cutoff {
+            continue;
+        }
+        let scope = if rule.scope.trim().is_empty() {
+            "app".to_owned()
+        } else {
+            rule.scope.clone()
+        };
+        let origin = if rule.origin.trim().is_empty() {
+            "observed".to_owned()
+        } else {
+            rule.origin.clone()
+        };
+        let hotword_suggested = rule.hotword_suggestion().is_some();
+        for (idx, (before, after)) in rule.pairs.iter().enumerate() {
+            let before_trim = before.trim();
+            let after_trim = after.trim();
+            if before_trim.is_empty() || after_trim.is_empty() {
+                continue;
+            }
+            let id = if idx == 0 {
+                rule.id.to_string()
+            } else {
+                format!("{}:{idx}", rule.id)
+            };
+            out.push(sayit_sdk_host::LearningRule {
+                id,
+                pair_key: format!("{before_trim}=>{after_trim}"),
+                before_text: before_trim.to_owned(),
+                after_text: after_trim.to_owned(),
+                app_name: rule.app_name.clone(),
+                scope: scope.clone(),
+                origin: origin.clone(),
+                status: "active".into(),
+                evidence_count: rule.evidence_count,
+                confirmed_count: rule.confirmed_count,
+                negative_count: rule.negative_count,
+                last_used_at: rule.last_used_at,
+                hotword_suggested,
+            });
+        }
+    }
+    out
+}
+
 fn build_learning_rules(s: Studio, retention_days: u32) -> Vec<sayit_sdk_host::LearningRule> {
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
     s.history
-        .active_rules_for_app("", retention_days)
-        .into_iter()
-        .map(|(id, before, after)| sayit_sdk_host::LearningRule {
-            id: id.to_string(),
-            pair_key: format!("{before}=>{after}"),
-            before_text: before,
-            after_text: after,
-            app_name: String::new(),
-            scope: "global".into(),
-            origin: "observed".into(),
-            status: "active".into(),
-            evidence_count: 1,
-            confirmed_count: 1,
-            negative_count: 0,
-            last_used_at: None,
-            hotword_suggested: false,
-        })
-        .collect()
+        .learned
+        .with_untracked(|learned| convert_learned_rules(learned, retention_days, now_ts))
 }
 
 fn build_host_callbacks(
@@ -1003,6 +1047,7 @@ pub fn watch(s: Studio) {
     effect(move || {
         let (blocked_apps, hotwords, retention_days) = context_prefs_sig.get();
         s.history.items.with(|_| {});
+        s.history.learned.with(|_| {});
         let global_hotwords = hotwords
             .into_iter()
             .map(|h| HotwordEntry {
@@ -1439,18 +1484,12 @@ pub fn panel(s: Studio) -> View {
                                             let dedicated_live = s.ime.dedicated_model.get();
                                             let dedicated_err = s.ime.dedicated_model_error.get();
                                             let note = s.prefs.with(|p| {
-                                                let fallback_local =
-                                                    (s.available().local(p.selection.local_polish)
-                                                        == crate::engine::Model::Current)
-                                                        .then(|| p.selection.local_polish.label());
                                                 ranking_status_note(
                                                     &p.ime,
                                                     ready,
                                                     tier.as_deref(),
                                                     &nerr,
-                                                    dedicated_live
-                                                        .as_deref()
-                                                        .or(fallback_local),
+                                                    dedicated_live.as_deref(),
                                                     &dedicated_err,
                                                 )
                                             });
@@ -1614,5 +1653,62 @@ mod tests {
             build_host_settings(&ime).ranking_mode,
             sayit_sdk_host::ImeRankingMode::Msime
         );
+    }
+
+    #[test]
+    fn convert_learned_rules_preserves_app_scope_confirmed_count_and_filters_inactive_or_expired() {
+        let now = 1_700_000_000i64;
+        let app_rule = crate::history::LearnedRule {
+            id: uuid::Uuid::new_v4(),
+            record_id: None,
+            pairs: vec![("风控".into(), "风孔".into())],
+            app_name: "Code.exe".into(),
+            scope: "app".into(),
+            scope_locked_app: true,
+            origin: "manual".into(),
+            active: true,
+            candidate: false,
+            evidence_count: 4,
+            confirmed_count: 3,
+            negative_count: 1,
+            created_at: now - 3_600,
+            last_used_at: Some(now - 60),
+            seen_apps: vec!["Code.exe".into()],
+        };
+        let candidate_rule = crate::history::LearnedRule {
+            pairs: vec![("a".into(), "b".into())],
+            candidate: true,
+            created_at: now - 10,
+            ..Default::default()
+        };
+        let inactive_rule = crate::history::LearnedRule {
+            pairs: vec![("c".into(), "d".into())],
+            active: false,
+            created_at: now - 10,
+            ..Default::default()
+        };
+        let expired_rule = crate::history::LearnedRule {
+            pairs: vec![("e".into(), "f".into())],
+            created_at: now - 10 * 86_400,
+            ..Default::default()
+        };
+
+        let converted =
+            convert_learned_rules(&[app_rule, candidate_rule, inactive_rule, expired_rule], 7, now);
+        assert_eq!(converted.len(), 1);
+        let item = &converted[0];
+        assert_eq!(item.scope, "app");
+        assert_eq!(item.app_name, "Code.exe");
+        assert_eq!(item.confirmed_count, 3);
+        assert_eq!(item.evidence_count, 4);
+        assert_eq!(item.negative_count, 1);
+        assert_eq!(item.last_used_at, Some(now - 60));
+        assert!(item.hotword_suggested);
+
+        // 专用模型未就绪时必须直接展示 dedicated_error，不能拿通用润色模型顶替
+        let mut ime = ImeSettings::default();
+        ime.ranking_mode = "sayit".into();
+        let note = ranking_status_note(&ime, true, None, "", None, "缺少 0.6B 专用权重").unwrap();
+        assert!(note.contains("缺少 0.6B 专用权重"));
     }
 }

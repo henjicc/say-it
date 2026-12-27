@@ -287,9 +287,12 @@ impl Field {
                 Self::Input | Self::Output | Self::Monitor => devices.with(|v| match &v[index] {
                     engine::Device::Input(n) => {
                         p.system = false;
-                        p.input = n.clone()
+                        p.input = n.clone();
                     }
-                    engine::Device::Output(_) if self == Self::Input => p.system = true,
+                    engine::Device::Output(name) if self == Self::Input => {
+                        p.system = true;
+                        p.system_device = name.clone();
+                    }
                     engine::Device::Output(n) if self == Self::Output => p.output = n.clone(),
                     engine::Device::Output(n) => p.headphones = n.clone(),
                 }),
@@ -310,12 +313,24 @@ fn field(s: Studio, f: Field) -> View {
 fn run_button(s: Studio) -> View {
     let t = theme();
     view().child(dynamic(move||{
-        if s.interpreting.active.get(){
+        if s.interpreting.active.get() {
+            let stopping = s
+                .status
+                .with(|st| matches!(st.as_str(), "正在结束" | "正在收尾"));
             if s.interpreting.starting.get() {
-                return stop_button("正在启动…", 28., move || s.stop()).disabled(true);
+                return stop_button(
+                    if stopping { "正在停止…" } else { "取消启动" },
+                    28.,
+                    move || s.cancel_active(),
+                )
+                .disabled(stopping);
             }
-            let stopping=s.status.with(|s|matches!(s.as_str(),"正在结束"|"正在收尾"));
-            return stop_button(if stopping{"正在停止…"}else{"停止同传"},28.,move||s.stop()).disabled(stopping)
+            return stop_button(
+                if stopping { "正在停止…" } else { "停止同传" },
+                28.,
+                move || s.stop(),
+            )
+            .disabled(stopping);
         }
         let unavailable=s.busy.get().is_some()||s.prefs.with(|p|p.interpreter().is_err());
         let fg=if unavailable{t.muted}else{on_accent()};

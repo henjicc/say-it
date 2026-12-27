@@ -243,6 +243,8 @@ pub(crate) struct AcpWireProfile {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
+    pub acp_snapshot: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]

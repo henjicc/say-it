@@ -627,41 +627,8 @@ impl Picker {
             Self::Polish => {
                 let _ = s.downloads.extra_installed.get();
                 let text_engine_ready = s.available().text_engine;
-                s.prefs.with(|p| {
-                    if let Some(route) = p.dictation_route() {
-                        if route == services::FOLLOW {
-                            return services::FOLLOW.into();
-                        }
-                        return p
-                            .dictation_service()
-                            .map(application::Service::title)
-                            .unwrap_or_default();
-                    }
-                    if !s.cloud_only()
-                        && let Some(extra_id) =
-                            p.selection.extra_local_polish_for(services::DICTATION_POLISH)
-                    {
-                        if let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
-                            && extra.kind() == crate::packs::ExtraPackKind::Polish
-                            && extra.mode(p) != application::LocalModelMode::Off
-                            && text_engine_ready
-                        {
-                            return extra.display_name();
-                        }
-                        return if p.execution != ExecutionMode::Local {
-                            services::FOLLOW.into()
-                        } else {
-                            String::new()
-                        };
-                    }
-                    if s.local_status(None) != engine::Model::Missing {
-                        p.selection.local_polish.label().into()
-                    } else if p.execution != ExecutionMode::Local {
-                        services::FOLLOW.into()
-                    } else {
-                        String::new()
-                    }
-                })
+                let local_status = s.local_status(None);
+                s.prefs.with(|p| polish_current_label(p, local_status, text_engine_ready))
             }
         }
     }
@@ -3275,6 +3242,46 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         }))
 }
 
+fn polish_current_label(
+    p: &application::Preferences,
+    local_status: engine::Model,
+    text_engine_ready: bool,
+) -> String {
+    if let Some(route) = p.dictation_route() {
+        if route == services::FOLLOW {
+            return services::FOLLOW.into();
+        }
+        return p
+            .dictation_service()
+            .map(application::Service::title)
+            .unwrap_or_default();
+    }
+    if p.execution == ExecutionMode::Cloud {
+        return String::new();
+    }
+    if let Some(extra_id) = p.selection.extra_local_polish_for(services::DICTATION_POLISH) {
+        if let Some(extra) = crate::packs::find_installed_extra_pack(extra_id)
+            && extra.kind() == crate::packs::ExtraPackKind::Polish
+            && extra.mode(p) != application::LocalModelMode::Off
+            && text_engine_ready
+        {
+            return extra.display_name();
+        }
+        return if p.execution != ExecutionMode::Local {
+            services::FOLLOW.into()
+        } else {
+            String::new()
+        };
+    }
+    if local_status != engine::Model::Missing {
+        p.selection.local_polish.label().into()
+    } else if p.execution != ExecutionMode::Local {
+        services::FOLLOW.into()
+    } else {
+        String::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3332,5 +3339,23 @@ mod tests {
         assert_eq!(dropdown_width(90., 120., 1060., false), 120.);
         assert_eq!(dropdown_width(1200., 120., 800., false), 784.);
         assert_eq!(dropdown_width(200., 120., 1060., true), 640.);
+    }
+
+    #[test]
+    fn cloud_polish_picker_returns_empty_when_dictation_route_missing() {
+        let mut p = application::Preferences {
+            execution: ExecutionMode::Cloud,
+            ..Default::default()
+        };
+        assert_eq!(polish_current_label(&p, engine::Model::Current, true), "");
+        assert_eq!(polish_current_label(&p, engine::Model::Missing, false), "");
+
+        p.selection
+            .routes
+            .insert(services::DICTATION_POLISH.into(), services::FOLLOW.into());
+        assert_eq!(
+            polish_current_label(&p, engine::Model::Missing, false),
+            services::FOLLOW
+        );
     }
 }

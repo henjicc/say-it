@@ -279,7 +279,6 @@ enum Pending {
     None,
     Question,
     FollowUp,
-    Voice,
     Discard,
 }
 struct Parked {
@@ -317,6 +316,8 @@ pub struct Session {
     view: AnswerView,
     unread: bool,
     history_id: Option<uuid::Uuid>,
+    voice_recording: bool,
+    voice_discard: bool,
     voice_hotkey: bool,
     capsule_from_dock_add: bool,
     last_anchor: Option<(i32, i32)>,
@@ -806,7 +807,7 @@ impl Session {
         )
     }
     pub(crate) fn active_voice(&self) -> bool {
-        matches!(self.pending, Pending::Voice | Pending::Discard)
+        self.voice_recording || self.voice_discard
     }
     /// 仅当当前回答窗任务运行在全局 `s.busy` 通道（语音追问或无独立 `ask_cancel` 的前台任务）时返回 true；
     /// 通过 `spawn_ask_for_active` 并发运行的独立气泡自带 `ask_cancel`，绝不与全局 `s.busy` 串扰。
@@ -846,6 +847,7 @@ impl Session {
             && self.view.question.is_none()
             && self.view.earlier.is_empty()
             && !self.active()
+            && !self.voice_recording
             && !self.inserting;
         if is_empty_blank {
             self.cancel_pending_insert();
@@ -1171,7 +1173,7 @@ impl Session {
         }
     }
     fn fold(&mut self) {
-        if self.mode != Mode::Open || self.pending == Pending::Voice || self.inserting {
+        if self.mode != Mode::Open || self.voice_recording || self.inserting {
             return;
         }
         self.capsule_from_dock_add = false;
@@ -1190,13 +1192,16 @@ impl Session {
         self.stop_speech();
         self.capsule_from_dock_add = false;
         set_dock_add_hidden(false);
+        if self.voice_recording {
+            self.voice_recording = false;
+            self.voice_discard = true;
+            self.voice_hotkey = false;
+            s.cancel_active();
+        }
         if let Some(flag) = self.ask_cancel.take() {
             flag.store(true, std::sync::atomic::Ordering::Release);
             self.pending = Pending::None;
-        } else if self.pending == Pending::Voice {
-            self.pending = Pending::Discard;
-            s.stop();
-        } else if self.pending != Pending::None {
+        } else if !matches!(self.pending, Pending::None | Pending::Discard) {
             self.pending = Pending::Discard;
             s.stop();
         }
@@ -1205,9 +1210,7 @@ impl Session {
         self.steers.clear();
         self.step_ids.clear();
         self.queued_permissions.clear();
-        if let Ok(mut guard) = self.acp_permission_tx.lock() {
-            *guard = None;
-        }
+        self.acp_permission_tx = std::sync::Arc::new(std::sync::Mutex::new(None));
         self.acp_session = None;
         self.screen_target = None;
         self.precaptured_screen = None;
@@ -1221,6 +1224,8 @@ impl Session {
         self.sensitive = false;
         self.history_id = None;
         self.previous = None;
+        self.last_anchor = None;
+        self.user_dragged = false;
         self.mode = Mode::Closed;
         self.capsule_from_dock_add = false;
         self.view = AnswerView::default();
@@ -1599,8 +1604,10 @@ impl Session {
         self.mode == Mode::Open
             && self.focused
             && self.view.can_follow_up
-            && !self.active()
+            && !self.voice_recording
+            && !self.voice_discard
             && !self.inserting
+            && !(self.active() && self.ask_cancel.is_none())
     }
 
     /// 准备通过全局听写快捷键在回答窗内语音追问；只更新会话态并投递 UI 命令，
@@ -1614,7 +1621,8 @@ impl Session {
             .map_err(|e| e.to_string())?;
         self.stop_speech();
         self.update();
-        self.pending = Pending::Voice;
+        self.voice_recording = true;
+        self.voice_discard = false;
         self.voice_hotkey = true;
         post(Command::Voice {
             active: true,
@@ -1627,24 +1635,30 @@ impl Session {
     fn capsule_recording_voice(&self, s: Studio) -> bool {
         self.mode == Mode::Capsule
             && self.pending != Pending::Question
-            && (matches!(
-                s.busy.get_untracked(),
-                Some((
-                    Page::Assistant,
-                    crate::Activity::Preparing | crate::Activity::Mic | crate::Activity::Processing
-                ))
-            ) || self.capsule_from_dock_add)
+            && (self.voice_recording
+                || matches!(
+                    s.busy.get_untracked(),
+                    Some((
+                        Page::Assistant,
+                        crate::Activity::Preparing
+                            | crate::Activity::Mic
+                            | crate::Activity::Processing
+                    ))
+                )
+                || self.capsule_from_dock_add)
     }
 
     pub fn stop_voice_from_hotkey(&mut self, s: Studio, cancel: bool) -> bool {
         let capsule_voice = self.capsule_recording_voice(s);
-        if self.pending != Pending::Voice && !capsule_voice {
+        if !self.voice_recording && !capsule_voice {
             return false;
         }
         if cancel {
-            if self.pending == Pending::Voice {
-                self.pending = Pending::Discard;
+            if self.voice_recording {
+                self.voice_recording = false;
+                self.voice_discard = true;
             }
+            self.voice_hotkey = false;
             if capsule_voice {
                 self.hide_capsule_if_active();
                 self.sync_dock();
@@ -1832,6 +1846,7 @@ impl Session {
     }
     pub fn resume(&mut self, s: Studio) -> Result<Source, String> {
         self.sync_service(s)?;
+        self.acp_permission_tx = std::sync::Arc::new(std::sync::Mutex::new(None));
         Ok(Source::Text(Task::Ask, self.steered_prompt()?))
     }
     fn steered_prompt(&self) -> Result<String, String> {
@@ -1948,7 +1963,7 @@ impl Session {
     }
 
     pub fn partial(&self, text: &str) {
-        if self.pending == Pending::Voice {
+        if self.voice_recording {
             if self.mode == Mode::Capsule {
                 self.update_capsule(CapsulePhase::Listening, text);
             } else {
@@ -1964,7 +1979,7 @@ impl Session {
     }
 
     pub fn level(&self, peak: f32) {
-        if self.pending == Pending::Voice || self.mode == Mode::Capsule {
+        if self.voice_recording || self.mode == Mode::Capsule {
             post(Command::Level(peak))
         }
     }
@@ -1989,94 +2004,122 @@ impl Session {
         result: &Result<String, String>,
         cancelled: bool,
     ) -> bool {
-        let pending = std::mem::take(&mut self.pending);
-        match pending {
-            Pending::None => return false,
-            Pending::Discard => {
-                self.voice_hotkey = false;
+        if self.voice_discard || self.voice_recording {
+            return self.complete_voice(s, result, cancelled);
+        }
+        self.complete_ask(s, result, cancelled)
+    }
+
+    fn complete_voice(
+        &mut self,
+        s: Studio,
+        result: &Result<String, String>,
+        cancelled: bool,
+    ) -> bool {
+        if self.voice_discard {
+            self.voice_discard = false;
+            self.voice_recording = false;
+            self.voice_hotkey = false;
+            if !self.active() {
                 self.hide_capsule_if_active();
                 set_dock_add_hidden(false);
                 if self.mode == Mode::Closed {
                     self.sync_dock();
                 }
-                return true;
             }
-            Pending::Voice => {
-                self.voice_hotkey = false;
-                let from_capsule = self.mode == Mode::Capsule;
-                if !from_capsule {
-                    post(Command::Voice {
-                        active: false,
-                        text: String::new(),
-                        hotkey: false,
-                    });
-                }
-                if !cancelled {
-                    match result {
-                        Ok(text) => {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty()
-                                && self.view.can_follow_up
-                                && self.service.is_some()
-                            {
-                                let followup = trimmed.to_owned();
-                                if from_capsule {
-                                    self.view.is_blank = false;
-                                    if self.view.label == "新对话" {
-                                        self.view.label = summary_label(&followup);
-                                    }
-                                    self.view.question = Some(followup.clone());
-                                    self.view.streaming = true;
-                                    self.pending = Pending::Question;
-                                    self.update_capsule(CapsulePhase::Thinking, &followup);
-                                    spawn(async move {
-                                        if !s.exiting.get() {
-                                            spawn_ask_for_active(s, s.prefs.get_untracked(), followup);
-                                        }
-                                    });
-                                    return true;
+            return true;
+        }
+        self.voice_recording = false;
+        self.voice_hotkey = false;
+        let from_capsule = self.mode == Mode::Capsule;
+        if !from_capsule {
+            post(Command::Voice {
+                active: false,
+                text: String::new(),
+                hotkey: false,
+            });
+        }
+        if !cancelled {
+            match result {
+                Ok(text) => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() && self.view.can_follow_up && self.service.is_some() {
+                        let followup = trimmed.to_owned();
+                        if from_capsule {
+                            self.view.is_blank = false;
+                            if self.view.label == "新对话" {
+                                self.view.label = summary_label(&followup);
+                            }
+                            self.view.question = Some(followup.clone());
+                            self.view.streaming = true;
+                            self.pending = Pending::Question;
+                            self.update_capsule(CapsulePhase::Thinking, &followup);
+                            spawn(async move {
+                                if !s.exiting.get() {
+                                    spawn_ask_for_active(s, s.prefs.get_untracked(), followup);
                                 }
-                                spawn(async move {
-                                    if s.exiting.get() {
-                                        return;
-                                    }
-                                    let next = s
-                                        .answer
-                                        .with(|c| c.command(s, AnswerAction::Send(followup)));
-                                    match next {
-                                        Ok(Some(Source::Text(Task::Ask, prompt))) => {
-                                            spawn_ask_for_active(s, s.prefs.get_untracked(), prompt);
-                                        }
-                                        Ok(Some(source)) => s.start(Page::Assistant, source),
-                                        Ok(None) => {}
-                                        Err(err) => {
-                                            s.answer.with(|c| {
-                                                c.view.error = Some(err);
-                                                c.update();
-                                            });
-                                        }
-                                    }
-                                });
-                            } else if from_capsule {
-                                self.close(s);
-                            } else {
-                                post(Command::Paste(text.clone()));
-                            }
+                            });
+                            return true;
                         }
-                        Err(e) => {
-                            if from_capsule {
-                                self.view.error = Some(e.clone());
-                                self.show(s, false, None);
-                            } else {
-                                self.view.error = Some(e.clone());
-                                self.update();
+                        spawn(async move {
+                            if s.exiting.get() {
+                                return;
                             }
-                        }
+                            let next = s
+                                .answer
+                                .with(|c| c.command(s, AnswerAction::Send(followup)));
+                            match next {
+                                Ok(Some(Source::Text(Task::Ask, prompt))) => {
+                                    spawn_ask_for_active(s, s.prefs.get_untracked(), prompt);
+                                }
+                                Ok(Some(source)) => s.start(Page::Assistant, source),
+                                Ok(None) => {}
+                                Err(err) => {
+                                    s.answer.with(|c| {
+                                        c.view.error = Some(err);
+                                        c.update();
+                                    });
+                                }
+                            }
+                        });
+                    } else if from_capsule {
+                        self.close(s);
+                    } else {
+                        post(Command::Paste(text.clone()));
                     }
-                } else if from_capsule {
-                    self.close(s);
                 }
-                return true;
+                Err(e) => {
+                    if from_capsule {
+                        self.view.error = Some(e.clone());
+                        self.show(s, false, None);
+                    } else {
+                        self.view.error = Some(e.clone());
+                        self.update();
+                    }
+                }
+            }
+        } else if from_capsule {
+            self.close(s);
+        }
+        true
+    }
+
+    fn complete_ask(
+        &mut self,
+        s: Studio,
+        result: &Result<String, String>,
+        cancelled: bool,
+    ) -> bool {
+        let pending = std::mem::take(&mut self.pending);
+        match pending {
+            Pending::None => false,
+            Pending::Discard => {
+                self.hide_capsule_if_active();
+                set_dock_add_hidden(false);
+                if self.mode == Mode::Closed {
+                    self.sync_dock();
+                }
+                true
             }
             Pending::Question | Pending::FollowUp => {
                 self.view.streaming = false;
@@ -2152,7 +2195,7 @@ impl Session {
                     }
                 }
                 if self.mode == Mode::Capsule {
-                    if cancelled && result.is_err() {
+                    if cancelled {
                         self.close(s);
                     } else {
                         self.show(s, false, None);
@@ -2160,7 +2203,7 @@ impl Session {
                 } else {
                     self.update();
                 }
-                return cancelled || result.is_ok() || pending == Pending::FollowUp;
+                cancelled || result.is_ok() || pending == Pending::FollowUp
             }
         }
     }
@@ -2169,8 +2212,8 @@ impl Session {
         if matches!(self.mode, Mode::Closed | Mode::Folded) {
             return Ok(None);
         }
-        let voice_busy = self.pending == Pending::Voice || self.inserting;
-        let busy = self.active() || self.inserting;
+        let voice_busy = self.voice_recording || self.inserting;
+        let busy = self.active() || self.voice_recording || self.inserting;
         match action {
             Close => self.close(s),
             Focused(focus) => {
@@ -2178,6 +2221,8 @@ impl Session {
                 self.focused = focus;
                 if lost
                     && !self.inserting
+                    && !self.voice_recording
+                    && self.view.pending_permission.is_none()
                     && !self.view.pinned
                     && !foreground_is_screen_capture()
                 {
@@ -2313,7 +2358,7 @@ impl Session {
                 self.blank(s);
                 self.show(s, false, None);
             }
-            Send(text) if matches!(self.pending, Pending::Question | Pending::FollowUp) => {
+            Send(text) if !voice_busy && matches!(self.pending, Pending::Question | Pending::FollowUp) => {
                 let was_edit = self.edit_mode;
                 self.edit_mode = false;
                 if let Err(err) = self.sync_service(s) {
@@ -2360,7 +2405,10 @@ impl Session {
                 return self.request(s, None).map(Some);
             }
             StartVoice
-                if !busy
+                if !self.voice_recording
+                    && !self.voice_discard
+                    && !self.inserting
+                    && !(self.active() && self.ask_cancel.is_none())
                     && !s.audio_busy_untracked()
                     && self.view.can_follow_up =>
             {
@@ -2369,7 +2417,8 @@ impl Session {
                     .map_err(|e| e.to_string())?;
                 self.stop_speech();
                 self.update();
-                self.pending = Pending::Voice;
+                self.voice_recording = true;
+                self.voice_discard = false;
                 self.voice_hotkey = false;
                 post(Command::Voice {
                     active: true,
@@ -2379,7 +2428,7 @@ impl Session {
                 return Ok(Some(Source::Live));
             }
             StopVoice | CancelVoice
-                if self.pending == Pending::Voice
+                if self.voice_recording
                     || self.capsule_recording_voice(s)
                     || (matches!(action, CancelVoice)
                         && self.mode == Mode::Capsule
@@ -2395,9 +2444,11 @@ impl Session {
                         self.hide_capsule_if_active();
                         self.sync_dock();
                     } else {
-                        if self.pending == Pending::Voice {
-                            self.pending = Pending::Discard;
+                        if self.voice_recording {
+                            self.voice_recording = false;
+                            self.voice_discard = true;
                         }
+                        self.voice_hotkey = false;
                         if self.mode == Mode::Capsule {
                             self.hide_capsule_if_active();
                             self.sync_dock();
@@ -2541,7 +2592,9 @@ impl Session {
             ToggleTts if !busy => self.speak(s)?,
             ToggleTts => return Err("请先结束当前任务。".into()),
             ToggleWeb => {
-                self.sync_service(s)?;
+                if !self.active() {
+                    self.sync_service(s)?;
+                }
                 if !self.view.web_supported {
                     return Err("当前模型不支持联网检索。".into());
                 }
@@ -2549,7 +2602,9 @@ impl Session {
                 self.update();
             }
             ToggleScreen => {
-                self.sync_service(s)?;
+                if !self.active() {
+                    self.sync_service(s)?;
+                }
                 if !self.view.vision_supported {
                     return Err("当前模型不支持看屏视觉理解。".into());
                 }
@@ -2650,15 +2705,14 @@ impl Session {
         Ok(None)
     }
     pub fn pending_voice(&self) -> bool {
-        self.pending == Pending::Voice || self.mode == Mode::Capsule
+        self.voice_recording || self.mode == Mode::Capsule
     }
 
     pub fn cancel_voice_capsule(&mut self, s: Studio) {
-        let was_voice = self.pending == Pending::Voice;
+        let was_voice = self.voice_recording;
         let was_capsule = self.mode == Mode::Capsule;
-        if was_voice {
-            self.pending = Pending::None;
-        }
+        self.voice_recording = false;
+        self.voice_discard = false;
         self.voice_hotkey = false;
         self.hide_capsule_if_active();
         if was_voice && !was_capsule {
@@ -2790,6 +2844,7 @@ impl Session {
                                     s.answer.with(|c| {
                                         if c.view.session_id == sid
                                             && c.mode == Mode::Capsule
+                                            && !c.voice_recording
                                             && c.pending == Pending::None
                                         {
                                             c.close(s);
@@ -2805,7 +2860,8 @@ impl Session {
                         return;
                     }
                     self.blank_with_targets(s, None, None, None, None, String::new(), Vec::new(), false);
-                    self.pending = Pending::Voice;
+                    self.voice_recording = true;
+                    self.voice_discard = false;
                     self.voice_hotkey = false;
                     self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
                     // 后台异步捕获原前台窗口与输入框身份，不阻塞胶囊原位变身和开麦录音。
@@ -3009,7 +3065,7 @@ impl Session {
                 }
                 Event::Complete(result) => {
                     self.ask_cancel = None;
-                    let _ = self.complete(s, &result, cancelled);
+                    let _ = self.complete_ask(s, &result, cancelled);
                 }
                 _ => {}
             }
@@ -3228,6 +3284,8 @@ pub(crate) fn spawn_ask_for_active(
         c.next_request_id = c.next_request_id.wrapping_add(1).max(1);
         let req_id = c.next_request_id;
         c.active_request_id = req_id;
+        // 每次发起新问答都替换全新审批槽，防止旧轮次退出时 ClearSlot::drop 清空新轮次通道。
+        c.acp_permission_tx = std::sync::Arc::new(std::sync::Mutex::new(None));
         let runtime = c.build_ask_runtime(&job_settings);
         c.precaptured_screen = None;
         c.precaptured_screen_text = None;
@@ -4094,5 +4152,35 @@ mod tests {
             panic!("expected UpdateCapsule");
         };
         assert_eq!(think, "Capturing active window");
+    }
+
+    #[test]
+    fn hotkey_follows_up_allows_concurrent_streaming_and_blocks_duplicate_voice() {
+        let mut session = Session {
+            mode: Mode::Open,
+            focused: true,
+            pending: Pending::Question,
+            ask_cancel: Some(std::sync::Arc::new(crate::cancellation::CancellationFlag::new(
+                false,
+            ))),
+            ..Default::default()
+        };
+        session.view.can_follow_up = true;
+        // 独立并发流式问答期间允许触发语音插话追问。
+        assert!(session.hotkey_follows_up());
+
+        // 正在语音录制或待丢弃时禁止重复触发。
+        session.voice_recording = true;
+        assert!(!session.hotkey_follows_up());
+        session.voice_recording = false;
+        session.voice_discard = true;
+        assert!(!session.hotkey_follows_up());
+
+        // 每轮新请求替换独立 acp_permission_tx Arc，旧槽置空不影响新槽。
+        let old_slot = session.acp_permission_tx.clone();
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        session.acp_permission_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+        *old_slot.lock().unwrap() = None;
+        assert!(session.acp_permission_tx.lock().unwrap().is_some());
     }
 }

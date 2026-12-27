@@ -479,8 +479,9 @@ fn execution_mode(s: Studio) -> View {
                             .when(has_missing, |v| {
                                 v.child(
                                     action("前往本地模型", move || {
-                                        s.page.set(Page::Models);
-                                        s.tab.set(1);
+                                        if s.try_go(Page::Models) {
+                                            s.tab.set(1);
+                                        }
                                     })
                                     .px(px(6.))
                                     .h(px(24.))
@@ -1356,7 +1357,11 @@ pub fn model_folder(s: Studio) -> View {
                 })),
         )
         .child(line(
-            "下载的模型保存在测试版中，优先于此目录。本地翻译和纪要需要对应的 SayIt Polish 本地模型。",
+            if crate::identity::IS_BETA {
+                "下载的模型保存在测试版中，优先于此目录。本地翻译和纪要需要对应的 SayIt Polish 本地模型。"
+            } else {
+                "下载的模型保存在应用数据目录中，优先于此目录。本地翻译和纪要需要对应的 SayIt Polish 本地模型。"
+            },
             12.,
             t.muted,
         ))

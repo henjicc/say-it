@@ -17,11 +17,11 @@ use windows::{
                 CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
                 IUIAutomationTextEditPattern, IUIAutomationTextPattern, IUIAutomationTextPattern2,
                 IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_Start,
-                TextUnit_Character, UIA_ButtonControlTypeId,
+                TextUnit_Character, TreeScope_Descendants, UIA_ButtonControlTypeId,
                 UIA_CheckBoxControlTypeId, UIA_CONTROLTYPE_ID, UIA_DataItemControlTypeId,
                 UIA_EditControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
-                UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-                UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId,
+                UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsOffscreenPropertyId,
+                UIA_IsPasswordPropertyId, UIA_IsReadOnlyAttributeId, UIA_ListControlTypeId,
                 UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
                 UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
                 UIA_ScrollBarControlTypeId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
@@ -34,8 +34,8 @@ use windows::{
             WindowsAndMessaging::{
                 GUI_CARETBLINKING, GUITHREADINFO, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow as WinGetForegroundWindow,
                 GetGUIThreadInfo as WinGetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect,
-                GetWindowThreadProcessId as WinGetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-                IsWindow, SetForegroundWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                GetWindowThreadProcessId as WinGetWindowThreadProcessId, IsChild, IsHungAppWindow,
+                IsIconic, IsWindow, SetForegroundWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
             },
         },
     },
@@ -387,6 +387,20 @@ fn probe_target_uia(
             .CurrentProcessId()
             .map_err(|_| "无法确认焦点控件进程")?;
         if !focused_process_matches(target, process_id) {
+            if WinGetForegroundWindow() == HWND(target.window as *mut _)
+                && focused
+                    .CurrentIsPassword()
+                    .map_err(|_| "无法检查焦点控件是否受保护")?
+                    .as_bool()
+            {
+                return Ok((
+                    TargetInjectionCheck {
+                        is_sensitive: true,
+                        editable: Some(false),
+                    },
+                    None,
+                ));
+            }
             return Ok((
                 TargetInjectionCheck {
                     is_sensitive: false,
@@ -1382,7 +1396,9 @@ fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation:
         }
         std::thread::sleep(Duration::from_millis(12));
     }
-    let captured = changed.then(read_clip_text).flatten();
+    let cancelled = cancel.load(Ordering::Acquire);
+    let changed = changed || unsafe { GetClipboardSequenceNumber() } != seq_before;
+    let captured = (!cancelled && changed).then(read_clip_text).flatten();
     if changed
         && let Err(err) = crate::windows_native::restore_clipboard_snapshot(backup)
     {
@@ -2533,10 +2549,31 @@ pub fn run(
         if !allow_scene || raw_for_ref.trim().is_empty() {
             return candidate;
         }
-        let entries = ref_entries
+        let entries: Vec<crate::context::dynamic::DynamicEntry> = ref_entries
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|mut entry| {
+                if !job.settings.allow_unredacted {
+                    match &mut entry.kind {
+                        crate::context::dynamic::DynamicKind::Pointer { text, .. }
+                        | crate::context::dynamic::DynamicKind::Selection { text } => {
+                            *text =
+                                crate::context::sanitize_ask_screen_text(&job.settings, text)?;
+                        }
+                        crate::context::dynamic::DynamicKind::Window { lines, .. } => {
+                            for line in lines.iter_mut() {
+                                *line =
+                                    crate::context::sanitize_ask_screen_text(&job.settings, line)
+                                        .unwrap_or_default();
+                            }
+                        }
+                    }
+                }
+                Some(entry)
+            })
+            .collect();
         let spoken = spoken_timeline
             .lock()
             .map(|g| g.clone())
@@ -2763,10 +2800,10 @@ pub fn run(
             // 仅校验窗口存活、前台仍为目标窗口且非敏感框，避免微信/Electron 无 UIA ValuePattern 导致必败。
             std::thread::sleep(Duration::from_millis(100));
             let submit = !target_is_sensitive && valid_window();
-            if !submit && track {
-                remember(job, target, anchor, delivered)?;
-            }
             if !submit || target.deliver(job, &return_events()).is_err() {
+                if track {
+                    remember(job, target, anchor, delivered)?;
+                }
                 let _ = job.tx.send(Event::AutoEnterFailed);
                 job.tx
                     .send(Event::Notice("未自动回车，请检查输入框后手动发送。".into()))
@@ -3768,11 +3805,12 @@ pub fn trigger_assistant(s: Studio, tab: usize, captured_target: Option<Target>)
         return;
     }
     if let Some(target) = captured_target.or_else(Target::foreground) {
-        if target.is_own_process()
-            && s.page.get_untracked() == Page::Assistant
-            && s.modal.get_untracked().is_none()
-        {
-            s.voice_input(tab);
+        if target.is_own_process() {
+            if s.page.get_untracked() == Page::Assistant
+                && s.modal.get_untracked().is_none()
+            {
+                s.voice_input(tab);
+            }
             return;
         }
         if !s.external_ready(tab) {
@@ -3782,7 +3820,9 @@ pub fn trigger_assistant(s: Studio, tab: usize, captured_target: Option<Target>)
         }
         start_external(s, target, Origin::Assistant(tab))
     } else if local_window() {
-        s.voice_input(tab)
+        if s.page.get_untracked() == Page::Assistant && s.modal.get_untracked().is_none() {
+            s.voice_input(tab);
+        }
     }
 }
 
@@ -3808,31 +3848,68 @@ pub(crate) fn focused_target_is_password(hwnd: isize) -> Result<bool, String> {
         .map_err(|e| format!("无法读取焦点控件用于密码检查：{e}"))?;
     let pid = unsafe { focused.CurrentProcessId() }
         .map_err(|e| format!("无法确认焦点控件进程：{e}"))?;
-    if focused_process_matches(target, pid) {
+    if focused_process_matches(target, pid) || unsafe { WinGetForegroundWindow() } == win {
         return unsafe { focused.CurrentIsPassword() }
             .map(|v| v.as_bool())
             .map_err(|e| format!("无法检查焦点控件是否受保护：{e}"));
     }
-    // 目标窗口当前未持有全局焦点（例如调试窗关闭延迟直接抓拍后台窗口）：
-    // 仅检查其线程内实际焦点句柄（或退回窗口根元素本身），避免扫描网页整棵子树将未聚焦的隐藏密码框误判为整窗受保护。
+    // 目标窗口当前未持有全局焦点（例如说吧浮窗在前台）：
+    // 先检查其线程独立子焦点控件，再用短路 FindFirst(IsPassword=true && IsOffscreen=false)
+    // 核验窗口内不存在可见密码框；命中任意可见密码框或 UIA 报错一律 fail-closed。
     if thread_id != 0 {
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        if unsafe { WinGetGUIThreadInfo(thread_id, &mut gui).is_ok() } && !gui.hwndFocus.0.is_null() {
+        if unsafe { WinGetGUIThreadInfo(thread_id, &mut gui).is_ok() }
+            && !gui.hwndFocus.0.is_null()
+            && gui.hwndFocus != win
+        {
             let focus_el = unsafe { uia.ElementFromHandle(gui.hwndFocus) }
                 .map_err(|e| format!("无法读取目标窗口焦点控件用于密码检查：{e}"))?;
-            return unsafe { focus_el.CurrentIsPassword() }
-                .map(|v| v.as_bool())
-                .map_err(|e| format!("无法检查目标窗口焦点控件是否受保护：{e}"));
+            let child_belongs = unsafe { IsChild(win, gui.hwndFocus).as_bool() };
+            let child_pid = unsafe { focus_el.CurrentProcessId() }
+                .map_err(|e| format!("无法确认目标窗口焦点控件进程：{e}"))?;
+            if !child_belongs && child_pid as u32 != target_pid {
+                return Err("目标窗口焦点归属异常，已拒绝读取".into());
+            }
+            if unsafe { focus_el.CurrentIsPassword() }
+                .map_err(|e| format!("无法检查目标窗口焦点控件是否受保护：{e}"))?
+                .as_bool()
+            {
+                return Ok(true);
+            }
         }
     }
     let root = unsafe { uia.ElementFromHandle(win) }
         .map_err(|e| format!("无法读取目标窗口用于密码框检查：{e}"))?;
-    unsafe { root.CurrentIsPassword() }
-        .map(|v| v.as_bool())
-        .map_err(|e| format!("无法检查目标窗口密码属性：{e}"))
+    if unsafe { root.CurrentIsPassword() }
+        .map_err(|e| format!("无法检查目标窗口密码属性：{e}"))?
+        .as_bool()
+    {
+        return Ok(true);
+    }
+    let is_password = unsafe {
+        uia.CreatePropertyCondition(
+            UIA_IsPasswordPropertyId,
+            &windows::core::VARIANT::from(true),
+        )
+    }
+    .map_err(|e| format!("无法构建密码框检查条件：{e}"))?;
+    let not_offscreen = unsafe {
+        uia.CreatePropertyCondition(
+            UIA_IsOffscreenPropertyId,
+            &windows::core::VARIANT::from(false),
+        )
+    }
+    .map_err(|e| format!("无法构建可见性检查条件：{e}"))?;
+    let cond = unsafe { uia.CreateAndCondition(&is_password, &not_offscreen) }
+        .map_err(|e| format!("无法组合密码框检查条件：{e}"))?;
+    match unsafe { root.FindFirst(TreeScope_Descendants, &cond) } {
+        Ok(_password_elem) => Ok(true),
+        Err(err) if err.code().0 == 0 => Ok(false),
+        Err(err) => Err(format!("无法遍历目标窗口检查可见密码框：{err}")),
+    }
 }
 
 #[cfg(windows)]
@@ -3929,6 +4006,8 @@ fn trigger_with_profile(s: Studio, target: Option<Target>, profile_id: Option<St
     // 正在主窗口「试说区」内试说时走内嵌试说流；主窗口内其余输入框（含各类弹窗）走统一前台注入流；
     // 前台无窗口焦点（桌面/任务栏等）时同样允许开始听写，结束后降级写剪贴板并提示「已复制，请粘贴」。
     let use_inline_trial = target.is_some_and(Target::is_own_process)
+        && s.page.get_untracked() == Page::Dictation
+        && s.layout.get_untracked() != crate::application::Layout::Pro
         && s.trying.get_untracked()
         && s.modal.get_untracked().is_none();
     if use_inline_trial {

@@ -91,8 +91,32 @@ const PRESETS: [PresetSpec; 3] = [
     },
 ];
 
+fn pending_online_notice_for_new_profile(
+    p: &Preferences,
+    profile: &Profile,
+) -> Option<crate::context_panel::PendingScreenNotice> {
+    if profile.screen_context != Some(true)
+        || matches!(p.read_context, crate::context::Permission::Online(_))
+        || p.context_online_notice_dismissed
+    {
+        return None;
+    }
+    let online_label = match profile.llm_route.as_deref() {
+        Some(r) if is_local_polish_route(r) => None,
+        Some(r) => p.services.iter().find(|svc| svc.id == r).map(|svc| svc.title()),
+        None => p.dictation_service().map(|svc| svc.title()),
+    }?;
+    Some(crate::context_panel::PendingScreenNotice::ProfileOnlineSwitch {
+        profile_id: profile.id.clone(),
+        route_value: profile.llm_route.clone(),
+        model_label: online_label,
+        target_context: Some(Some(true)),
+    })
+}
+
 fn add_profile(s: Studio, mut profile: Profile, editing: Option<Signal<Option<String>>>) {
     let mut created_id = None;
+    let mut pending_notice = None;
     s.prefs.update(|p| {
         if p.profiles.len() >= MAX_DICTATION_PROFILES {
             s.message
@@ -105,12 +129,22 @@ fn add_profile(s: Studio, mut profile: Profile, editing: Option<Signal<Option<St
         if profile.name.trim().is_empty() {
             profile.name = format!("听写方案 {}", p.profiles.len() + 1);
         }
+        if !s.preview
+            && let Some(notice) = pending_online_notice_for_new_profile(p, &profile)
+        {
+            // 未获全局在线读屏授权前先暂缓开启读屏，由统一隐私弹窗确认后再写入 `Some(true)`。
+            profile.screen_context = None;
+            pending_notice = Some(notice);
+        }
         created_id = Some(profile.id.clone());
         p.profiles.push(profile);
         p.upgrade_profiles();
     });
     if let (Some(id), Some(ed)) = (created_id, editing) {
         ed.set(Some(id));
+    }
+    if let Some(notice) = pending_notice {
+        crate::context_panel::request_online_switch_notice(s, notice);
     }
 }
 
@@ -165,17 +199,34 @@ fn is_local_polish_route(route: &str) -> bool {
             .is_some_and(|e| e.kind() == crate::packs::ExtraPackKind::Polish)
 }
 
-fn asr_label(p: &Preferences, key: Option<&str>) -> String {
+fn asr_label(p: &Preferences, installed: engine::Models, key: Option<&str>) -> String {
     let Some(raw) = key.filter(|s| !s.trim().is_empty()) else {
         return "跟随全局识别模型".into();
     };
     if let Some(local) = SpeechModel::from_key(raw) {
-        return local.title(Recognition::Dictation).into();
+        let pack = crate::packs::Pack::Speech(local);
+        let available = p.execution != ExecutionMode::Cloud
+            && pack.status(installed) == crate::engine::Model::Current
+            && pack.mode(p) != crate::application::LocalModelMode::Off;
+        let title = local.title(Recognition::Dictation);
+        return if available {
+            title.into()
+        } else {
+            format!("{title}（不可用）")
+        };
     }
     if let Some(extra) = crate::packs::find_installed_extra_pack(raw)
         && extra.kind() == crate::packs::ExtraPackKind::Asr
     {
-        return extra.display_name();
+        let available = p.execution != ExecutionMode::Cloud
+            && extra.mode(p) != crate::application::LocalModelMode::Off
+            && extra.supports_scene(Recognition::Dictation);
+        let name = extra.display_name();
+        return if available {
+            name
+        } else {
+            format!("{name}（不可用）")
+        };
     }
     if let Some(m) = engine::cloud::models().find(|m| m.id == raw) {
         let available = if engine::cloud::is_apple_speech_id(&m.id) {
@@ -209,31 +260,52 @@ fn asr_label(p: &Preferences, key: Option<&str>) -> String {
     format!("{raw}（不可用）")
 }
 
-fn llm_label(p: &Preferences, key: Option<&str>) -> String {
+fn llm_label(p: &Preferences, installed: engine::Models, key: Option<&str>) -> String {
     let Some(raw) = key.filter(|s| !s.trim().is_empty()) else {
         return "跟随全局智能模型".into();
     };
     if let Some(local) = Polish::from_key(raw) {
-        return local.label().into();
+        let pack = crate::packs::Pack::Text(local);
+        let available = p.execution != ExecutionMode::Cloud
+            && installed.local(local) == crate::engine::Model::Current
+            && pack.mode(p) != crate::application::LocalModelMode::Off;
+        let label = local.label();
+        return if available {
+            label.into()
+        } else {
+            format!("{label}（不可用）")
+        };
     }
     if let Some(extra) = crate::packs::find_installed_extra_pack(raw)
         && extra.kind() == crate::packs::ExtraPackKind::Polish
     {
-        return extra.display_name();
+        let available = p.execution != ExecutionMode::Cloud
+            && installed.text_engine
+            && extra.mode(p) != crate::application::LocalModelMode::Off;
+        let name = extra.display_name();
+        return if available {
+            name
+        } else {
+            format!("{name}（不可用）")
+        };
     }
     if let Some(svc) = p.services.iter().find(|s| s.id == raw) {
-        return svc.title();
+        return if p.execution != ExecutionMode::Local {
+            svc.title()
+        } else {
+            format!("{}（不可用）", svc.title())
+        };
     }
     format!("{raw}（不可用）")
 }
 
-fn summarize(prefs: &Preferences, p: &Profile) -> String {
+fn summarize(prefs: &Preferences, installed: engine::Models, p: &Profile) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(asr) = p.asr_model.as_deref() {
-        parts.push(asr_label(prefs, Some(asr)));
+        parts.push(asr_label(prefs, installed, Some(asr)));
     }
     if let Some(llm) = p.llm_route.as_deref() {
-        parts.push(llm_label(prefs, Some(llm)));
+        parts.push(llm_label(prefs, installed, Some(llm)));
     }
     match p.screen_context {
         Some(true) => parts.push("开读屏".into()),
@@ -1901,7 +1973,8 @@ fn profile_item(
                         let Some(prof) = read_profile() else {
                             return view().into_element();
                         };
-                        let summary_text = s.prefs.with(|p| summarize(p, &prof));
+                        let installed = s.installed.get();
+                        let summary_text = s.prefs.with(|p| summarize(p, installed, &prof));
                         let key_lbl = crate::shortcuts::format_key(&prof.shortcut_key);
                         let mode_lbl = if prof.shortcut_hold {
                             "长按"
@@ -2463,7 +2536,10 @@ fn profile_item(
                                             move || {
                                                 let cur =
                                                     read_profile().and_then(|p| p.asr_model);
-                                                s.prefs.with(|p| asr_label(p, cur.as_deref()))
+                                                let installed = s.installed.get();
+                                                s.prefs.with(|p| {
+                                                    asr_label(p, installed, cur.as_deref())
+                                                })
                                             },
                                             move || {
                                                 let cur =
@@ -2509,6 +2585,7 @@ fn profile_item(
                                                         }
                                                         for extra in crate::packs::installed_extra_packs() {
                                                             if extra.kind() != crate::packs::ExtraPackKind::Asr
+                                                                || !extra.supports_scene(Recognition::Dictation)
                                                                 || extra.mode(p)
                                                                     == crate::application::LocalModelMode::Off
                                                             {
@@ -2676,7 +2753,10 @@ fn profile_item(
                                             move || {
                                                 let cur =
                                                     read_profile().and_then(|p| p.llm_route);
-                                                s.prefs.with(|p| llm_label(p, cur.as_deref()))
+                                                let installed = s.installed.get();
+                                                s.prefs.with(|p| {
+                                                    llm_label(p, installed, cur.as_deref())
+                                                })
                                             },
                                             move || {
                                                 let cur =
@@ -2702,7 +2782,7 @@ fn profile_item(
                                                         for tier in Polish::ALL {
                                                             let pack = crate::packs::Pack::Text(tier);
                                                             if installed.local(tier)
-                                                                == crate::engine::Model::Missing
+                                                                != crate::engine::Model::Current
                                                                 || pack.mode(p)
                                                                     == crate::application::LocalModelMode::Off
                                                             {
@@ -2721,7 +2801,9 @@ fn profile_item(
                                                             });
                                                         }
                                                         for extra in crate::packs::installed_extra_packs() {
-                                                            if extra.kind() != crate::packs::ExtraPackKind::Polish
+                                                            if !installed.text_engine
+                                                                || extra.kind()
+                                                                    != crate::packs::ExtraPackKind::Polish
                                                                 || extra.mode(p)
                                                                     == crate::application::LocalModelMode::Off
                                                             {
@@ -3397,4 +3479,102 @@ pub fn delete_dialog(s: Studio) -> View {
                 )
                 .child(cancel_primary_button("取消", !s.preview, close).h(px(26.))),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::{LocalModelMode, Service};
+    use crate::context::Permission;
+    use crate::engine::{Model, Models};
+
+    fn make_service(id: &str) -> Service {
+        Service {
+            id: id.into(),
+            provider_id: Some("deepseek".into()),
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            model: "deepseek-chat".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn asr_and_llm_labels_mark_unavailable_for_mode_install_and_off_states() {
+        let mut p = Preferences::default();
+        p.execution = ExecutionMode::Custom;
+        p.services.push(make_service("svc-1"));
+
+        let mut installed = Models {
+            speech: [false; SpeechModel::ALL.len()],
+            punctuation: false,
+            polish: [Model::Missing; 3],
+            text_engine: true,
+        };
+        installed.speech[SpeechModel::SenseVoice as usize] = true;
+        installed.polish[Polish::Balanced as usize] = Model::Current;
+
+        assert_eq!(
+            asr_label(&p, installed, Some(SpeechModel::SenseVoice.key())),
+            SpeechModel::SenseVoice.title(Recognition::Dictation)
+        );
+        assert_eq!(
+            llm_label(&p, installed, Some(Polish::Balanced.key())),
+            Polish::Balanced.label()
+        );
+        assert_eq!(llm_label(&p, installed, Some("svc-1")), p.services[0].title());
+
+        // 切到纯云端后本地 ASR / LLM 标为不可用
+        p.execution = ExecutionMode::Cloud;
+        assert!(asr_label(&p, installed, Some(SpeechModel::SenseVoice.key())).ends_with("（不可用）"));
+        assert!(llm_label(&p, installed, Some(Polish::Balanced.key())).ends_with("（不可用）"));
+
+        // 切回自定义但设为停用或模型损坏/未安装时标为不可用
+        p.execution = ExecutionMode::Custom;
+        p.local_model_modes.insert(
+            crate::packs::Pack::Speech(SpeechModel::SenseVoice)
+                .manifest()
+                .id
+                .clone(),
+            LocalModelMode::Off,
+        );
+        assert!(asr_label(&p, installed, Some(SpeechModel::SenseVoice.key())).ends_with("（不可用）"));
+        installed.polish[Polish::Balanced as usize] = Model::Legacy;
+        assert!(llm_label(&p, installed, Some(Polish::Balanced.key())).ends_with("（不可用）"));
+
+        // 纯本地模式下在线服务标为不可用
+        p.execution = ExecutionMode::Local;
+        assert!(llm_label(&p, installed, Some("svc-1")).ends_with("（不可用）"));
+    }
+
+    #[test]
+    fn preset_with_screen_context_requires_online_notice_until_authorized() {
+        let mut p = Preferences::default();
+        p.execution = ExecutionMode::Cloud;
+        let svc = make_service("svc-online");
+        p.services.push(svc.clone());
+        p.selection
+            .routes
+            .insert(crate::services::DICTATION_POLISH.into(), svc.id.clone());
+
+        let mut formal = Profile::preset_formal_writing();
+        formal.id = "formal-1".into();
+
+        // 在线模式且未获全局在线读屏授权时必须弹出隐私确认
+        let pending = pending_online_notice_for_new_profile(&p, &formal);
+        assert!(matches!(
+            pending,
+            Some(crate::context_panel::PendingScreenNotice::ProfileOnlineSwitch {
+                profile_id,
+                target_context: Some(Some(true)),
+                ..
+            }) if profile_id == "formal-1"
+        ));
+
+        // 全局已授权在线读屏或已勾选不再提醒时不再拦截
+        p.read_context = Permission::Online(svc);
+        assert!(pending_online_notice_for_new_profile(&p, &formal).is_none());
+        p.read_context = Permission::Off;
+        p.context_online_notice_dismissed = true;
+        assert!(pending_online_notice_for_new_profile(&p, &formal).is_none());
+    }
 }

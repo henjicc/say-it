@@ -12,8 +12,8 @@ pub(crate) struct Evidence {
 }
 impl Evidence {
     #[cfg(test)]
-    pub(super) fn collect(records: &[Record]) -> Self {
-        Self::collect_from(records, &[], 3650)
+    pub(super) fn collect(records: &[Record], learned: &[LearnedRule]) -> Self {
+        Self::collect_from(records, learned, 3650)
     }
     pub(super) fn collect_from(
         records: &[Record],
@@ -24,10 +24,9 @@ impl Evidence {
         let mut result = Self::default();
         let mut seen_records = std::collections::HashSet::new();
         let mut counted_entries = std::collections::HashSet::new();
-        for rule in learned
-            .iter()
-            .filter(|r| r.active && (r.effective_ts() <= 0 || r.effective_ts() >= cutoff))
-        {
+        for rule in learned.iter().filter(|r| {
+            r.active && !r.candidate && (r.effective_ts() <= 0 || r.effective_ts() >= cutoff)
+        }) {
             let start = result.samples;
             for pair in &rule.pairs {
                 if has_sensitive_content(&pair.0) || has_sensitive_content(&pair.1) {
@@ -52,34 +51,16 @@ impl Evidence {
                 }
             }
         }
+        // 词对证据仅从 learned 读取；records 仅补充非词对的风格/标点改写样本，防止停用规则复活与双重计数。
         for item in records.iter().filter(|e| {
             !seen_records.contains(&e.id)
                 && e.learning == Learning::Active
+                && e.pairs.is_empty()
                 && e.is_learnable_kind()
                 && e.status == "已完成"
                 && (e.created_at <= 0 || e.created_at >= cutoff)
         }) {
-            let start = result.samples;
-            if !item.pairs.is_empty() {
-                for pair in &item.pairs {
-                    if has_sensitive_content(&pair.0) || has_sensitive_content(&pair.1) {
-                        continue;
-                    }
-                    result.samples += 1;
-                    if result.pairs.len() < MAX_SUMMARY_SAMPLES {
-                        result.pairs.push((
-                            pair.0.clone(),
-                            pair.1.clone(),
-                            item.app_name.clone(),
-                            if item.correction_kind.is_empty() {
-                                "lexical".into()
-                            } else {
-                                item.correction_kind.clone()
-                            },
-                        ))
-                    }
-                }
-            } else if !item.original.is_empty()
+            if !item.original.is_empty()
                 && item.original != item.text
                 && !has_sensitive_content(&item.original)
                 && !has_sensitive_content(&item.text)
@@ -97,8 +78,6 @@ impl Evidence {
                         },
                     ))
                 }
-            }
-            if result.samples > start {
                 counted_entries.insert((0, item.id));
             }
         }
@@ -416,7 +395,7 @@ pub(super) fn panel(s: Studio) -> View {
 
 #[cfg(windows)]
 pub(super) fn preview(s: Studio, mode: &str) {
-    let records = (0..5)
+    let records: Vec<Record> = (0..5)
         .map(|i| {
             let mut item = Record::new("语音输入", "已完成", format!("测试记录 {i}，明天开汇。"));
             item.pairs = vec![("汇".into(), "会".into()), ("侧试".into(), "测试".into())];
@@ -424,7 +403,19 @@ pub(super) fn preview(s: Studio, mode: &str) {
             item
         })
         .collect();
+    let learned: Vec<LearnedRule> = records
+        .iter()
+        .map(|rec| LearnedRule {
+            id: uuid::Uuid::new_v4(),
+            record_id: Some(rec.id),
+            pairs: rec.pairs.clone(),
+            active: true,
+            candidate: false,
+            ..Default::default()
+        })
+        .collect();
     s.history.items.set(records);
+    s.history.learned.set(learned);
     if mode == "draft" {
         s.history
             .profile
@@ -438,35 +429,90 @@ mod tests {
     use super::*;
     #[test]
     fn only_confirmed_local_edits_reach_the_summary_prompt() {
-        let mut item = Record::new("语音输入", "已完成", "不应发送完整原文".into());
-        item.pairs = vec![
-            ("甲".into(), "乙".into()),
-            ("丙".into(), "丁".into()),
-            ("示例".into(), "https://example.org".into()),
-        ];
-        item.learning = Learning::Active;
-        let mut records: Vec<Record> = (0..5)
-            .map(|_| {
-                let mut r = item.clone();
-                r.id = uuid::Uuid::new_v4();
-                r
-            })
-            .collect();
-        records[0].learning = Learning::Pending;
-        assert!(Evidence::collect(&records).prompt().is_err());
-        records[0].learning = Learning::Active;
-        let prompt = Evidence::collect(&records).prompt().unwrap();
+        let mut records: Vec<Record> = Vec::new();
+        let mut learned: Vec<LearnedRule> = Vec::new();
+        for _ in 0..5 {
+            let mut r = Record::new("语音输入", "已完成", "不应发送完整原文".into());
+            r.pairs = vec![
+                ("甲".into(), "乙".into()),
+                ("丙".into(), "丁".into()),
+                ("示例".into(), "https://example.org".into()),
+            ];
+            r.learning = Learning::Active;
+            learned.push(LearnedRule {
+                id: uuid::Uuid::new_v4(),
+                record_id: Some(r.id),
+                pairs: r.pairs.clone(),
+                active: true,
+                candidate: false,
+                ..Default::default()
+            });
+            records.push(r);
+        }
+        learned[0].active = false;
+        assert!(Evidence::collect(&records, &learned).prompt().is_err());
+        learned[0].active = true;
+        let prompt = Evidence::collect(&records, &learned).prompt().unwrap();
         assert!(
             prompt.contains("甲")
                 && !prompt.contains("完整原文")
                 && !prompt.contains("example.org")
         );
-        let base = records[0].clone();
-        records.extend((0..20).map(|_| {
-            let mut r = base.clone();
-            r.id = uuid::Uuid::new_v4();
-            r
-        }));
-        assert_eq!(Evidence::collect(&records).pairs.len(), 30)
+        for _ in 0..20 {
+            let rid = uuid::Uuid::new_v4();
+            learned.push(LearnedRule {
+                id: uuid::Uuid::new_v4(),
+                record_id: Some(rid),
+                pairs: vec![("甲".into(), "乙".into()), ("丙".into(), "丁".into())],
+                active: true,
+                candidate: false,
+                ..Default::default()
+            });
+        }
+        assert_eq!(Evidence::collect(&records, &learned).pairs.len(), 30)
+    }
+
+    #[test]
+    fn disabled_learned_rules_do_not_resurrect_and_migrated_rules_do_not_double_count() {
+        let mut rec = Record::new("语音输入", "已完成", "明天开会".into());
+        rec.original = "明天开汇".into();
+        rec.pairs = vec![("开汇".into(), "开会".into())];
+        rec.learning = Learning::Active;
+
+        // 已停用规则即使原记录仍是 Learning::Active + pairs，也不得复活进入证据
+        let disabled_rule = LearnedRule {
+            id: uuid::Uuid::new_v4(),
+            record_id: None,
+            pairs: vec![("开汇".into(), "开会".into())],
+            active: false,
+            candidate: false,
+            ..Default::default()
+        };
+        let ev_disabled = Evidence::collect(&[rec.clone()], &[disabled_rule]);
+        assert_eq!(ev_disabled.samples, 0);
+        assert_eq!(ev_disabled.entries, 0);
+
+        // 从正式版迁移来的规则（record_id == None）与带 pairs 的记录共存时，只计数一次，不双重计数
+        let migrated_rule = LearnedRule {
+            id: uuid::Uuid::new_v4(),
+            record_id: None,
+            pairs: vec![("开汇".into(), "开会".into())],
+            active: true,
+            candidate: false,
+            ..Default::default()
+        };
+        let ev_migrated = Evidence::collect(&[rec], &[migrated_rule]);
+        assert_eq!(ev_migrated.samples, 1);
+        assert_eq!(ev_migrated.entries, 1);
+
+        // 非词对的风格/标点改写样本（pairs 为空且 original != text）仍正常采集
+        let mut style_rec = Record::new("语音输入", "已完成", "今天天气真好！".into());
+        style_rec.original = "今天天气真好".into();
+        style_rec.learning = Learning::Active;
+        style_rec.correction_kind = "punctuation".into();
+        let ev_style = Evidence::collect(&[style_rec], &[]);
+        assert_eq!(ev_style.samples, 1);
+        assert_eq!(ev_style.entries, 1);
+        assert_eq!(ev_style.pairs[0].3, "punctuation");
     }
 }

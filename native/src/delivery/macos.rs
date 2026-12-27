@@ -1112,7 +1112,9 @@ pub fn run(
         .then(|| macos_native::accessibility_context(target.process, 6000, false).ok())
         .flatten()
         .filter(|ax| !ax.secure);
-    let selection_truncated = initial_ax.as_ref().is_some_and(|ax| ax.truncated);
+    let selection_truncated = initial_ax
+        .as_ref()
+        .is_some_and(|ax| ax.selection_truncated);
     let selected_text = initial_ax
         .as_ref()
         .and_then(|ax| ax.selected_text.as_deref())
@@ -1285,29 +1287,32 @@ pub fn run(
                         {
                             let intentional = kind == PointerGesture::Circle;
                             if let Some((pointed, exact)) = probe_macos_pointer(st.x, st.y) {
-                                if let Ok(mut rl) = ref_log.lock()
-                                    && rl.len() < 16
-                                {
-                                    rl.push(DynamicEntry {
-                                        at_ms,
-                                        kind: DynamicKind::Pointer {
-                                            text: pointed.clone(),
-                                            exact,
-                                            intentional,
-                                        },
-                                    });
-                                }
-                                if intentional || pointed != last_pointer {
-                                    last_pointer = pointed.clone();
-                                    let label = if intentional {
-                                        format!("绕圈指向：{pointed}")
-                                    } else {
-                                        format!("鼠标指向：{pointed}")
-                                    };
-                                    if let Ok(mut guard) = log.lock()
-                                        && guard.len() < 16
+                                let clean_pt = pointed.trim().chars().take(200).collect::<String>();
+                                if !clean_pt.is_empty() {
+                                    if let Ok(mut rl) = ref_log.lock()
+                                        && rl.len() < 16
                                     {
-                                        guard.push((at_ms, "pointer", label, pointed));
+                                        rl.push(DynamicEntry {
+                                            at_ms,
+                                            kind: DynamicKind::Pointer {
+                                                text: clean_pt.clone(),
+                                                exact,
+                                                intentional,
+                                            },
+                                        });
+                                    }
+                                    if intentional || clean_pt != last_pointer {
+                                        last_pointer = clean_pt.clone();
+                                        let label = if intentional {
+                                            format!("绕圈指向：{clean_pt}")
+                                        } else {
+                                            format!("鼠标指向：{clean_pt}")
+                                        };
+                                        if let Ok(mut guard) = log.lock()
+                                            && guard.len() < 16
+                                        {
+                                            guard.push((at_ms, "pointer", label, clean_pt));
+                                        }
                                     }
                                 }
                             }
@@ -1520,10 +1525,31 @@ pub fn run(
         if !allow_scene || raw_for_ref.trim().is_empty() {
             return candidate;
         }
-        let entries = ref_entries
+        let entries: Vec<crate::context::dynamic::DynamicEntry> = ref_entries
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|mut entry| {
+                if !job.settings.allow_unredacted {
+                    match &mut entry.kind {
+                        crate::context::dynamic::DynamicKind::Pointer { text, .. }
+                        | crate::context::dynamic::DynamicKind::Selection { text } => {
+                            *text =
+                                crate::context::sanitize_ask_screen_text(&job.settings, text)?;
+                        }
+                        crate::context::dynamic::DynamicKind::Window { lines, .. } => {
+                            for line in lines.iter_mut() {
+                                *line =
+                                    crate::context::sanitize_ask_screen_text(&job.settings, line)
+                                        .unwrap_or_default();
+                            }
+                        }
+                    }
+                }
+                Some(entry)
+            })
+            .collect();
         let spoken = spoken_timeline
             .lock()
             .map(|g| g.clone())
@@ -1689,6 +1715,7 @@ pub fn run(
         .map_err(|e| e.to_string())?;
     crate::engine::play_end_cue(&job.settings);
     let observe_snapshot = (!own_window
+        && !no_target_window
         && !snippet_matched
         && !auto_enter
         && !target_is_sensitive
@@ -1698,9 +1725,12 @@ pub fn run(
             .iter()
             .any(|a| job.settings.history_prefs.is_app_excluded(a)))
     .then(|| {
-        let ax = initial_ax.as_ref()?;
-        let before = ax.focused_text.clone().unwrap_or_default();
-        let sel = ax.selected_text.as_deref().unwrap_or("");
+        // 注入前实时重抓当前焦点 AX 快照构造基线，避免录音期间光标移动或选区变化导致基线错位。
+        let live_ax = macos_native::accessibility_context(target.process, 6000, false)
+            .ok()
+            .filter(|ax| !ax.secure && !ax.truncated)?;
+        let before = live_ax.focused_text.unwrap_or_default();
+        let sel = live_ax.selected_text.as_deref().unwrap_or("");
         let (prefix, suffix) = if sel.is_empty() {
             if before.is_empty() {
                 (String::new(), String::new())

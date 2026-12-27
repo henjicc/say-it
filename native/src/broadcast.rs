@@ -17,6 +17,11 @@ mod server;
 
 pub(crate) const PORT: u16 = crate::identity::OBS_PORT;
 const TOKEN: &str = "obs:caption:token";
+static ACTIVE_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(PORT);
+
+pub(crate) fn active_port() -> u16 {
+    ACTIVE_PORT.load(std::sync::atomic::Ordering::Acquire)
+}
 fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
     std::iter::successors(Some(e), |v| v.source())
         .map(ToString::to_string)
@@ -37,6 +42,8 @@ pub struct Settings {
     pub mode: usize,
     host: String,
     port: u16,
+    #[serde(default, alias = "local_port", alias = "server_port")]
+    pub overlay_port: Option<u16>,
     canvas: [u32; 2],
     source: Option<Source>,
     pub audio_source: Option<Source>,
@@ -47,6 +54,7 @@ impl Default for Settings {
             mode: 0,
             host: server::default_obs_host(),
             port: server::default_obs_port(),
+            overlay_port: None,
             canvas: [
                 server::default_obs_canvas_width(),
                 server::default_obs_canvas_height(),
@@ -57,13 +65,16 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub(crate) fn effective_port(&self) -> u16 {
+        self.overlay_port.filter(|&p| p >= 1024).unwrap_or(PORT)
+    }
     fn account(&self) -> String {
         format!("obs:socket:{}:{}", self.host, self.port)
     }
     fn fields(&self, token: String) -> ObsOverlaySettings {
         ObsOverlaySettings {
             token,
-            port: PORT,
+            port: self.effective_port(),
             obs_host: self.host.clone(),
             obs_port: self.port,
             obs_canvas_width: self.canvas[0],
@@ -158,6 +169,7 @@ pub struct Output {
     error: Signal<String>,
     service_error: Signal<String>,
     requested: Signal<bool>,
+    retry_gen: Signal<u64>,
     connected: Signal<bool>,
     pub audio_connected: Signal<bool>,
     pub audio: Stored<Option<engine::interpreting::Bus>>,
@@ -181,9 +193,18 @@ impl Output {
             error: signal(String::new()),
             service_error: signal(String::new()),
             requested: signal(false),
+            retry_gen: signal(0),
             connected: signal(false),
             audio_connected: signal(false),
             audio: stored(None),
+        }
+    }
+    pub(crate) fn request_or_retry(self) {
+        if !self.requested.get_untracked() {
+            self.requested.set(true);
+        } else if !self.service_error.with_untracked(String::is_empty) {
+            self.service_error.set(String::new());
+            self.retry_gen.update(|n| *n = n.wrapping_add(1));
         }
     }
     fn prepare(self, s: Studio) -> Result<(), String> {
@@ -231,10 +252,12 @@ fn serve(s: Studio) -> Result<tokio::sync::watch::Sender<ObsOverlaySnapshot>, St
     let settings = s
         .prefs
         .with_untracked(|p| p.broadcast.fields(o.token.get_untracked()));
+    let bind_port = settings.port;
     let runtime = ObsOverlayRuntime::default();
     let app = runtime.router(&settings);
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, PORT))
-        .map_err(|e| format!("本地字幕服务无法监听端口 {PORT}：{e}"))?;
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, bind_port))
+        .map_err(|e| format!("本地字幕服务无法监听端口 {bind_port}：{e}"))?;
+    ACTIVE_PORT.store(bind_port, std::sync::atomic::Ordering::Release);
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let rt = engine::local_runtime()?;
     let (stop, stopped) = oneshot::channel::<()>();
@@ -301,7 +324,8 @@ pub fn route(s: Studio) -> Memo<bool> {
         s.busy.get() == Some((Page::Captions, Activity::Mic)) || s.interpreting.sync.get()
     });
     effect(move || {
-        // 只要启用了 OBS 字幕模式或同传 OBS 译音路由（含已装同传插件），即随应用启动本地 OBS 服务，无需先切进同传页。
+        // 只要启用了 OBS 字幕模式或同传 OBS 译音路由（含已装同传插件），即随应用启动本地 OBS 服务；
+        // 若此前因端口冲突失败，切回 OBS 模式或更新路由时自动重试绑定。
         let wants_obs_audio = s.prefs.with(|p| {
             p.interpret.route.obs()
                 && (p.interpreters().next().is_some()
@@ -309,17 +333,24 @@ pub fn route(s: Studio) -> Memo<bool> {
                         ext.models.iter().any(|m| m.category == "liveInterpret")
                     }))
         });
-        if (mode.get() == 1 || wants_obs_audio) && !o.requested.get_untracked() {
-            o.requested.set(true)
+        if mode.get() == 1 || wants_obs_audio {
+            o.request_or_retry();
         }
     });
+    let bind_port = computed(move || s.prefs.with(|p| p.broadcast.effective_port()));
     effect(move || {
+        let _retry = o.retry_gen.get();
+        let _port = bind_port.get();
         if !o.requested.get() {
             return;
         }
+        o.service_error.set(String::new());
         let tx = match serve(s) {
             Ok(tx) => tx,
             Err(e) => {
+                o.connected.set(false);
+                o.audio.replace(None);
+                o.audio_connected.set(false);
                 o.service_error.set(e.clone());
                 s.message.set(e);
                 return;
@@ -851,10 +882,12 @@ pub fn audio_height(s: Studio) -> f32 {
         0.
     } else {
         44.
-    }) + (if o.error.with(String::is_empty) && o.service_error.with(String::is_empty) {
-        0.
-    } else {
+    }) + (if !o.service_error.with(String::is_empty) {
+        88.
+    } else if !o.error.with(String::is_empty) {
         56.
+    } else {
+        0.
     })
 }
 pub fn audio_actions(s: Studio) -> View {
@@ -930,7 +963,7 @@ pub fn audio_panel(s: Studio) -> View {
 fn browser(s: Studio, audio: bool) -> View {
     let o = s.broadcast;
     if !s.preview {
-        o.requested.set(true)
+        o.request_or_retry();
     }
     let field = move |label: &'static str, value: Signal<String>, width: f32| {
         row(
@@ -1019,17 +1052,29 @@ fn browser(s: Studio, audio: bool) -> View {
         .child(when(move||!audio||o.scenes.with(|v|!v.is_empty()),move||picker::dropdown(s,picker::Picker::ObsScene)))
         .when(!audio,|v|v.child(row("字幕源",source_actions(s,false))))
         .child(when(move||!o.service_error.with(String::is_empty)||!o.error.with(String::is_empty),move||{
-            text(move || {
-                [o.service_error.get(), o.error.get()]
-                    .into_iter()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| crate::i18n::t(&v).into_owned())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .text_size(px(12.))
-            .font_family(FONT)
-            .text_color(rgb(theme().err))
+            view()
+                .gap(px(6.))
+                .child(
+                    text(move || {
+                        [o.service_error.get(), o.error.get()]
+                            .into_iter()
+                            .filter(|v| !v.is_empty())
+                            .map(|v| crate::i18n::t(&v).into_owned())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .text_size(px(12.))
+                    .font_family(FONT)
+                    .text_color(rgb(theme().err)),
+                )
+                .child(when(
+                    move || !o.service_error.with(String::is_empty),
+                    move || {
+                        view().items_start().child(
+                            secondary("重试启动服务", move || o.request_or_retry()).h(px(26.)),
+                        )
+                    },
+                ))
         }))
 }
 pub fn panel(s: Studio) -> View {
@@ -1141,5 +1186,18 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_port_uses_persisted_overlay_port_and_falls_back_to_default() {
+        let mut cfg = Settings::default();
+        assert_eq!(cfg.effective_port(), PORT);
+        cfg.overlay_port = Some(80);
+        assert_eq!(cfg.effective_port(), PORT);
+        cfg.overlay_port = Some(57388);
+        assert_eq!(cfg.effective_port(), 57388);
+        let settings = cfg.fields("sample-token".into());
+        assert_eq!(settings.port, 57388);
+        assert!(overlay_url(&settings).contains("127.0.0.1:57388"));
     }
 }

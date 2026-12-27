@@ -157,7 +157,6 @@ impl<T: Clone> Slot<T> {
             .ok()
             .cloned()
     }
-    #[cfg(windows)]
     pub(super) fn clear_if(&self, pred: impl FnOnce(&T) -> bool) {
         let evicted = {
             let mut cell = self.0.lock().expect("模型目录锁");
@@ -174,6 +173,23 @@ impl<T: Clone> Slot<T> {
         };
         drop(evicted);
     }
+}
+
+fn clear_text_slot_for_plugin(plugin_id: &str) {
+    if let Some(extra) = crate::packs::find_installed_extra_pack(plugin_id)
+        && extra.kind() == crate::packs::ExtraPackKind::Polish
+        && let Ok(file) = extra.model_file()
+        && TEXT.current().is_some_and(|e| e.path == file)
+    {
+        TEXT.select(None);
+    }
+    TEXT.clear_if(|cell| {
+        cell.try_lock().ok().is_some_and(|lease| {
+            lease
+                .as_ref()
+                .is_some_and(|p| p.spec.plugin_id == plugin_id)
+        })
+    });
 }
 
 type ProcessCell = Arc<tokio::sync::Mutex<Option<ModelProcess>>>;
@@ -201,6 +217,26 @@ static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 pub(crate) fn wake() {
     POLISH_RECONCILE.store(true, Ordering::Release);
     WAKE.notify_one();
+}
+
+pub(crate) fn wake_reconcile_polish() {
+    POLISH_RECONCILE.store(true, Ordering::Release);
+    FAST_RECHECK.store(true, Ordering::Release);
+    WAKE.notify_one();
+}
+
+pub(crate) fn is_model_yielded(plugin_id: &str) -> bool {
+    if let Ok(guard) = LAST_STATUSES.lock()
+        && guard
+            .iter()
+            .any(|(pack, status)| pack.manifest().id == plugin_id && *status == Status::Yielded)
+    {
+        return true;
+    }
+    EXTRA_STATUSES
+        .lock()
+        .ok()
+        .is_some_and(|map| map.get(plugin_id) == Some(&Status::Yielded))
 }
 
 fn release_unwanted_polish(keep_plugin_id: Option<&str>) {
@@ -265,16 +301,8 @@ pub(crate) fn suspend_pack_blocking(plugin_id: &str) -> SuspendPackGuard {
         }
     } else {
         recognition::release_extra(plugin_id);
-        if let Some(extra) = crate::packs::find_installed_extra_pack(plugin_id)
-            && extra.kind() == crate::packs::ExtraPackKind::Polish
-        {
-            if let Ok(file) = extra.model_file()
-                && TEXT.loaded(&file).is_some()
-            {
-                TEXT.select(None);
-            }
-            sayit_sdk_host::local_llm::release(Some(plugin_id));
-        }
+        clear_text_slot_for_plugin(plugin_id);
+        sayit_sdk_host::local_llm::release(Some(plugin_id));
     }
     if let Ok(mut ready) = READY.lock() {
         ready.retain(|entry| entry != plugin_id);
@@ -573,7 +601,20 @@ fn active_extra_polish_for(p: &Preferences, usage: &str) -> Option<crate::packs:
         .then_some(extra)
 }
 
+#[cfg(test)]
 fn targets(p: &Preferences, installed: Models, auto: bool) -> Vec<Package> {
+    let has_extra_polish = active_extra_packs(p)
+        .iter()
+        .any(|e| e.kind() == crate::packs::ExtraPackKind::Polish);
+    targets_with_extra(p, installed, auto, has_extra_polish)
+}
+
+fn targets_with_extra(
+    p: &Preferences,
+    installed: Models,
+    auto: bool,
+    has_extra_polish: bool,
+) -> Vec<Package> {
     let mut list = vec![];
     if p.needs_setup || p.execution == crate::application::ExecutionMode::Cloud {
         return list;
@@ -605,6 +646,7 @@ fn targets(p: &Preferences, installed: Models, auto: bool) -> Vec<Package> {
             }
         }
         if usage == Recognition::Dictation
+            && !has_extra_polish
             && prefs.polish
             && prefs.dictation_route().is_none()
             && active_extra_polish_for(prefs, crate::services::DICTATION_POLISH).is_none()
@@ -619,7 +661,6 @@ fn targets(p: &Preferences, installed: Models, auto: bool) -> Vec<Package> {
         Recognition::Dictation,
         Recognition::Captions,
         Recognition::File,
-        Recognition::Recording,
     ] {
         include(p, usage);
     }
@@ -627,6 +668,40 @@ fn targets(p: &Preferences, installed: Models, auto: bool) -> Vec<Package> {
         let mut routed = p.clone();
         routed.apply_dictation_profile(profile);
         include(&routed, Recognition::Dictation);
+    }
+    drop(include);
+    drop(push);
+    // 扩展润色包在用时独占单槽 TEXT，绝不把内置 Package::Text 再塞进 targets。
+    if !has_extra_polish {
+        let mut push_local_polish = |model: Polish, allow_auto: bool| {
+            let pack = Package::Text(model);
+            if !list.iter().any(|item| matches!(item, Package::Text(_)))
+                && available.local(model) == Model::Current
+                && ((allow_auto && auto) || pack.mode(p) == LocalModelMode::Pinned)
+                && !list.contains(&pack)
+            {
+                list.push(pack);
+            }
+        };
+        // 非听写任务走内置本地模型时，仅用户显式设为 Pinned（「始终常驻」）才纳入，
+        // 避免关闭听写润色与字幕翻译后仍强制常驻 4GB 本地模型。
+        for task in [
+            Task::Translate,
+            Task::Edit,
+            Task::Polish,
+            Task::Summary,
+            Task::Optimize,
+        ] {
+            if !p.uses_service(task)
+                && !(task == Task::Translate && p.dedicated_translation().is_some())
+                && active_extra_polish_for(p, task.usage()).is_none()
+            {
+                push_local_polish(p.local_model(Some(task)), false);
+            }
+        }
+        if !p.cloud_captions() && active_extra_polish_for(p, "字幕翻译").is_none() {
+            push_local_polish(p.subtitle_model(), p.style.translate);
+        }
     }
     list.sort_by_key(|pack| pack.mode(p) != LocalModelMode::Pinned);
     list
@@ -728,13 +803,15 @@ impl Plan {
 
 fn loaded(pack: Package, path: &Path) -> bool {
     match pack {
-        Package::Text(_) => TEXT.loaded(path).is_some_and(|cell| {
-            cell.try_lock().map_or(true, |mut lease| {
-                lease
-                    .as_mut()
-                    .is_some_and(|p| matches!(p.process.try_wait(), Ok(None)))
-            })
-        }),
+        Package::Text(_) => {
+            TEXT.loaded(path).is_some_and(|cell| {
+                cell.try_lock().map_or(true, |mut lease| {
+                    lease
+                        .as_mut()
+                        .is_some_and(|p| matches!(p.process.try_wait(), Ok(None)))
+                })
+            }) || sayit_sdk_host::local_llm::has_loaded_plugin(&pack.manifest().id)
+        }
         _ => recognition::loaded(pack, path),
     }
 }
@@ -885,10 +962,12 @@ impl Plan {
             return;
         }
         // 自动预热随活动窗口和后台输入暂停，显式常驻的模型随用途保留。
+        // 扩展润色包已独占单槽 TEXT 时跳过内置 Package::Text 预热，防止每轮抢槽重启。
         if !busy
             && let Some((pack, path)) = active.iter().find(|(pack, _)| {
                 let id = &pack.manifest().id;
-                (prewarm || pack.mode(p) == LocalModelMode::Pinned)
+                !(has_extra_polish && matches!(pack, Package::Text(_)))
+                    && (prewarm || pack.mode(p) == LocalModelMode::Pinned)
                     && !loaded_ids.contains(id)
                     && !self.failed.contains(id)
             })
@@ -984,7 +1063,6 @@ fn active_extra_packs(p: &Preferences) -> Vec<crate::packs::ExtraPack> {
         Recognition::Dictation,
         Recognition::Captions,
         Recognition::File,
-        Recognition::Recording,
     ] {
         if matches!(p.online_asr(usage), Ok(None))
             && let Some(id) = p.selection.extra_local_asr.get(&usage)
@@ -1092,15 +1170,17 @@ impl Plan {
                 crate::packs::ExtraPackKind::Asr => {
                     recognition::loaded_extra(&extra.manifest.id, &extra.dir)
                 }
-                crate::packs::ExtraPackKind::Polish => extra.model_file().ok().is_some_and(|f| {
-                    TEXT.loaded(&f).is_some_and(|cell| {
-                        cell.try_lock().map_or(true, |mut lease| {
-                            lease
-                                .as_mut()
-                                .is_some_and(|proc| matches!(proc.process.try_wait(), Ok(None)))
+                crate::packs::ExtraPackKind::Polish => {
+                    extra.model_file().ok().is_some_and(|f| {
+                        TEXT.loaded(&f).is_some_and(|cell| {
+                            cell.try_lock().map_or(true, |mut lease| {
+                                lease
+                                    .as_mut()
+                                    .is_some_and(|proc| matches!(proc.process.try_wait(), Ok(None)))
+                            })
                         })
-                    })
-                }),
+                    }) || sayit_sdk_host::local_llm::has_loaded_plugin(&extra.manifest.id)
+                }
                 _ => false,
             }
         };
@@ -1465,6 +1545,7 @@ pub(crate) fn watch(s: Studio) {
                 p.needs_setup,
                 p.execution,
                 p.polish,
+                p.style.translate,
                 p.disable_punctuation,
                 p.selection.clone(),
                 p.local_model_modes.clone(),
@@ -1509,7 +1590,8 @@ pub(crate) fn watch(s: Studio) {
             let busy = s.busy.try_get().flatten().is_some()
                 || s.file_busy.try_get().flatten().is_some()
                 || s.downloads.try_any_active()
-                || s.plugins.busy.try_get() == Some(true);
+                || s.plugins.busy.try_get() == Some(true)
+                || sayit_sdk_host::local_llm::is_busy();
             if busy && !pending_release {
                 if POLISH_RECONCILE.load(Ordering::Acquire) {
                     FAST_RECHECK.store(true, Ordering::Release);
@@ -1529,15 +1611,16 @@ pub(crate) fn watch(s: Studio) {
             );
             // 主窗口隐藏到托盘不驱逐 auto 驻留模型（对齐主分支 model_residency.rs）。
             let auto = true;
-            let (prefs, mut wanted) = s
-                .prefs
-                .with_untracked(|p| (p.clone(), targets(p, installed, auto)));
-            wanted.retain(|w| !is_pack_suspended(&w.manifest().id));
-            let mut extras = active_extra_packs(&prefs);
-            extras.retain(|e| !is_pack_suspended(&e.manifest.id));
+            let (prefs, extras) = s.prefs.with_untracked(|p| {
+                let mut extras = active_extra_packs(p);
+                extras.retain(|e| !is_pack_suspended(&e.manifest.id));
+                (p.clone(), extras)
+            });
             let has_extra_polish = extras
                 .iter()
                 .any(|e| e.kind() == crate::packs::ExtraPackKind::Polish);
+            let mut wanted = targets_with_extra(&prefs, installed, auto, has_extra_polish);
+            wanted.retain(|w| !is_pack_suspended(&w.manifest().id));
             let has_extra = !extras.is_empty()
                 || !extra_releases.is_empty()
                 || !plan.extra_releases.is_empty()
@@ -1548,7 +1631,11 @@ pub(crate) fn watch(s: Studio) {
             if wanted.is_empty() && plan.selected.is_empty() && !has_extra {
                 plan.releases.clear();
                 plan.extra_releases.clear();
-                if !busy && POLISH_RECONCILE.swap(false, Ordering::AcqRel) {
+                if busy {
+                    if POLISH_RECONCILE.load(Ordering::Acquire) {
+                        FAST_RECHECK.store(true, Ordering::Release);
+                    }
+                } else if POLISH_RECONCILE.swap(false, Ordering::AcqRel) {
                     let _ = nsh_core::element::blocking(|| release_unwanted_polish(None)).await;
                 }
                 for tx in ack_batch {
@@ -1556,7 +1643,6 @@ pub(crate) fn watch(s: Studio) {
                 }
                 continue;
             }
-            POLISH_RECONCILE.store(false, Ordering::Release);
             let prewarm = true;
             let (status_tx, mut status_rx) =
                 tokio::sync::mpsc::unbounded_channel::<Vec<(Package, Status)>>();
@@ -1564,6 +1650,9 @@ pub(crate) fn watch(s: Studio) {
                 tokio::sync::mpsc::unbounded_channel::<Vec<(String, Status)>>();
             let work = nsh_core::element::blocking(move || {
                 if let Ok(_guard) = crate::settings_ext::try_enter_data_write() {
+                    if !busy {
+                        POLISH_RECONCILE.store(false, Ordering::Release);
+                    }
                     plan.tick(&prefs, wanted, prewarm, busy, has_extra_polish, &|statuses| {
                         let _ = status_tx.send(statuses);
                     });
@@ -1572,6 +1661,11 @@ pub(crate) fn watch(s: Studio) {
                             let _ = extra_tx.send(statuses);
                         });
                     }
+                } else if POLISH_RECONCILE.load(Ordering::Acquire) {
+                    FAST_RECHECK.store(true, Ordering::Release);
+                }
+                if busy && POLISH_RECONCILE.load(Ordering::Acquire) {
+                    FAST_RECHECK.store(true, Ordering::Release);
                 }
                 plan
             });
@@ -1618,6 +1712,7 @@ pub(crate) fn watch(s: Studio) {
 
 pub(crate) fn release() {
     select(&[], false, None);
+    sayit_sdk_host::local_llm::release(None);
     #[cfg(windows)]
     super::clear_local_llm_vram_demoted_flag();
     recognition::select_extra(&[]);
@@ -1640,16 +1735,8 @@ pub(crate) fn mode_changed_extra(plugin_id: &str, mode: LocalModelMode, release_
     }
     if release_now {
         recognition::release_extra(plugin_id);
-        if let Some(extra) = crate::packs::find_installed_extra_pack(plugin_id)
-            && extra.kind() == crate::packs::ExtraPackKind::Polish
-        {
-            if let Ok(file) = extra.model_file()
-                && TEXT.loaded(&file).is_some()
-            {
-                TEXT.select(None);
-            }
-            sayit_sdk_host::local_llm::release(Some(plugin_id));
-        }
+        clear_text_slot_for_plugin(plugin_id);
+        sayit_sdk_host::local_llm::release(Some(plugin_id));
         if let Ok(mut ready) = READY.lock() {
             ready.retain(|entry| entry != plugin_id);
         }
@@ -1810,5 +1897,65 @@ mod tests {
         assert!(d1.fast_recheck);
         let _d2 = ctrl2.evaluate(&tight, &loaded, t0 + Duration::from_secs(13), true);
         assert!(ctrl2.effective_resident_specs().1.is_empty());
+    }
+
+    #[test]
+    fn targets_exclude_recording_slot_and_gate_non_dictation_local_polish() {
+        let mut p = Preferences::default();
+        p.needs_setup = false;
+        p.execution = crate::application::ExecutionMode::Local;
+        p.polish = false;
+        p.style.translate = false;
+        p.select_local_asr(Recognition::Dictation, SpeechModel::Paraformer);
+        p.select_local_asr(Recognition::Captions, SpeechModel::Paraformer);
+        p.select_local_asr(Recognition::File, SpeechModel::Paraformer);
+        p.select_local_asr(Recognition::Recording, SpeechModel::Cohere);
+        p.selection
+            .assistant_models
+            .insert(Task::Translate.usage().into(), Polish::Light);
+        let available = Models {
+            speech: [true; SpeechModel::ALL.len()],
+            punctuation: true,
+            polish: [Model::Current; 3],
+            text_engine: true,
+        };
+
+        // (1) 本地模式关掉听写润色与字幕翻译、且未设 Pinned 时，不强制常驻内置 Package::Text。
+        let list = targets(&p, available, true);
+        assert!(!list.contains(&Package::Speech(SpeechModel::Cohere)));
+        assert!(!list.iter().any(|pack| matches!(pack, Package::Text(_))));
+
+        // (2a) 开启本地实时双语字幕翻译时纳入字幕翻译对应的内置 Package::Text。
+        p.style.translate = true;
+        let with_sub_translate = targets(&p, available, true);
+        assert!(with_sub_translate.contains(&Package::Text(p.subtitle_model())));
+
+        // (2b) 关闭字幕翻译但显式把非听写内置模型设为 Pinned 时，仍纳入该 Package::Text。
+        p.style.translate = false;
+        let pinned_text = Package::Text(Polish::Light);
+        p.local_model_modes
+            .insert(pinned_text.manifest().id.clone(), LocalModelMode::Pinned);
+        assert!(targets(&p, available, true).contains(&pinned_text));
+        assert!(targets(&p, available, false).contains(&pinned_text));
+
+        // (3) 存在扩展润色包（独占单槽 TEXT）时，即使开启润色/字幕翻译/Pinned 也不把内置 Package::Text 塞进 targets。
+        p.polish = true;
+        p.style.translate = true;
+        let with_extra = targets_with_extra(&p, available, true, true);
+        assert!(with_extra.contains(&Package::Speech(SpeechModel::Paraformer)));
+        assert!(!with_extra.iter().any(|pack| matches!(pack, Package::Text(_))));
+    }
+
+    #[test]
+    fn is_model_yielded_tracks_extra_status_entries() {
+        let id = format!("test-yielded-{}", uuid::Uuid::new_v4().simple());
+        assert!(!is_model_yielded(&id));
+        EXTRA_STATUSES
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Status::Yielded);
+        assert!(is_model_yielded(&id));
+        EXTRA_STATUSES.lock().unwrap().remove(&id);
+        assert!(!is_model_yielded(&id));
     }
 }

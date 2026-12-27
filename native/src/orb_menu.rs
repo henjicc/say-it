@@ -29,7 +29,7 @@ mod native_d2d {
     pub(crate) struct OrbMenuWindow;
     impl OverlaySpec for OrbMenuWindow {
         const NAME: &'static str = "sayit-nsh-orb-menu";
-        const TITLE: &'static str = "说吧！悬浮球设置 · 测试版";
+        const TITLE: &'static str = crate::identity::TITLE_ORB_MENU;
         const PLACEMENT: Placement = Placement::Free;
         const CLICK_THROUGH: bool = false;
         const FOCUSABLE: bool = true;

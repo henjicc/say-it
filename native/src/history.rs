@@ -5,7 +5,7 @@ use crate::{
     widgets::*,
 };
 use chrono::{Local, TimeZone};
-use nsh_core::{prelude::*, storage::Storage};
+use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 use uuid::Uuid;
@@ -764,7 +764,7 @@ impl Record {
 #[derive(Clone, Copy)]
 pub struct History {
     pub(crate) items: Signal<Vec<Record>>,
-    learned: Signal<Vec<LearnedRule>>,
+    pub(crate) learned: Signal<Vec<LearnedRule>>,
     totals: Signal<UsageTotals>,
     recovery_notice: Signal<Option<String>>,
     playing_audio: Signal<Option<Uuid>>,
@@ -848,6 +848,18 @@ impl History {
                 items = db.records;
                 learned = db.learned;
                 expression_draft = db.expression_draft;
+                if writable && let Some(active_expr) = db.active_expression {
+                    if prefs.with_untracked(|p| p.expression.trim().is_empty()) {
+                        prefs.update(|p| {
+                            if p.expression.trim().is_empty() {
+                                p.expression = active_expr;
+                            }
+                        });
+                    }
+                    if !crate::settings::is_storage_corrupt_readonly() {
+                        let _ = crate::history_db::mark_active_expression_imported(&dir);
+                    }
+                }
                 if let Some(saved_totals) = db.totals {
                     totals = saved_totals;
                 } else if !items.is_empty() {
@@ -856,7 +868,7 @@ impl History {
                 }
                 // 首次从旧 NSH Storage 一次性平滑迁移至 SQLite WAL。
                 if writable && items.is_empty() && learned.is_empty() {
-                    if let Some(raw) = Storage::get_item(KEY)
+                    if let Ok(Some(raw)) = crate::settings::storage_get_item(KEY)
                         && let Ok(mut old_items) = serde_json::from_str::<Vec<Record>>(&raw)
                     {
                         for item in &mut old_items {
@@ -867,7 +879,7 @@ impl History {
                             dirty_records = true;
                         }
                     }
-                    if let Some(raw) = Storage::get_item(LEARNING_KEY)
+                    if let Ok(Some(raw)) = crate::settings::storage_get_item(LEARNING_KEY)
                         && let Ok(old_rules) = serde_json::from_str::<Vec<LearnedRule>>(&raw)
                     {
                         if !old_rules.is_empty() {
@@ -875,8 +887,11 @@ impl History {
                             dirty_rules = true;
                         }
                     }
+                    if backfill_legacy_json_rules(&items, &mut learned) {
+                        dirty_rules = true;
+                    }
                     if db.totals.is_none() {
-                        if let Some(raw) = Storage::get_item(USAGE_KEY)
+                        if let Ok(Some(raw)) = crate::settings::storage_get_item(USAGE_KEY)
                             && let Ok(old_totals) = serde_json::from_str::<UsageTotals>(&raw)
                         {
                             totals = old_totals;
@@ -1621,71 +1636,8 @@ impl History {
         app_name: &str,
         retention_days: u32,
     ) -> Vec<(Uuid, String, String)> {
-        let cutoff = cutoff_ts(retention_days);
-        self.learned.with_untracked(|learned| {
-            self.items.with_untracked(|items| {
-                // 凡已在 learned_rules 建档的记录（无论停用、候选还是限应用），一律以 learned_rules 为唯一事实源。
-                let seen_records: std::collections::HashSet<Uuid> =
-                    learned.iter().filter_map(|r| r.record_id).collect();
-                // 优先级排序：confirmed_count DESC → 应用级优先于全局 → 长词优先 → 创建时间倒序。
-                let mut candidates: Vec<(u32, bool, usize, i64, Uuid, String, String)> = Vec::new();
-                for r in learned.iter().filter(|r| {
-                    r.active
-                        && !r.candidate
-                        && r.matches_app(app_name)
-                        && (r.effective_ts() <= 0 || r.effective_ts() >= cutoff)
-                }) {
-                    let is_app_specific = r.scope != "global";
-                    for pair in &r.pairs {
-                        candidates.push((
-                            r.confirmed_count,
-                            is_app_specific,
-                            pair.0.chars().count(),
-                            r.effective_ts(),
-                            r.id,
-                            pair.0.clone(),
-                            pair.1.clone(),
-                        ));
-                    }
-                }
-                for e in items.iter().filter(|e| {
-                    !seen_records.contains(&e.id)
-                        && e.learning == Learning::Active
-                        && (e.created_at <= 0 || e.created_at >= cutoff)
-                        && (e.app_name.trim().is_empty()
-                            || (!app_name.trim().is_empty()
-                                && e.app_name.eq_ignore_ascii_case(app_name.trim())))
-                }) {
-                    let is_app_specific = !e.app_name.trim().is_empty();
-                    let confirmed = u32::from(e.final_text_source == "manual");
-                    for pair in &e.pairs {
-                        candidates.push((
-                            confirmed,
-                            is_app_specific,
-                            pair.0.chars().count(),
-                            e.created_at,
-                            e.id,
-                            pair.0.clone(),
-                            pair.1.clone(),
-                        ));
-                    }
-                }
-                candidates.sort_by(|a, b| {
-                    b.0.cmp(&a.0)
-                        .then_with(|| b.1.cmp(&a.1))
-                        .then_with(|| b.2.cmp(&a.2))
-                        .then_with(|| b.3.cmp(&a.3))
-                });
-                let mut seen = std::collections::HashSet::new();
-                let mut out = Vec::with_capacity(candidates.len());
-                for (_, _, _, _, id, before, after) in candidates {
-                    if seen.insert(before.clone()) {
-                        out.push((id, before, after));
-                    }
-                }
-                out
-            })
-        })
+        self.learned
+            .with_untracked(|learned| collect_active_rules_for_app(learned, app_name, retention_days))
     }
     pub fn mark_rules_used(self, used_ids: &[Uuid], message: Signal<String>) {
         if used_ids.is_empty() {
@@ -1851,9 +1803,9 @@ impl History {
     pub fn reset_all(self) {
         stop_history_playback();
         let _ = self.playing_audio.try_set(None);
-        Storage::remove_item(KEY);
-        Storage::remove_item(USAGE_KEY);
-        Storage::remove_item(LEARNING_KEY);
+        let _ = crate::settings::storage_remove_item(KEY);
+        let _ = crate::settings::storage_remove_item(USAGE_KEY);
+        let _ = crate::settings::storage_remove_item(LEARNING_KEY);
         if let Some(dir) = history_dir() {
             crate::history_db::reset_files(&dir);
         }
@@ -1865,6 +1817,98 @@ impl History {
         self.totals.set(UsageTotals::default());
         self.items.set(Vec::new());
     }
+}
+
+/// 仅从 `learned`（`nsh_learned_rules`）收集当前应用生效的纠错词对，彻底消除从 `items` 回退扫描导致的停用规则僵尸复活。
+fn collect_active_rules_for_app(
+    learned: &[LearnedRule],
+    app_name: &str,
+    retention_days: u32,
+) -> Vec<(Uuid, String, String)> {
+    let cutoff = cutoff_ts(retention_days);
+    // 优先级排序：confirmed_count DESC → 应用级优先于全局 → 长词优先 → 创建时间倒序。
+    let mut candidates: Vec<(u32, bool, usize, i64, Uuid, String, String)> = Vec::new();
+    for r in learned.iter().filter(|r| {
+        r.active
+            && !r.candidate
+            && r.matches_app(app_name)
+            && (r.effective_ts() <= 0 || r.effective_ts() >= cutoff)
+    }) {
+        let is_app_specific = r.scope != "global";
+        for pair in &r.pairs {
+            candidates.push((
+                r.confirmed_count,
+                is_app_specific,
+                pair.0.chars().count(),
+                r.effective_ts(),
+                r.id,
+                pair.0.clone(),
+                pair.1.clone(),
+            ));
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(candidates.len());
+    for (_, _, _, _, id, before, after) in candidates {
+        if seen.insert(before.clone()) {
+            out.push((id, before, after));
+        }
+    }
+    out
+}
+
+/// 仅在启动从极早期纯 JSON Storage 迁移至 SQLite 时一次性补齐缺失到 `learned` 中的激活词对。
+fn backfill_legacy_json_rules(items: &[Record], learned: &mut Vec<LearnedRule>) -> bool {
+    let mut added = false;
+    for item in items
+        .iter()
+        .filter(|e| e.learning == Learning::Active && !e.pairs.is_empty())
+    {
+        let norm_app = item.app_name.trim();
+        let target_scope = if norm_app.is_empty() { "global" } else { "app" };
+        for pair in &item.pairs {
+            let exists = learned.iter().any(|r| {
+                r.record_id == Some(item.id) && r.pairs.contains(pair)
+                    || (r.pairs.len() == 1
+                        && r.pairs[0] == *pair
+                        && ((r.scope == "global" && target_scope == "global")
+                            || (r.scope == "app"
+                                && target_scope == "app"
+                                && r.app_name.trim().eq_ignore_ascii_case(norm_app))))
+            });
+            if !exists {
+                let is_manual = item.final_text_source == "manual"
+                    || item.final_text_confidence == "confirmed";
+                let mut rule = LearnedRule {
+                    id: Uuid::new_v4(),
+                    record_id: Some(item.id),
+                    pairs: vec![pair.clone()],
+                    app_name: norm_app.to_owned(),
+                    scope: target_scope.into(),
+                    scope_locked_app: false,
+                    origin: if is_manual { "manual" } else { "observed" }.into(),
+                    active: true,
+                    candidate: false,
+                    evidence_count: if is_manual { 1 } else { 2 },
+                    confirmed_count: u32::from(is_manual),
+                    negative_count: 0,
+                    created_at: item.created_at,
+                    last_used_at: None,
+                    seen_apps: Vec::new(),
+                };
+                rule.note_app(norm_app);
+                learned.push(rule);
+                added = true;
+            }
+        }
+    }
+    added
 }
 
 fn merge_learned_rules_in_mem(
@@ -1960,8 +2004,8 @@ fn recompute_learned_rules_after_delete(
             changed = true;
             continue;
         }
-        // 纯手动创建且未绑定历史记录的规则不随历史记录删除而被移除。
-        if rules[idx].origin == "manual" && rules[idx].record_id.is_none() {
+        // 纯手动创建或从正式版迁移、未绑定原生历史记录的独立规则，不随历史记录删除而被移除。
+        if rules[idx].record_id.is_none() {
             idx += 1;
             continue;
         }
@@ -2117,22 +2161,43 @@ pub fn settings(s: Studio, pro: bool) -> View {
         s.prefs
             .with_untracked(|p| p.history_prefs.excluded_apps.join("\n")),
     );
+    let excluded_dirty = std::rc::Rc::new(std::cell::Cell::new(false));
     let cloud_confirm = signal(false);
     let writable = s.history.writable || s.preview;
     let enabled = move || s.prefs.with(|p| p.history && p.save_history);
-    let commit_excluded = move || {
-        let apps: Vec<String> = excluded_draft
-            .get_untracked()
-            .lines()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .collect();
-        s.prefs.update(|p| {
-            p.history_prefs.excluded_apps = apps;
-            p.history_prefs.normalize();
-        });
+    let commit_excluded = {
+        let excluded_dirty = excluded_dirty.clone();
+        move || {
+            if !excluded_dirty.get() {
+                return;
+            }
+            let Some(raw) = excluded_draft.try_get() else {
+                return;
+            };
+            excluded_dirty.set(false);
+            let mut next_hp = crate::application::HistoryPrefs {
+                excluded_apps: raw
+                    .lines()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                ..Default::default()
+            };
+            next_hp.normalize();
+            let next_apps = next_hp.excluded_apps;
+            if s.prefs.try_get().is_some() {
+                s.prefs.update(|p| {
+                    if p.history_prefs.excluded_apps != next_apps {
+                        p.history_prefs.excluded_apps = next_apps;
+                        p.history_prefs.normalize();
+                    }
+                });
+            }
+        }
     };
+    // 弹窗直接关闭或切换页面未触发 on_blur 时兜底提交已编辑的排除应用列表（未实际编辑过绝不回写，防重置后写回旧值）。
+    cleanup(commit_excluded.clone());
 
     view()
         .child(group("本地历史"))
@@ -2225,7 +2290,13 @@ pub fn settings(s: Studio, pro: bool) -> View {
                         "例如：1Password.exe",
                         76.,
                         move || excluded_draft.get(),
-                        move |v| excluded_draft.set(v.to_owned()),
+                        {
+                            let excluded_dirty = excluded_dirty.clone();
+                            move |v| {
+                                excluded_dirty.set(true);
+                                excluded_draft.set(v.to_owned());
+                            }
+                        },
                     )
                     .on_blur(commit_excluded),
                 ),
@@ -3514,5 +3585,65 @@ mod tests {
         let reader = hound::WavReader::open(&path).expect("valid wav");
         assert_eq!(reader.len(), 320);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_rule_never_resurrects_and_migrated_rule_survives_history_deletion() {
+        // 1. 停用规则后，collect_active_rules_for_app 只认 learned，不再被旧 items 回退扫描复活
+        let disabled = LearnedRule {
+            id: Uuid::new_v4(),
+            record_id: None,
+            pairs: vec![("开汇".into(), "开会".into())],
+            app_name: "WeChat".into(),
+            scope: "app".into(),
+            origin: "observed".into(),
+            active: false,
+            candidate: false,
+            evidence_count: 3,
+            ..Default::default()
+        };
+        assert!(collect_active_rules_for_app(&[disabled], "WeChat", 365).is_empty());
+
+        // 2. 从正式版迁移来的 observed 规则（record_id == None）在删除同词对历史记录时不被误删
+        let mut rec = Record::new("语音输入", "已完成", "明天开会".into());
+        rec.original = "明天开汇".into();
+        rec.pairs = vec![("开汇".into(), "开会".into())];
+        rec.learning = Learning::Active;
+        let migrated_id = Uuid::new_v4();
+        let mut rules = vec![LearnedRule {
+            id: migrated_id,
+            record_id: None,
+            pairs: vec![("开汇".into(), "开会".into())],
+            app_name: "WeChat".into(),
+            scope: "app".into(),
+            origin: "observed".into(),
+            active: true,
+            candidate: false,
+            evidence_count: 2,
+            ..Default::default()
+        }];
+        let mut remaining: Vec<Record> = Vec::new();
+        let (changed, downgraded) = recompute_learned_rules_after_delete(
+            &mut rules,
+            rec.id,
+            &[("开汇".into(), "开会".into())],
+            &mut remaining,
+        );
+        assert!(!changed);
+        assert!(downgraded.is_empty());
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, migrated_id);
+
+        // 3. 早期纯 JSON 历史在一次性迁移时可将缺失的激活词对补齐到 learned
+        let mut backfilled = Vec::new();
+        assert!(backfill_legacy_json_rules(&[rec], &mut backfilled));
+        assert_eq!(backfilled.len(), 1);
+        assert_eq!(
+            collect_active_rules_for_app(&backfilled, "", 365)
+                .into_iter()
+                .map(|(_, a, b)| (a, b))
+                .collect::<Vec<_>>(),
+            vec![("开汇".into(), "开会".into())]
+        );
     }
 }

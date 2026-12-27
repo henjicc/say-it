@@ -30,15 +30,14 @@ const COPY_CHUNK_BYTES: usize = 256 * 1024;
 const LOGS_DIR: &str = "logs";
 const RUNTIME_LOG_PREFIX: &str = "say-it";
 const CONTENT_LOG_PREFIX: &str = "say-it-content";
-const CONTENT_LOG_FILE: &str = "say-it-content.log";
 const CONTENT_DIAG_DURATION: Duration = Duration::from_secs(30 * 60);
 const MAX_DIAG_LOG_LINES: usize = 200;
 const MAX_BUNDLE_FILES: usize = 64;
 const MAX_BUNDLE_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BUNDLE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
-/// 可随 `effective_data_dir()` 迁移且生效的条目白名单（绝不包含 `credentials/` 与 `data-root.json`）。
-const MIGRATABLE_FILES: &[&str] = &[
+/// 正式版与测试版共用的可随 `effective_data_dir()` 迁移与重置的普通文件白名单（绝不包含 `credentials/` 与 `data-root.json`）。
+const MIGRATABLE_COMMON_FILES: &[&str] = &[
     crate::mcp::MCP_CONFIG_FILE,
     crate::mcp::PROPOSAL_FILE,
     "subtitle-filter.json",
@@ -47,6 +46,7 @@ const MIGRATABLE_FILES: &[&str] = &[
     crate::history_db::HISTORY_DB_WAL_FILE,
     crate::history_db::HISTORY_DB_SHM_FILE,
     crate::history_db::RECOVERY_NOTICE_FILE,
+    "model-file-hashes.json",
 ];
 const MIGRATABLE_DIRS: &[&str] = &[
     "model-packs",
@@ -73,7 +73,7 @@ const RUNTIME_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const CONTENT_LOG_RETENTION: Duration = Duration::from_secs(24 * 3600);
 /// 仅在执行完整重置时额外清理的默认私有目录子项。
 const RESETTABLE_DEFAULT_DIRS: &[&str] = &[MIGRATED_BACKUPS_DIR];
-/// 正式版重置时需一并清理的旧版持久化与升级备份文件（仅删除非符号链接普通文件，绝不触碰 `credentials/` 与 `data-root.json`）。
+/// 正式版专属的旧版持久化与升级备份文件（仅在 `!beta_isolated` 正式版迁移与重置时处理；仅删除非符号链接普通文件，绝不触碰 `credentials/` 与 `data-root.json`）。
 const RESETTABLE_FORMAL_ARTIFACT_FILES: &[&str] = &[
     "say-it-state.json",
     "say-it-state.json.bak",
@@ -82,6 +82,16 @@ const RESETTABLE_FORMAL_ARTIFACT_FILES: &[&str] = &[
     "history.sqlite3.pre-native-upgrade.bak-shm",
     "model-hashes.json",
 ];
+
+fn whitelisted_files_for_mode(beta_isolated: bool) -> impl Iterator<Item = &'static str> {
+    MIGRATABLE_COMMON_FILES.iter().copied().chain(
+        (!beta_isolated)
+            .then_some(RESETTABLE_FORMAL_ARTIFACT_FILES)
+            .into_iter()
+            .flatten()
+            .copied(),
+    )
+}
 const DISABLED_PLUGIN_MARKER_PREFIX: &str = "disabled-";
 
 static DATA_ROOT_SLOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
@@ -287,10 +297,29 @@ pub(crate) fn validate_update_install(
     size_bytes: u64,
     sha256: &str,
 ) -> Result<(), String> {
+    validate_update_install_for_channel(
+        product_id,
+        crate::identity::UPDATER_DEFAULT_CHANNEL,
+        updates_dir,
+        filename,
+        size_bytes,
+        sha256,
+    )
+}
+
+pub(crate) fn validate_update_install_for_channel(
+    product_id: &str,
+    channel: &str,
+    updates_dir: &Path,
+    filename: &str,
+    size_bytes: u64,
+    sha256: &str,
+) -> Result<(), String> {
     if crate::identity::IS_BETA {
+        validate_nsh_asset_ownership(product_id, channel, filename)?;
         return validate_nsh_update_install(product_id, updates_dir, filename, size_bytes, sha256);
     }
-    validate_asset_ownership(product_id, "stable", filename)?;
+    validate_asset_ownership(product_id, channel, filename)?;
     if !updates_dir.is_absolute() {
         return Err("更新缓存目录非法，已拒绝安装".into());
     }
@@ -302,6 +331,106 @@ pub(crate) fn validate_update_install(
         return Err("未找到已校验的安装包".into());
     }
     Ok(())
+}
+
+fn verify_downloaded_installer_file(
+    product_id: &str,
+    channel: &str,
+    updates_dir: &Path,
+    filename: &str,
+    size_bytes: u64,
+    sha256: &str,
+) -> Result<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    validate_update_install_for_channel(
+        product_id,
+        channel,
+        updates_dir,
+        filename,
+        size_bytes,
+        sha256,
+    )?;
+    let path = updates_dir.join(filename);
+    verify_no_link_in_ancestors(&path)?;
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|_| "安装包文件已丢失，请重新下载".to_owned())?;
+    if meta.file_type().is_symlink() || crate::mcp::is_link_or_junction(&meta) || !meta.is_file() {
+        return Err("安装包路径异常，已拒绝启动".into());
+    }
+    let expected_sha = sha256.trim().to_ascii_lowercase();
+    if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("安装包校验哈希格式无效，已拒绝启动".into());
+    }
+    let mut file =
+        std::fs::File::open(&path).map_err(|e| format!("读取安装包文件失败：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut actual_size = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("校验安装包失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        actual_size = actual_size.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut actual_sha = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut actual_sha, "{b:02x}");
+    }
+    if actual_size != size_bytes || actual_sha != expected_sha {
+        return Err("安装包完整性校验未通过，请重新下载".into());
+    }
+    Ok(path)
+}
+
+fn launch_verified_installer(
+    product_id: &str,
+    channel: &str,
+    updates_dir: &Path,
+    filename: &str,
+    size_bytes: u64,
+    sha256: &str,
+) -> Result<(), String> {
+    let path = verify_downloaded_installer_file(
+        product_id,
+        channel,
+        updates_dir,
+        filename,
+        size_bytes,
+        sha256,
+    )?;
+    #[cfg(windows)]
+    {
+        std::process::Command::new(&path)
+            .arg("/UPDATE")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("打开安装包失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = path;
+        Err("当前平台暂不支持自动唤起安装".into())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -699,7 +828,7 @@ fn read_configured_root(default_root: &Path) -> PathBuf {
         .unwrap_or_else(|| default_root.to_path_buf())
 }
 
-fn default_data_dir() -> Option<PathBuf> {
+pub(crate) fn default_data_dir() -> Option<PathBuf> {
     crate::identity::cli_or_env_data_dir().or_else(nsh_core::element::data_dir)
 }
 
@@ -1346,7 +1475,7 @@ fn migrate_test_data_root_impl(
     let disabled_markers = collect_disabled_plugin_marker_names(&canon_active)?;
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
-    for name in MIGRATABLE_FILES {
+    for name in whitelisted_files_for_mode(crate::identity::IS_BETA) {
         let p = canon_active.join(name);
         match std::fs::symlink_metadata(&p) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -1434,7 +1563,7 @@ fn migrate_test_data_root_impl(
     let mut copied_records: Vec<(PathBuf, u64)> = Vec::new();
     let copy_and_commit: Result<(), String> = (|| {
         // 恢复默认位置时，旧授权、提案、过滤规则与插件停用标记不得覆盖当前目录中的状态。
-        for name in MIGRATABLE_FILES.iter().copied().chain([
+        for name in whitelisted_files_for_mode(crate::identity::IS_BETA).chain([
             crate::mcp::NSH_MCP_HISTORY_FILE,
             crate::mcp::NSH_MCP_PERSONA_FILE,
         ]) {
@@ -1498,7 +1627,7 @@ fn migrate_test_data_root_impl(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err("无法安全迁移 MCP 授权文件".into()),
         }
-        for &name in MIGRATABLE_FILES {
+        for name in whitelisted_files_for_mode(crate::identity::IS_BETA) {
             if cancel.load(Ordering::Acquire) {
                 return Err("已取消数据目录迁移".into());
             }
@@ -1638,7 +1767,7 @@ fn migrate_test_data_root_impl(
             cleanup_warnings.push(format!("{dir}（{err}）"));
         }
     }
-    for file in MIGRATABLE_FILES {
+    for file in whitelisted_files_for_mode(crate::identity::IS_BETA) {
         let src = canon_active.join(file);
         if let Ok(meta) = std::fs::symlink_metadata(&src)
             && !meta.file_type().is_symlink()
@@ -1707,25 +1836,14 @@ fn clean_whitelisted_entries(
     {
         return Ok(());
     }
-    for name in MIGRATABLE_FILES {
+    for name in whitelisted_files_for_mode(beta_isolated) {
         let p = root.join(name);
         if let Ok(meta) = std::fs::symlink_metadata(&p)
             && !meta.file_type().is_symlink()
+            && !crate::mcp::is_link_or_junction(&meta)
             && meta.is_file()
         {
             std::fs::remove_file(&p).map_err(|e| format!("删除 {name} 失败：{e}"))?;
-        }
-    }
-    if !beta_isolated {
-        for name in RESETTABLE_FORMAL_ARTIFACT_FILES {
-            let p = root.join(name);
-            if let Ok(meta) = std::fs::symlink_metadata(&p)
-                && !meta.file_type().is_symlink()
-                && !crate::mcp::is_link_or_junction(&meta)
-                && meta.is_file()
-            {
-                std::fs::remove_file(&p).map_err(|e| format!("删除 {name} 失败：{e}"))?;
-            }
         }
     }
     if let Ok(entries) = std::fs::read_dir(root) {
@@ -1847,6 +1965,7 @@ fn migration_blocker(s: Studio) -> Option<&'static str> {
         || s.lexicon.busy.get_untracked()
         || s.meeting_state.get_untracked().is_some()
         || s.lab.recording.get_untracked()
+        || s.history.retranscribing.get_untracked().is_some()
         || ime_busy
     {
         Some("请先结束当前录音、转写、模型下载、字幕输出、热词同步、输入法、插件、更新或数据目录任务后再试")
@@ -1864,6 +1983,10 @@ pub(crate) fn clear_diagnostic_logs(root: &Path) -> Result<usize, String> {
     let mut removed = 0usize;
     for entry in std::fs::read_dir(&dir).map_err(|e| format!("读取日志目录失败：{e}"))? {
         let entry = entry.map_err(|e| format!("枚举日志文件失败：{e}"))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_managed_diag_log_name(&name) {
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
             continue;
         };
@@ -1876,24 +1999,107 @@ pub(crate) fn clear_diagnostic_logs(root: &Path) -> Result<usize, String> {
     Ok(removed)
 }
 
-fn redact_diag_line(line: &str) -> String {
-    let mut out = crate::engine::redact_paths(line);
-    // 对常见凭据前缀与 Bearer token 做基础脱敏，防止意外写入日志。
-    for marker in ["Bearer ", "sk-", "gsk_", "xai-", "AIza"] {
-        let mut start = 0usize;
-        while let Some(rel) = out[start..].find(marker) {
-            let abs = start + rel + marker.len();
+fn redact_ascii_secret_marker(
+    out: &mut String,
+    marker: &str,
+    case_insensitive: bool,
+    min_len: usize,
+    is_val_char: impl Fn(char) -> bool,
+) {
+    let mlen = marker.len();
+    let mbytes = marker.as_bytes();
+    let mut pos = 0usize;
+    while pos + mlen <= out.len() {
+        let matched = if case_insensitive {
+            out.as_bytes()[pos..pos + mlen].eq_ignore_ascii_case(mbytes)
+        } else {
+            &out.as_bytes()[pos..pos + mlen] == mbytes
+        };
+        if matched {
+            let abs = pos + mlen;
             let end = out[abs..]
-                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+                .find(|c: char| !is_val_char(c))
                 .map_or(out.len(), |i| abs + i);
-            if end.saturating_sub(abs) >= 8 {
+            if end.saturating_sub(abs) >= min_len {
                 out.replace_range(abs..end, "***");
-                start = abs + 3;
+                pos = abs + 3;
             } else {
-                start = end;
+                pos = end.max(abs);
             }
+        } else if let Some(ch) = out[pos..].chars().next() {
+            pos += ch.len_utf8();
+        } else {
+            break;
         }
     }
+}
+
+fn redact_jwt_tokens(out: &mut String) {
+    let is_b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut pos = 0usize;
+    while pos + 3 <= out.len() {
+        let bytes = out.as_bytes();
+        let prev_ok = pos == 0 || !is_b64url(bytes[pos - 1]);
+        if prev_ok && &bytes[pos..pos + 3] == b"eyJ" {
+            let mut i = pos;
+            let s1_start = i;
+            while i < bytes.len() && is_b64url(bytes[i]) {
+                i += 1;
+            }
+            let s1_len = i - s1_start;
+            if s1_len >= 8 && i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                let s2_start = i;
+                while i < bytes.len() && is_b64url(bytes[i]) {
+                    i += 1;
+                }
+                let s2_len = i - s2_start;
+                if s2_len >= 8 && i < bytes.len() && bytes[i] == b'.' {
+                    i += 1;
+                    let s3_start = i;
+                    while i < bytes.len() && is_b64url(bytes[i]) {
+                        i += 1;
+                    }
+                    let s3_len = i - s3_start;
+                    if s3_len >= 8 {
+                        out.replace_range(pos..i, "***");
+                        pos += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = out[pos..].chars().next() {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+}
+
+fn redact_diag_line(line: &str) -> String {
+    let mut out = crate::engine::redact_paths(line);
+    let is_token_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=');
+    let is_query_val = |c: char| {
+        !(c.is_whitespace()
+            || matches!(
+                c,
+                '&' | '"' | '\'' | ')' | ']' | '}' | ',' | ';' | '>' | '<' | '#'
+            ))
+    };
+    for marker in ["Bearer ", "Basic "] {
+        redact_ascii_secret_marker(&mut out, marker, true, 8, is_token_char);
+    }
+    for marker in ["?key=", "&key=", "api_key=", "apikey=", "access_token="] {
+        redact_ascii_secret_marker(&mut out, marker, true, 4, is_query_val);
+    }
+    for marker in ["sk-", "gsk_", "xai-", "AIza"] {
+        redact_ascii_secret_marker(&mut out, marker, false, 8, |c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+        });
+    }
+    redact_jwt_tokens(&mut out);
     // 脱敏 11 位中国大陆手机号（含可选 +86 前缀），避免意外写入元数据日志。
     let bytes = out.as_bytes();
     let mut masked = String::with_capacity(out.len());
@@ -2001,13 +2207,13 @@ fn prune_log_category(
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let lower = name.to_ascii_lowercase();
+        if !is_managed_diag_log_name(&name) {
+            continue;
+        }
         let matches_cat = if is_content {
-            is_content_log_name(&name)
+            is_content_diag_log_name(&name)
         } else {
-            !is_content_log_name(&name)
-                && (lower.starts_with("say-it-") || lower.starts_with("runtime"))
-                && (lower.ends_with(".jsonl") || lower.ends_with(".log"))
+            is_runtime_diag_log_name(&name)
         };
         if !matches_cat {
             continue;
@@ -2178,13 +2384,15 @@ pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str
                 });
                 append_jsonl_line(&root, false, &record);
                 if let Some(body) = content_body {
+                    let sanitized_body =
+                        redact_diag_line(&crate::context::redact_sensitive_text(&body));
                     let content_record = serde_json::json!({
                         "timestampMs": ts,
                         "level": "content",
                         "event": tag_owned,
                         "platform": std::env::consts::OS,
                         "warning": "containsUserText",
-                        "content": { "text": body },
+                        "content": { "text": sanitized_body },
                     });
                     append_jsonl_line(&root, true, &content_record);
                 }
@@ -2297,12 +2505,20 @@ fn read_tail_capped(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn is_content_log_name(name: &str) -> bool {
+fn is_content_diag_log_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == CONTENT_LOG_FILE
-        || lower.starts_with("content-")
-        || lower.starts_with("say-it-content-")
-        || lower.starts_with("say-it-content.")
+    lower.starts_with("say-it-content-") && lower.ends_with(".jsonl")
+}
+
+fn is_runtime_diag_log_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !is_content_diag_log_name(&lower)
+        && lower.starts_with("say-it-")
+        && lower.ends_with(".jsonl")
+}
+
+fn is_managed_diag_log_name(name: &str) -> bool {
+    is_runtime_diag_log_name(name) || is_content_diag_log_name(name)
 }
 
 pub(crate) fn build_diagnostic_bundle(
@@ -2366,7 +2582,9 @@ pub(crate) fn build_diagnostic_bundle_full(
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !include_content && is_content_log_name(&name) {
+                let allowed = is_runtime_diag_log_name(&name)
+                    || (include_content && is_content_diag_log_name(&name));
+                if !allowed {
                     continue;
                 }
                 let remaining = MAX_BUNDLE_TOTAL_BYTES.saturating_sub(total_bytes);
@@ -3184,6 +3402,40 @@ pub fn check_updates_now(s: Studio, manual: bool) {
                 }
             }
         });
+        if manual && !s.exiting.get() && s.update_gen.get() == my_gen {
+            let app_has_update = s.update_check.with_untracked(|u| {
+                u.available.as_ref().is_some_and(|rel| {
+                    s.prefs
+                        .with_untracked(|p| p.updater.ignored_app_version != rel.version)
+                        || u.ready_path.is_some()
+                })
+            });
+            if !app_has_update {
+                let mut waited = 0u32;
+                while !s.exiting.get() && s.update_gen.get() == my_gen && waited < 150 {
+                    let loading_models = s.downloads.online_loading.try_get().unwrap_or(false);
+                    let loading_plugins = s.plugins.refreshing();
+                    if !loading_models && !loading_plugins {
+                        break;
+                    }
+                    timer(Duration::from_millis(80)).await;
+                    waited += 1;
+                }
+            }
+            if !s.exiting.get() && s.update_gen.get() == my_gen {
+                let installed = s.installed.get_untracked();
+                let extra_count = s.prefs.with_untracked(|p| {
+                    s.downloads.visible_update_count_untracked(p, installed)
+                        + s.plugins.update_count_untracked(p)
+                });
+                if (app_has_update || extra_count > 0)
+                    && !s.prefs.with_untracked(|p| p.needs_setup)
+                    && matches!(s.modal.get_untracked(), None | Some((Page::Settings, 0)))
+                {
+                    s.modal.set(Some(UPDATE_DIALOG));
+                }
+            }
+        }
     });
 }
 
@@ -3290,15 +3542,30 @@ fn install_downloaded_update(s: Studio) {
         });
         return;
     }
-    #[cfg(windows)]
+    let ime_busy = {
+        #[cfg(windows)]
+        {
+            s.ime.busy.get_untracked()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
     if s.audio_busy_untracked()
         || s.file_busy.get_untracked().is_some()
         || s.downloads.any_active_untracked()
         || s.plugins.busy.get_untracked()
+        || s.plugins.refreshing()
         || s.broadcast.busy.get_untracked()
+        || s.resetting.get_untracked()
+        || s.migrating_data_root.get_untracked()
+        || is_data_root_op_active()
+        || s.history.retranscribing.get_untracked().is_some()
+        || ime_busy
     {
         s.update_check.update(|u| {
-            u.error = "请先结束当前录音、转写、字幕输出或下载任务后再安装更新".into();
+            u.error = "请先结束当前录音、转写、字幕输出、输入法、插件、数据目录或下载任务后再安装更新".into();
         });
         return;
     }
@@ -3316,8 +3583,9 @@ fn install_downloaded_update(s: Studio) {
             return;
         }
     };
-    if let Err(err) = validate_update_install(
+    if let Err(err) = validate_update_install_for_channel(
         &wire.product_id,
+        &wire.channel,
         &dir,
         &wire.filename,
         wire.size_bytes,
@@ -3331,11 +3599,13 @@ fn install_downloaded_update(s: Studio) {
         u.error.clear();
     });
     spawn(async move {
+        let product_id = wire.product_id.clone();
+        let channel = wire.channel.clone();
         let filename = wire.filename.clone();
         let size_bytes = wire.size_bytes;
         let sha256 = wire.sha256.clone();
         let res = nsh_core::element::blocking(move || {
-            engine::cloud::updater_install(dir, filename, size_bytes, sha256)
+            launch_verified_installer(&product_id, &channel, &dir, &filename, size_bytes, &sha256)
         })
         .await
         .map_err(|e| e.to_string())
@@ -3350,8 +3620,11 @@ fn install_downloaded_update(s: Studio) {
                 #[cfg(not(windows))]
                 {
                     s.update_check.update(|u| u.installing = false);
-                    s.message
-                        .set("已打开安装包映像，请将应用拖入「应用程序」文件夹完成更新".into());
+                    s.message.set(
+                        "已打开安装包映像，即将退出旧版本以便拖入「应用程序」文件夹完成更新…"
+                            .into(),
+                    );
+                    s.quit();
                 }
             }
             Err(err) => {
@@ -4290,6 +4563,12 @@ pub fn mcp_section(s: Studio) -> View {
         ))
 }
 
+fn is_effective_beta_channel(channel: &str, version: &str) -> bool {
+    let ch = channel.trim();
+    let is_prerelease = version.contains('-');
+    ch == "beta" || ((ch == "auto" || ch.is_empty()) && is_prerelease)
+}
+
 pub fn update_section(s: Studio) -> View {
     let t = theme();
     let version = app_version();
@@ -4465,16 +4744,24 @@ pub fn update_section(s: Studio) -> View {
                         if !UPDATER_INSTALL_SUPPORTED {
                             1
                         } else {
-                            s.prefs.with(|p| usize::from(p.updater.channel == "beta"))
+                            s.prefs.with(|p| {
+                                usize::from(is_effective_beta_channel(&p.updater.channel, version))
+                            })
                         }
                     },
                     move |i| {
                         if !UPDATER_INSTALL_SUPPORTED {
                             return;
                         }
+                        let next = if i == 1 { "beta" } else { "stable" };
+                        if s.prefs.with_untracked(|p| p.updater.channel == next) {
+                            return;
+                        }
                         s.prefs.update(|p| {
-                            p.updater.channel = if i == 1 { "beta" } else { "stable" }.into();
+                            p.updater.channel = next.into();
                         });
+                        s.update_gen.with(|g| *g = g.wrapping_add(1));
+                        s.update_check.set(UpdateSnapshot::default());
                     },
                 )
                 .w(px(140.))
@@ -5866,7 +6153,7 @@ pub(crate) fn context_debug_window(s: Studio) -> AnyElement {
                     timer(Duration::from_millis(delay_ms)).await;
                 }
                 let res = nsh_core::element::blocking(move || {
-                    let Some((hwnd, _)) = crate::context::top_external_window() else {
+                    let Some((hwnd, _)) = crate::context::debug_target_window() else {
                         return Err("未检测到外部前台窗口".to_owned());
                     };
                     let ovr = match ocr_ovr.as_str() {
@@ -6499,14 +6786,22 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                                 &discovered,
                                             );
                                         }
-                                        nsh_core::storage::Storage::remove_item("preferences");
+                                        let reset_storage_res =
+                                            crate::settings::reset_storage_for_factory_reset();
+                                        if let Err(ref err) = reset_storage_res {
+                                            crate::dlog!("[reset] reset storage failed: {err}");
+                                        }
                                         s.history.reset_all();
                                         // 先清空内存中的初始化错误与旧偏好再解除只读保护，避免解冻瞬间触发的 effect 将旧配置回写磁盘。
                                         s.init_error.replace(None);
                                         s.prefs.set(fresh.clone());
                                         crate::settings::set_storage_corrupt_readonly(false);
                                         s.can_save.set(true);
-                                        let save_res = crate::settings::save(&fresh);
+                                        let _ = crate::settings::storage_remove_item(
+                                            "formal_pending_plugin_routes_v1",
+                                        );
+                                        let save_res = reset_storage_res
+                                            .and_then(|()| crate::settings::save(&fresh));
                                         let models = engine::Models::detect(&fresh);
                                         crate::lexicon_panel::invalidate_binding(s, true);
                                         s.plugins.rescan();
@@ -6640,31 +6935,40 @@ mod tests {
         let root = temp_dir("diagzip");
         std::fs::create_dir_all(root.join("logs")).unwrap();
         std::fs::create_dir_all(root.join("credentials")).unwrap();
-        std::fs::write(root.join("logs/runtime.log"), b"ok-line").unwrap();
-        std::fs::write(root.join("logs/say-it-content.log"), b"secret-live").unwrap();
-        std::fs::write(root.join("logs/content-2026.log"), b"secret-a").unwrap();
-        std::fs::write(root.join("logs/Say-It-Content-2026.log"), b"secret-b").unwrap();
+        std::fs::write(root.join("logs/say-it-2026-01-01-000.jsonl"), b"ok-line").unwrap();
+        std::fs::write(root.join("logs/say-it-content-2026-01-01-000.jsonl"), b"secret-live")
+            .unwrap();
+        std::fs::write(root.join("logs/Say-It-Content-2026-01-02-000.jsonl"), b"secret-b")
+            .unwrap();
+        std::fs::write(root.join("logs/unmanaged-note.txt"), b"should-not-touch").unwrap();
+        std::fs::write(root.join("logs/runtime.log"), b"legacy-not-whitelisted").unwrap();
         std::fs::write(root.join("credentials/vault.enc"), b"master-secret").unwrap();
 
         let no_content = build_diagnostic_bundle(Some(&root), br#"{"ok":true}"#, false).unwrap();
         let parsed_nc = parse_zip_entries(&no_content);
         let names_nc: Vec<_> = parsed_nc.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names_nc, vec!["meta.json", "logs/runtime.log"]);
+        assert_eq!(
+            names_nc,
+            vec!["meta.json", "logs/say-it-2026-01-01-000.jsonl"]
+        );
         assert_eq!(parsed_nc[1].1, b"ok-line");
 
         let with_content = build_diagnostic_bundle(Some(&root), br#"{"ok":true}"#, true).unwrap();
         let parsed_wc = parse_zip_entries(&with_content);
-        assert_eq!(parsed_wc.len(), 5);
+        assert_eq!(parsed_wc.len(), 4);
         assert!(parsed_wc
             .iter()
-            .any(|(n, d)| n == "logs/say-it-content.log" && d == b"secret-live"));
-        assert!(parsed_wc.iter().any(|(n, d)| n == "logs/content-2026.log" && d == b"secret-a"));
+            .any(|(n, d)| n == "logs/say-it-content-2026-01-01-000.jsonl" && d == b"secret-live"));
         assert!(parsed_wc
             .iter()
-            .any(|(n, d)| n == "logs/Say-It-Content-2026.log" && d == b"secret-b"));
+            .any(|(n, d)| n == "logs/Say-It-Content-2026-01-02-000.jsonl" && d == b"secret-b"));
+        assert!(!parsed_wc.iter().any(|(n, _)| n.contains("unmanaged-note")));
+        assert!(!parsed_wc.iter().any(|(n, _)| n.contains("runtime.log")));
         assert!(!parsed_wc.iter().any(|(n, _)| n.contains("credentials")));
 
-        assert_eq!(clear_diagnostic_logs(&root).unwrap(), 4);
+        assert_eq!(clear_diagnostic_logs(&root).unwrap(), 3);
+        assert!(root.join("logs/unmanaged-note.txt").is_file());
+        assert!(root.join("logs/runtime.log").is_file());
         assert!(root.join("credentials/vault.enc").is_file());
 
         // 结构化脱敏保留摘要指标并脱敏敏感键名与路径
@@ -6690,11 +6994,13 @@ mod tests {
         assert!(validate_diag_export_path(&outside.join("diag.zip"), Some(&root), None).is_ok());
         let _ = std::fs::remove_dir_all(&outside);
 
-        // 总字节上限裁剪：旧常规日志超限时删除最旧文件且不碰正文日志
+        // 总字节上限裁剪：旧常规日志超限时删除最旧文件，且不碰正文日志与非托管 .log 文件
         let logs_dir = root.join("logs");
         std::fs::write(logs_dir.join("say-it-2026-01-01-000.jsonl"), vec![b'a'; 120]).unwrap();
         std::fs::write(logs_dir.join("say-it-2026-01-02-000.jsonl"), vec![b'b'; 120]).unwrap();
         std::fs::write(logs_dir.join("say-it-content-2026-01-01-000.jsonl"), vec![b'c'; 120]).unwrap();
+        std::fs::write(logs_dir.join("runtime.log"), vec![b'd'; 200]).unwrap();
+        std::fs::write(logs_dir.join("say-it-legacy.log"), vec![b'e'; 200]).unwrap();
         prune_log_category(
             &logs_dir,
             false,
@@ -6705,6 +7011,8 @@ mod tests {
         assert!(!logs_dir.join("say-it-2026-01-01-000.jsonl").exists());
         assert!(logs_dir.join("say-it-2026-01-02-000.jsonl").exists());
         assert!(logs_dir.join("say-it-content-2026-01-01-000.jsonl").exists());
+        assert!(logs_dir.join("runtime.log").exists());
+        assert!(logs_dir.join("say-it-legacy.log").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -7321,6 +7629,57 @@ mod tests {
     }
 
     #[test]
+    fn redact_diag_line_masks_query_keys_basic_auth_and_jwt() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let raw = format!(
+            "GET https://api.example.com/v1?key=secretKey99&api_key=myApiKey123&access_token=tok_abc987654 | Authorization: Basic dXNlcjpwYXNzMTIzNA== | jwt={jwt}"
+        );
+        let cleaned = redact_diag_line(&raw);
+        assert!(!cleaned.contains("secretKey99"), "{cleaned}");
+        assert!(!cleaned.contains("myApiKey123"), "{cleaned}");
+        assert!(!cleaned.contains("tok_abc987654"), "{cleaned}");
+        assert!(!cleaned.contains("dXNlcjpwYXNzMTIzNA=="), "{cleaned}");
+        assert!(!cleaned.contains("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"), "{cleaned}");
+        assert!(cleaned.contains("?key=***"), "{cleaned}");
+        assert!(cleaned.contains("api_key=***"), "{cleaned}");
+        assert!(cleaned.contains("access_token=***"), "{cleaned}");
+        assert!(cleaned.contains("Basic ***"), "{cleaned}");
+    }
+
+    #[test]
+    fn validate_update_install_for_channel_enforces_real_channel() {
+        let ext = expected_installer_ext();
+        let prod_name = format!("SayIt_2.2.12_x64-setup{ext}");
+        let dir = temp_dir("upd-channel");
+        std::fs::write(dir.join(&prod_name), b"installer-bytes").unwrap();
+        if !crate::identity::IS_BETA {
+            assert!(
+                validate_update_install_for_channel(
+                    "com.henjicc.sayit",
+                    "beta",
+                    &dir,
+                    &prod_name,
+                    15,
+                    &"b".repeat(64)
+                )
+                .is_ok()
+            );
+            assert!(
+                validate_update_install_for_channel(
+                    "com.henjicc.sayit",
+                    "nightly",
+                    &dir,
+                    &prod_name,
+                    15,
+                    &"b".repeat(64)
+                )
+                .is_err()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn disabled_plugin_markers_migrate_with_data_dir_and_formal_artifacts_delete_on_reset() {
         let _serial = test_data_root_lock();
         let _restore_slot = RootSlotRestore::capture();
@@ -7424,5 +7783,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&target_parent);
         let _ = std::fs::remove_dir_all(&reset_default);
         let _ = std::fs::remove_dir_all(&reset_active);
+
+        // Beta 隔离模式重置绝不得删除正式版残留文件（即使不含 say-it-state.json）。
+        let beta_dir = temp_dir("reset-beta-preserve-formal");
+        for name in [
+            "say-it-state.json.bak",
+            "history.sqlite3.pre-native-upgrade.bak",
+            "history.sqlite3.pre-native-upgrade.bak-wal",
+            "model-hashes.json",
+        ] {
+            std::fs::write(beta_dir.join(name), b"keep-formal").unwrap();
+        }
+        std::fs::write(beta_dir.join("subtitle-filter.json"), b"remove-common").unwrap();
+        clean_whitelisted_entries(&beta_dir, true, true).unwrap();
+        assert!(!beta_dir.join("subtitle-filter.json").exists());
+        for name in [
+            "say-it-state.json.bak",
+            "history.sqlite3.pre-native-upgrade.bak",
+            "history.sqlite3.pre-native-upgrade.bak-wal",
+            "model-hashes.json",
+        ] {
+            assert!(
+                beta_dir.join(name).is_file(),
+                "beta_isolated must not remove formal file {name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&beta_dir);
+    }
+
+    #[test]
+    fn effective_beta_channel_highlights_prerelease_auto_as_beta() {
+        assert!(is_effective_beta_channel("beta", "2.3.0"));
+        assert!(is_effective_beta_channel("beta", "2.3.0-beta.1"));
+        assert!(!is_effective_beta_channel("stable", "2.3.0-beta.1"));
+        assert!(!is_effective_beta_channel("stable", "2.3.0"));
+        assert!(is_effective_beta_channel("auto", "2.3.0-beta.1"));
+        assert!(!is_effective_beta_channel("auto", "2.3.0"));
+        assert!(is_effective_beta_channel("", "2.3.0-rc.1"));
+        assert!(!is_effective_beta_channel("", "2.3.0"));
     }
 }

@@ -201,9 +201,6 @@ fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<T
                 continue;
             }
             Some(Event::Sample(sample)) => {
-                if sample.button_down {
-                    shake.reset_all();
-                }
                 if options.shake {
                     shake.push(sample)
                 }
@@ -378,6 +375,7 @@ async fn handle(s: Studio, event: Trigger) {
                 || {
                     delivery::local_window()
                         && s.page.get_untracked() == Page::Dictation
+                        && s.layout.get_untracked() != crate::application::Layout::Pro
                         && s.trying.get_untracked()
                 },
                 |(_, origin)| matches!(origin, Origin::Shake | Origin::Rapid),
@@ -392,6 +390,7 @@ async fn handle(s: Studio, event: Trigger) {
         .target
         .map_or_else(delivery::local_window, Target::is_own_process)
         && s.page.get_untracked() == Page::Dictation
+        && s.layout.get_untracked() != crate::application::Layout::Pro
         && s.trying.get_untracked()
         && s.modal.get_untracked().is_none();
     if event.origin == Origin::Rapid && event.options.input_only && !inline_trial {

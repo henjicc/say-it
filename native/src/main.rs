@@ -69,7 +69,9 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    let root = nsh_core::element::Root::new::<sayit_nsh::SayIt>(|| ()).app_id(sayit_nsh::ID);
+    let root = nsh_core::element::Root::new::<sayit_nsh::SayIt>(|| ())
+        .app_id(sayit_nsh::ID)
+        .url_schemes([nsh_core::file_type::FILE_SCHEME]);
     #[cfg(windows)]
     {
         use nsh_platform_windows::{AppOptions, AppSource, Limits, run_app};

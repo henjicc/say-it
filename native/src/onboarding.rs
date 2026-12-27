@@ -239,6 +239,10 @@ pub(crate) mod mac_perm {
 
     #[cfg(target_os = "macos")]
     pub(crate) async fn request_accessibility_async() -> bool {
+        let _ = nsh_core::element::blocking(
+            crate::macos_native::reset_stale_accessibility_tcc,
+        )
+        .await;
         let ok = nsh_core::element::run_on_main_thread(|| unsafe {
             let keys = [kAXTrustedCheckOptionPrompt];
             let values = [kCFBooleanTrue];
@@ -271,6 +275,10 @@ pub(crate) mod mac_perm {
 
     #[cfg(target_os = "macos")]
     pub(crate) async fn request_accessibility_result() -> Result<bool, String> {
+        let _ = nsh_core::element::blocking(
+            crate::macos_native::reset_stale_accessibility_tcc,
+        )
+        .await;
         let ok = nsh_core::element::run_on_main_thread(|| unsafe {
             let keys = [kAXTrustedCheckOptionPrompt];
             let values = [kCFBooleanTrue];
@@ -408,6 +416,7 @@ pub(crate) fn permission_callout(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MicPermission {
     Allowed,
+    NotDetermined,
     Denied,
     Restricted,
 }
@@ -457,10 +466,12 @@ pub(crate) fn microphone_permission_status() -> MicPermission {
                 sel_registerName(c"authorizationStatusForMediaType:".as_ptr()),
                 AVMediaTypeAudio,
             );
-            // AVAuthorizationStatusRestricted = 1, AVAuthorizationStatusDenied = 2
+            // AVAuthorizationStatusNotDetermined = 0, Restricted = 1, Denied = 2, Authorized = 3
             match status {
+                0 => MicPermission::NotDetermined,
                 1 => MicPermission::Restricted,
                 2 => MicPermission::Denied,
+                3 => MicPermission::Allowed,
                 _ => MicPermission::Allowed,
             }
         }
@@ -472,7 +483,10 @@ pub(crate) fn microphone_permission_status() -> MicPermission {
 }
 
 pub(crate) fn microphone_permission_denied() -> bool {
-    microphone_permission_status() != MicPermission::Allowed
+    matches!(
+        microphone_permission_status(),
+        MicPermission::Denied | MicPermission::Restricted
+    )
 }
 
 fn open_mic_privacy_settings() {
@@ -1481,7 +1495,11 @@ impl Guide {
                         .px(px(12.))
                         .py(px(8.))
                         .child(line(
-                            "数据目录已变更，需重启测试版生效。为避免模型落入旧目录，请先完成引导并在重启后再下载。",
+                            if crate::identity::IS_BETA {
+                                "数据目录已变更，需重启测试版生效。为避免模型落入旧目录，请先完成引导并在重启后再下载。"
+                            } else {
+                                "数据目录已变更，需重启应用生效。为避免模型落入旧目录，请先完成引导并在重启后再下载。"
+                            },
                             12.,
                             t.warn,
                         ))
@@ -2697,6 +2715,7 @@ impl Guide {
                         keep_loaded: cp.keep_loaded,
                         command: cp.command,
                         args: cp.args,
+                        acp_snapshot: None,
                     };
                     let probe = nsh_core::element::blocking(move || {
                         engine::cloud::acp_request(engine::cloud::wire::AcpRequest::Probe(wire))
@@ -2774,6 +2793,7 @@ impl Guide {
                 keep_loaded: cp.keep_loaded,
                 command: cp.command,
                 args: cp.args,
+                acp_snapshot: None,
             };
             spawn(async move {
                 let res = nsh_core::element::blocking(move || {
@@ -3797,6 +3817,7 @@ impl Guide {
                             keep_loaded: cp.keep_loaded,
                             command: cp.command.clone(),
                             args: cp.args.clone(),
+                            acp_snapshot: None,
                         };
                         let draft_key = draft.assistant_keys[2].clone();
                         self.acp_submitting.set(true);
@@ -4505,18 +4526,20 @@ pub fn show(s: Studio) -> AnyElement {
     }
 
     let initial_root = if s.preview {
+        let preview_dir = PathBuf::from(format!(
+            r"C:\Users\example\AppData\Local\{}",
+            crate::identity::PRODUCT_ID
+        ));
         DataRootStatus {
-            active_root: PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta"),
-            configured_root: PathBuf::from(
-                r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta",
-            ),
-            default_root: PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta"),
+            active_root: preview_dir.clone(),
+            configured_root: preview_dir.clone(),
+            default_root: preview_dir,
             is_custom: false,
             restart_required: false,
             fallback_notice: None,
         }
     } else if let (Some(def), Some(active)) = (
-        nsh_core::element::data_dir(),
+        settings_ext::default_data_dir(),
         settings_ext::effective_data_dir(),
     ) {
         settings_ext::load_data_root_status(&def, &active)
@@ -4571,7 +4594,7 @@ pub fn show(s: Studio) -> AnyElement {
         effect(move || {
             let _ = s.data_root_rev.get();
             if let (Some(def), Some(active)) = (
-                nsh_core::element::data_dir(),
+                settings_ext::default_data_dir(),
                 settings_ext::effective_data_dir(),
             ) {
                 data_root_sig.set(settings_ext::load_data_root_status(&def, &active));

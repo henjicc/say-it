@@ -2783,7 +2783,14 @@ fn collect(s: Studio) -> View {
                         return;
                     }
                     if directory().is_none() {
-                        s.message.set("找不到测试版数据目录".into());
+                        s.message.set(
+                            if crate::identity::IS_BETA {
+                                "找不到测试版数据目录"
+                            } else {
+                                "找不到数据目录"
+                            }
+                            .into(),
+                        );
                         return;
                     }
                     value.update(|v| *v = !*v);
@@ -2804,7 +2811,10 @@ fn collect(s: Studio) -> View {
         );
     }
     let dir_display = if s.preview {
-        r"C:\Users\example\AppData\Roaming\com.henjicc.sayit.nshbeta\dev-traces".to_owned()
+        format!(
+            r"C:\Users\example\AppData\Local\{}\dev-traces",
+            crate::identity::PRODUCT_ID
+        )
     } else {
         directory()
             .map(|p| p.display().to_string())
@@ -2839,7 +2849,14 @@ fn collect(s: Studio) -> View {
             .when(!s.preview, |v| {
                 v.child(secondary("打开文件夹", move || {
                     let Some(path) = directory() else {
-                        s.message.set("找不到测试版数据目录".into());
+                        s.message.set(
+                            if crate::identity::IS_BETA {
+                                "找不到测试版数据目录"
+                            } else {
+                                "找不到数据目录"
+                            }
+                            .into(),
+                        );
                         return;
                     };
                     if !path.exists() {
@@ -3087,7 +3104,14 @@ impl Tools {
             return None;
         }
         let Some(directory) = directory() else {
-            s.message.set("找不到测试版数据目录，已跳过采集".into());
+            s.message.set(
+                if crate::identity::IS_BETA {
+                    "找不到测试版数据目录，已跳过采集"
+                } else {
+                    "找不到数据目录，已跳过采集"
+                }
+                .into(),
+            );
             return None;
         };
         Some(engine::trace::Trace {

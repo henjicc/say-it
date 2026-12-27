@@ -29,15 +29,16 @@ test("常规 Rust + 前端功能改动只跑受影响模块，不跑无关子 cr
   );
 
   const commands = steps.map((s) => `${s.command} ${s.args.join(" ")}`);
-  assert.equal(steps.length, 3);
+  assert.equal(steps.length, 4);
   assert.equal(commands[0], "npm run typecheck");
   assert.match(commands[1], /^npx vitest related .*ui\/src\/i18n\/i18n\.test\.tsx.*--run --passWithNoTests$/);
   // desktop/mod.rs 应被同目录的 desktop/system_mute.rs 收敛，不扩大到整个 desktop::；
-  // macOS 专属文件在 Windows 上不参与过滤。
+  // macOS 专属文件在 Windows 上不参与过滤；被 native 复用的 desktop/system_mute.rs 同步触发 native:test。
   assert.equal(
     commands[2],
     "node scripts/run-rust-tests.mjs --bin say-it -- application::dictation desktop::system_mute",
   );
+  assert.equal(commands[3], "npm run native:test");
   for (const cmd of commands) {
     assert.doesNotMatch(cmd, /overlay-core|llm-engine|context-probe|ui:build|sdk-runtime/);
   }
@@ -61,7 +62,10 @@ test("改动特定子 crate 才触发对应子 crate 检查", () => {
   const core = planChecks(["src-tauri/crates/overlay-core/src/lib.rs"], { platform: "win32" });
   assert.deepEqual(
     core.steps.map((s) => `${s.command} ${s.args.join(" ")}`),
-    ["cargo test --manifest-path src-tauri/Cargo.toml -p sayit-overlay-core"],
+    [
+      "cargo test --manifest-path src-tauri/Cargo.toml -p sayit-overlay-core",
+      "npm run native:test",
+    ],
   );
 
   const mac = planChecks(["src-tauri/crates/overlay-macos/src/lib.rs"], { platform: "win32" });
@@ -73,7 +77,7 @@ test("改动特定子 crate 才触发对应子 crate 检查", () => {
   const sdkHost = planChecks(["src-tauri/crates/sayit-sdk-host/src/host.rs"], { platform: "win32" });
   assert.deepEqual(
     sdkHost.steps.map((s) => `${s.command} ${s.args.join(" ")}`),
-    ["npm run test:rust -- -p sayit-sdk-host"],
+    ["npm run test:rust -- -p sayit-sdk-host", "npm run native:test"],
   );
 });
 

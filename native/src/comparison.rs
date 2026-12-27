@@ -87,7 +87,11 @@ fn running(s: Studio) -> bool {
 }
 fn toggle(s: Studio) {
     if running(s) {
-        s.stop();
+        if matches!(s.busy.get_untracked(), Some((Page::Models, Activity::Mic))) {
+            s.stop();
+        } else {
+            s.cancel_active();
+        }
         return;
     }
     s.comparison.global_error.set(String::new());
@@ -108,6 +112,19 @@ fn toggle(s: Studio) {
     s.comparison.clear();
     s.start(Page::Models, source)
 }
+fn format_cell_body(text: &str, partial: &str) -> String {
+    if text.is_empty() && partial.is_empty() {
+        return "—".into();
+    }
+    if text.is_empty() {
+        return partial.to_owned();
+    }
+    if partial.is_empty() {
+        return text.to_owned();
+    }
+    format!("{text}\n{partial}")
+}
+
 fn result(s: Studio, model_key: String) -> View {
     let t = theme();
     let key = stored(model_key);
@@ -118,10 +135,7 @@ fn result(s: Studio, model_key: String) -> View {
     };
     let body = move || {
         let c = cell_of();
-        if c.text.is_empty() && c.partial.is_empty() {
-            return "—".into();
-        }
-        format!("{}{}", c.text, c.partial)
+        format_cell_body(&c.text, &c.partial)
     };
     let error_msg = move || cell_of().error.unwrap_or_default();
     let status = computed(move || {
@@ -250,7 +264,7 @@ pub fn panel(s: Studio) -> View {
             .flatten()
             .is_some_and(|v| v.0 == Page::Models)
         {
-            s.stop()
+            s.cancel_active();
         }
     });
     view()
@@ -496,4 +510,17 @@ pub fn panel(s: Studio) -> View {
                         )),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_cell_body_separates_finals_and_partial_with_newline() {
+        assert_eq!(format_cell_body("", ""), "—");
+        assert_eq!(format_cell_body("", "正在说"), "正在说");
+        assert_eq!(format_cell_body("第一句", ""), "第一句");
+        assert_eq!(format_cell_body("第一句", "第二句草稿"), "第一句\n第二句草稿");
+    }
 }
