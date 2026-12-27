@@ -847,7 +847,14 @@ impl<T: TextEngine> OverlayModel<T> for Indicator<T::Layout> {
                 self.sync_interactive(&mut ops);
                 ops.push(WindowOp::Action(action));
             }
-            UiInput::RightClick(_) => return vec![WindowOp::Action(IndicatorAction::Cancel)],
+            UiInput::RightClick(_) => {
+                if !self.state.is_some_and(IndicatorState::is_pill) {
+                    return Vec::new();
+                }
+                let mut ops = self.begin_exit();
+                ops.push(WindowOp::Action(IndicatorAction::Cancel));
+                return ops;
+            }
         }
         ops
     }
@@ -1809,15 +1816,11 @@ mod tests {
             (((pill.top + pill.bottom) / 2.0) * scale) as i32,
         );
         let mut pointer = UiPointer::<IndicatorAction>::default();
-        // 录音中：右键取消；悬停显示手形光标但不展开胶囊；左键直接结束识别并切入处理中。
+        // 录音中：悬停显示手形光标但不展开胶囊；左键直接结束识别并切入处理中；右键立刻退场并取消。
         let hit = <Model as OverlayModel<FakeText>>::hit(&model);
         assert_eq!(
             pointer.event(PointerEvent::RightUp { client: inside }, &hit),
             vec![PointerStep::Model(UiInput::RightClick(PILL_ID))]
-        );
-        assert_eq!(
-            model.input(UiInput::RightClick(PILL_ID), &cx(now, &text)),
-            vec![WindowOp::Action(IndicatorAction::Cancel)]
         );
         model.input(UiInput::Hover(Some(PILL_ID)), &cx(now, &text));
         assert_eq!(model.pill_target(), PILL_W_RECORDING);
@@ -1831,18 +1834,22 @@ mod tests {
             ]
         );
         assert_eq!(model.state, Some(IndicatorState::Processing));
-        // 处理中左键与悬停均无反应，右键仍可取消。
+        // 处理中左键与悬停均无反应，右键立刻退场并取消。
         let hit = <Model as OverlayModel<FakeText>>::hit(&model);
         assert_eq!(pointer.cursor(&hit), CursorShape::Arrow);
         assert!(model.input(UiInput::Click(PILL_ID), &cx(now, &text)).is_empty());
         // 点在胶囊外不触发。
         assert!(pointer.event(PointerEvent::RightUp { client: (2, 2) }, &hit).is_empty());
+        let cancel_ops = model.input(UiInput::RightClick(PILL_ID), &cx(now, &text));
+        assert!(cancel_ops.contains(&WindowOp::SetInteractive(false)));
+        assert!(cancel_ops.contains(&WindowOp::Action(IndicatorAction::Cancel)));
+        assert!(<Model as OverlayModel<FakeText>>::wants_frames(&model, now));
 
         let ops = model.apply(
             Command::SetState(IndicatorState::SmartProcessing),
             &cx(now, &text),
         );
-        assert!(!ops.contains(&WindowOp::SetInteractive(false)));
+        assert!(ops.contains(&WindowOp::SetInteractive(true)));
         settled(&mut model, now, &text);
         model.prepare_frame(&cx(now, &text));
         let hit = <Model as OverlayModel<FakeText>>::hit(&model);

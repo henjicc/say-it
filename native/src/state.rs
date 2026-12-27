@@ -3007,6 +3007,7 @@ impl Studio {
     pub fn cancel_active(self) {
         self.task
             .with(|task| task.cancel.store(true, Ordering::Release));
+        crate::indicator::hide_before_inject();
         self.stop();
     }
 

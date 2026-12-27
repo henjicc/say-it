@@ -67,13 +67,16 @@ impl OverlaySpec for Capsule {
         if crate::developer::is_preview_indicator() {
             return;
         }
-        let controls = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(c) = controls.as_ref() else { return };
+        let mut controls = CONTROLS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = controls.as_mut() else { return };
         let Some(stop) = c.stop.upgrade() else { return };
         match action {
             IndicatorAction::Stop => stop.request(),
             IndicatorAction::SkipSmartProcessing => stop.skip_smart(),
             IndicatorAction::Cancel => {
+                // 屏蔽滞后的电平/状态更新，并向命令队列尾追加一次幂等 Hide，覆盖此前已入队尚未消费的 SetState。
+                c.hidden_for_inject = true;
+                host::post_if_started::<Capsule>(Command::Hide);
                 if let Some(cancel) = c.cancel.upgrade() {
                     cancel.store(true, Ordering::Release);
                 }

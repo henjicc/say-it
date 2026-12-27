@@ -2107,9 +2107,20 @@ pub struct RealtimeSession {
 
 impl RealtimeSession {
     pub fn start(
-        mut req: SpeechRequest,
+        req: SpeechRequest,
         on_event: impl FnMut(RealtimeEvent) + Send + 'static,
     ) -> Result<Self, String> {
+        Self::start_with_cancel(req, CancelFlag::new(false), on_event)
+    }
+
+    pub fn start_with_cancel(
+        mut req: SpeechRequest,
+        cancel_flag: CancelFlag,
+        on_event: impl FnMut(RealtimeEvent) + Send + 'static,
+    ) -> Result<Self, String> {
+        if cancel_flag.is_cancelled() {
+            return Err("识别已取消".into());
+        }
         if req.audio.is_some() {
             return Err("实时识别会话不接受音频文件路径".into());
         }
@@ -2122,7 +2133,7 @@ impl RealtimeSession {
             && req.interpret.is_none()
             && req.provider == providers::apple_speech::PROVIDER_ID
         {
-            return Self::start_apple_speech(on_event);
+            return Self::start_apple_speech(cancel_flag, on_event);
         }
 
         let interpret = req.interpret.clone();
@@ -2130,7 +2141,6 @@ impl RealtimeSession {
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let finish_requested = Arc::new(AtomicBool::new(false));
         let finish_notify = Arc::new(tokio::sync::Notify::new());
-        let cancel_flag = CancelFlag::new(false);
         let worker_cancel = cancel_flag.inner();
         let worker_finish_flag = Arc::clone(&finish_requested);
         let worker_finish_notify = Arc::clone(&finish_notify);
@@ -2174,12 +2184,12 @@ impl RealtimeSession {
 
     #[cfg(target_os = "macos")]
     fn start_apple_speech(
+        cancel_flag: CancelFlag,
         on_event: impl FnMut(RealtimeEvent) + Send + 'static,
     ) -> Result<Self, String> {
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let finish_requested = Arc::new(AtomicBool::new(false));
         let finish_notify = Arc::new(tokio::sync::Notify::new());
-        let cancel_flag = CancelFlag::new(false);
         let worker_cancel = cancel_flag.inner();
         let worker_finish_flag = Arc::clone(&finish_requested);
         let worker_finish_notify = Arc::clone(&finish_notify);
@@ -2686,15 +2696,31 @@ fn run_apple_speech_realtime(
         let _ = startup_tx.send(Err(err));
         return RealtimeOutcome::StartupFailed;
     }
+    if cancelled.load(Ordering::Acquire) {
+        let _ = startup_tx.send(Err("识别已取消".into()));
+        return RealtimeOutcome::StartupFailed;
+    }
     if !capability.installed {
-        match crate::async_rt::block_on(providers::apple_speech::prepare()) {
+        let prepared = crate::async_rt::block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => Err("识别已取消".to_owned()),
+                res = providers::apple_speech::prepare() => {
+                    res.map_err(|e| format!("准备 Apple 本地语音识别资源失败：{e}"))
+                }
+            }
+        });
+        match prepared {
             Ok(next) => capability = next,
-            Err(e) => {
-                let err = format!("准备 Apple 本地语音识别资源失败：{e}");
+            Err(err) => {
                 let _ = startup_tx.send(Err(err));
                 return RealtimeOutcome::StartupFailed;
             }
         }
+    }
+    if cancelled.load(Ordering::Acquire) {
+        let _ = startup_tx.send(Err("识别已取消".into()));
+        return RealtimeOutcome::StartupFailed;
     }
     if !capability.available || !capability.installed {
         let err = "macOS 未能准备当前系统语言的本地语音识别资源".to_owned();
@@ -2737,7 +2763,14 @@ fn run_apple_speech_realtime(
                     String::from_utf8_lossy(&output.stderr).trim()
                 ));
             }
-            let accepted = tokio::time::timeout(Duration::from_secs(15), listener.accept()).await;
+            let accepted = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => {
+                    let _ = std::fs::remove_file(&socket_path);
+                    return Err("识别已取消".into());
+                }
+                res = tokio::time::timeout(Duration::from_secs(15), listener.accept()) => res,
+            };
             let _ = std::fs::remove_file(&socket_path);
             let (stream, _) = accepted
                 .map_err(|_| "等待 Apple 开发语音辅助进程连接超时".to_string())?
@@ -4706,6 +4739,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(cancel_err.contains("已取消"), "unexpected error: {cancel_err}");
+    }
+
+    #[test]
+    fn realtime_session_start_with_cancel_aborts_immediately_when_pre_cancelled() {
+        let cancel = CancelFlag::new(true);
+        let req = SpeechRequest {
+            product_id: PRODUCT_ID_PRODUCTION.into(),
+            interpret: None,
+            extension: None,
+            translation: None,
+            model: "fun-asr-realtime".into(),
+            provider: "bailian".into(),
+            key: SecretString::default(),
+            extra_secrets: BTreeMap::new(),
+            browser_session: None,
+            provider_config: serde_json::Map::new(),
+            audio: None,
+            weighted_terms: Vec::new(),
+            context: String::new(),
+            bailian: BailianOptions::default(),
+            bailian_vocab_ids: BTreeMap::new(),
+            language_hints: None,
+            diarization_enabled: false,
+            speaker_count: None,
+        };
+        let err = match RealtimeSession::start_with_cancel(req, cancel, |_| {}) {
+            Ok(_) => panic!("预取消的实时会话不应继续启动"),
+            Err(err) => err,
+        };
+        assert!(err.contains("已取消"), "实际错误：{err}");
     }
 
     #[test]

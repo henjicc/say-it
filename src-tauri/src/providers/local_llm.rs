@@ -1955,6 +1955,42 @@ pub fn release_if_idle(plugin_id: &str) -> bool {
     true
 }
 
+/// 仅在当前无活跃听写/整理推理且未在加载中时释放非目标的本地润色子进程（不触碰独立输入法模型）。
+/// 返回 `true` 表示已确认不存在多余的润色子进程；返回 `false` 表示当前正忙，需稍后重试。
+pub fn release_polish_if_idle(keep_plugin_id: Option<&str>) -> bool {
+    if let Ok(mut resident) = runtime().resident.lock() {
+        if keep_plugin_id.is_none() || resident.plugin_id.as_deref() != keep_plugin_id {
+            *resident = Resident::default();
+        }
+    }
+    if let Ok(mut speculation) = runtime().speculation.lock() {
+        if speculation
+            .latest
+            .as_ref()
+            .is_some_and(|(spec, _)| keep_plugin_id.is_none_or(|keep| spec.plugin_id != keep))
+        {
+            speculation.latest = None;
+        }
+    }
+    if runtime().arbiter.active_dictation.load(Ordering::Acquire) > 0 {
+        return false;
+    }
+    let process = match runtime().process.try_lock() {
+        Ok(mut slot) => {
+            let obsolete = slot.as_ref().is_some_and(|process| {
+                keep_plugin_id.is_none_or(|keep| process.plugin_id != keep)
+            });
+            obsolete.then(|| slot.take()).flatten()
+        }
+        Err(_) => return false,
+    };
+    if process.is_some() {
+        runtime().vram_demoted.store(false, Ordering::Release);
+    }
+    terminate_process_sync(process);
+    true
+}
+
 /// 听写一开始就把模型加载好，说话的时间正好用来加载。识别模型在关键路径上，先等它加载完。
 pub async fn prewarm(spec: &LocalModelSpec) -> Result<(), String> {
     if let Ok(mut speculation) = runtime().speculation.lock() {
@@ -2097,6 +2133,37 @@ pub fn release(plugin_id: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_polish_if_idle_clears_mismatched_resident_and_keeps_target() {
+        {
+            let mut resident = runtime().resident.lock().unwrap();
+            *resident = Resident {
+                plugin_id: Some("local-polish-4b".into()),
+                loading: false,
+                load_error: None,
+            };
+        }
+        assert!(release_polish_if_idle(Some("local-polish-4b")));
+        assert_eq!(
+            runtime().resident.lock().unwrap().plugin_id.as_deref(),
+            Some("local-polish-4b")
+        );
+
+        assert!(release_polish_if_idle(Some("local-polish-1.7b")));
+        assert_eq!(runtime().resident.lock().unwrap().plugin_id, None);
+
+        {
+            let mut resident = runtime().resident.lock().unwrap();
+            *resident = Resident {
+                plugin_id: Some("local-polish-4b".into()),
+                loading: false,
+                load_error: None,
+            };
+        }
+        assert!(release_polish_if_idle(None));
+        assert_eq!(runtime().resident.lock().unwrap().plugin_id, None);
+    }
 
     /// 松手后的整段重识别常在开头改字，上一版结果仍要能当草稿；换成另一段话时不用。
     #[test]

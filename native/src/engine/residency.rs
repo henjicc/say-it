@@ -1,7 +1,7 @@
 //! 驻留计划只保留选中的模型权重。音频流、热词、取消信号和上下文由各次任务独立持有。
 use super::*;
 use crate::{application::LocalModelMode, state::Studio};
-use nsh_core::prelude::{spawn, timer};
+use nsh_core::prelude::{computed, effect, spawn, timer};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
@@ -195,7 +195,20 @@ static EXTRA_RELEASE: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Default::defa
 static SUSPENDED_PACKS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
 static RELEASE_ACKS: LazyLock<Mutex<Vec<std::sync::mpsc::SyncSender<()>>>> =
     LazyLock::new(Default::default);
+static POLISH_RECONCILE: AtomicBool = AtomicBool::new(false);
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn wake() {
+    POLISH_RECONCILE.store(true, Ordering::Release);
+    WAKE.notify_one();
+}
+
+fn release_unwanted_polish(keep_plugin_id: Option<&str>) {
+    if !sayit_sdk_host::local_llm::release_polish_if_idle(keep_plugin_id) {
+        POLISH_RECONCILE.store(true, Ordering::Release);
+        FAST_RECHECK.store(true, Ordering::Release);
+    }
+}
 #[cfg(windows)]
 const VRAM_HEALTH_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 #[cfg(windows)]
@@ -244,17 +257,23 @@ pub(crate) fn suspend_pack_blocking(plugin_id: &str) -> SuspendPackGuard {
         .find(|p| p.manifest().id == plugin_id);
     if let Some(pack) = builtin {
         match pack {
-            Package::Text(_) => TEXT.select(None),
+            Package::Text(_) => {
+                TEXT.select(None);
+                sayit_sdk_host::local_llm::release(Some(plugin_id));
+            }
             _ => recognition::release_one(pack),
         }
     } else {
         recognition::release_extra(plugin_id);
         if let Some(extra) = crate::packs::find_installed_extra_pack(plugin_id)
             && extra.kind() == crate::packs::ExtraPackKind::Polish
-            && let Ok(file) = extra.model_file()
-            && TEXT.loaded(&file).is_some()
         {
-            TEXT.select(None);
+            if let Ok(file) = extra.model_file()
+                && TEXT.loaded(&file).is_some()
+            {
+                TEXT.select(None);
+            }
+            sayit_sdk_host::local_llm::release(Some(plugin_id));
         }
     }
     if let Ok(mut ready) = READY.lock() {
@@ -308,11 +327,14 @@ pub(crate) fn mode_changed(pack: Package, next: LocalModelMode, release: bool) {
         return;
     }
     if release {
+        let id = pack.manifest().id.as_str();
         match pack {
-            Package::Text(_) => TEXT.select(None),
+            Package::Text(_) => {
+                TEXT.select(None);
+                sayit_sdk_host::local_llm::release(Some(id));
+            }
             _ => recognition::release_one(pack),
         }
-        let id = pack.manifest().id.as_str();
         if let Ok(mut ready) = READY.lock() {
             ready.retain(|entry| entry != id);
         }
@@ -717,7 +739,11 @@ fn loaded(pack: Package, path: &Path) -> bool {
     }
 }
 
-fn select(active: &[(Package, PathBuf)], has_extra_polish: bool) {
+fn select(
+    active: &[(Package, PathBuf)],
+    has_extra_polish: bool,
+    keep_polish_id: Option<&str>,
+) {
     recognition::select(|kind| {
         active
             .iter()
@@ -725,16 +751,16 @@ fn select(active: &[(Package, PathBuf)], has_extra_polish: bool) {
             .map(|(_, path)| path.clone())
     });
     if !has_extra_polish {
-        TEXT.select(
-            active
-                .iter()
-                .find_map(|(pack, path)| matches!(pack, Package::Text(_)).then_some(path.as_path())),
-        );
+        let active_text = active
+            .iter()
+            .find(|(pack, _)| matches!(pack, Package::Text(_)));
+        TEXT.select(active_text.map(|(_, path)| path.as_path()));
+        release_unwanted_polish(keep_polish_id);
     }
 }
 
 fn release_builtin(has_extra_polish: bool) {
-    select(&[], has_extra_polish);
+    select(&[], has_extra_polish, None);
     if let Ok(mut ready) = READY.lock() {
         ready.retain(|id| !Package::ALL.iter().any(|p| p.manifest().id == *id));
     }
@@ -770,6 +796,7 @@ impl Plan {
             self.selected.clear();
             self.selected_modes.clear();
             self.failed.clear();
+            on_status(Vec::new());
             return;
         }
         let snapshot = snapshot();
@@ -843,7 +870,16 @@ impl Plan {
             .filter(|(pack, _)| resident_ids.contains(&pack.manifest().id))
             .cloned()
             .collect();
-        select(&active, has_extra_polish);
+        // 仍被偏好选中且未被显存压力驱逐（含按需 Deferred）的本地润色模型保留其正常 LINGER 生命周期，
+        // 仅在切走、停用或 Yielded 驱逐时立即释放底层子进程。
+        let keep_polish_id = self.selected.iter().find_map(|(pack, _)| {
+            if !matches!(pack, Package::Text(_)) {
+                return None;
+            }
+            let id = &pack.manifest().id;
+            (!self.controller.is_yielded(id)).then(|| id.clone())
+        });
+        select(&active, has_extra_polish, keep_polish_id.as_deref());
         if STOP.load(Ordering::Acquire) {
             release();
             return;
@@ -1022,6 +1058,15 @@ impl Plan {
         }
         if extras.is_empty() {
             recognition::select_extra(&[]);
+            if self.had_extra_polish
+                && !self
+                    .selected
+                    .iter()
+                    .any(|(pack, _)| matches!(pack, Package::Text(_)))
+            {
+                TEXT.select(None);
+                release_unwanted_polish(None);
+            }
             self.extra_controller = ResidencyController::default();
             self.extra_selected.clear();
             self.extra_modes.clear();
@@ -1123,16 +1168,25 @@ impl Plan {
         let has_extra_polish = extras
             .iter()
             .any(|e| e.kind() == crate::packs::ExtraPackKind::Polish);
-        let active_polish_file = extras
+        let active_polish = extras.iter().find(|e| {
+            e.kind() == crate::packs::ExtraPackKind::Polish
+                && resident_ids.contains(&e.manifest.id)
+        });
+        let keep_extra_polish_id = extras.iter().find_map(|e| {
+            (e.kind() == crate::packs::ExtraPackKind::Polish
+                && !self.extra_controller.is_yielded(&e.manifest.id))
+            .then_some(e.manifest.id.as_str())
+        });
+        let active_polish_file = active_polish.and_then(|e| e.model_file().ok());
+        let builtin_has_text = self
+            .selected
             .iter()
-            .find(|e| {
-                e.kind() == crate::packs::ExtraPackKind::Polish
-                    && resident_ids.contains(&e.manifest.id)
-            })
-            .and_then(|e| e.model_file().ok());
-        // 扩展润色切换、延后或被显存压力驱逐时同步收敛单槽 TEXT，确保旧扩展模型立即释放显存。
-        if has_extra_polish || self.had_extra_polish {
+            .any(|(pack, _)| matches!(pack, Package::Text(_)));
+        // 扩展润色切换、延后或被显存压力驱逐时同步收敛单槽 TEXT；
+        // 若已切回内置润色包，则 TEXT 所有权已交回 `Plan::tick()`，禁止在此覆盖误杀刚加载好的内置润色进程。
+        if has_extra_polish || (self.had_extra_polish && !builtin_has_text) {
             TEXT.select(active_polish_file.as_deref());
+            release_unwanted_polish(keep_extra_polish_id);
         }
         self.had_extra_polish = has_extra_polish;
         for extra in extras {
@@ -1369,6 +1423,7 @@ fn start_windows_dxgi_watcher() {
                             transcribe::notify_gpu_driver_reset();
                             recognition::release_gpu_gguf();
                             TEXT.select(None);
+                            release_unwanted_polish(None);
                             crate::dlog!(
                                 "[resident] 检测到显卡驱动重置，已熔断旧 Vulkan 上下文并回收常驻 GPU 模型"
                             );
@@ -1378,6 +1433,7 @@ fn start_windows_dxgi_watcher() {
                         transcribe::GpuChange::Appeared => {
                             // 驱动重装完成后独显重新上线：回收中途降级到 CPU 的 llm-engine 以便恢复 GPU。
                             TEXT.select(None);
+                            release_unwanted_polish(None);
                             FAST_RECHECK.store(true, Ordering::Release);
                             WAKE.notify_one();
                         }
@@ -1403,6 +1459,27 @@ fn start_windows_dxgi_watcher() {
 pub(crate) fn watch(s: Studio) {
     #[cfg(windows)]
     start_windows_dxgi_watcher();
+    let residency_key = computed(move || {
+        s.prefs.with(|p| {
+            (
+                p.needs_setup,
+                p.execution,
+                p.polish,
+                p.disable_punctuation,
+                p.selection.clone(),
+                p.local_model_modes.clone(),
+                p.profiles.clone(),
+                p.services.clone(),
+            )
+        })
+    });
+    let initialized = std::cell::Cell::new(false);
+    effect(move || {
+        let _ = residency_key.get();
+        if initialized.replace(true) {
+            wake();
+        }
+    });
     spawn(async move {
         let mut plan = Plan::default();
         loop {
@@ -1434,6 +1511,9 @@ pub(crate) fn watch(s: Studio) {
                 || s.downloads.try_any_active()
                 || s.plugins.busy.try_get() == Some(true);
             if busy && !pending_release {
+                if POLISH_RECONCILE.load(Ordering::Acquire) {
+                    FAST_RECHECK.store(true, Ordering::Release);
+                }
                 continue;
             }
             let Some(installed) = s.installed.try_get() else {
@@ -1468,11 +1548,15 @@ pub(crate) fn watch(s: Studio) {
             if wanted.is_empty() && plan.selected.is_empty() && !has_extra {
                 plan.releases.clear();
                 plan.extra_releases.clear();
+                if !busy && POLISH_RECONCILE.swap(false, Ordering::AcqRel) {
+                    let _ = nsh_core::element::blocking(|| release_unwanted_polish(None)).await;
+                }
                 for tx in ack_batch {
                     let _ = tx.try_send(());
                 }
                 continue;
             }
+            POLISH_RECONCILE.store(false, Ordering::Release);
             let prewarm = true;
             let (status_tx, mut status_rx) =
                 tokio::sync::mpsc::unbounded_channel::<Vec<(Package, Status)>>();
@@ -1533,7 +1617,7 @@ pub(crate) fn watch(s: Studio) {
 }
 
 pub(crate) fn release() {
-    select(&[], false);
+    select(&[], false, None);
     #[cfg(windows)]
     super::clear_local_llm_vram_demoted_flag();
     recognition::select_extra(&[]);
@@ -1558,10 +1642,13 @@ pub(crate) fn mode_changed_extra(plugin_id: &str, mode: LocalModelMode, release_
         recognition::release_extra(plugin_id);
         if let Some(extra) = crate::packs::find_installed_extra_pack(plugin_id)
             && extra.kind() == crate::packs::ExtraPackKind::Polish
-            && let Ok(file) = extra.model_file()
-            && TEXT.loaded(&file).is_some()
         {
-            TEXT.select(None);
+            if let Ok(file) = extra.model_file()
+                && TEXT.loaded(&file).is_some()
+            {
+                TEXT.select(None);
+            }
+            sayit_sdk_host::local_llm::release(Some(plugin_id));
         }
         if let Ok(mut ready) = READY.lock() {
             ready.retain(|entry| entry != plugin_id);

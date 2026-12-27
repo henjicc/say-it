@@ -2412,7 +2412,7 @@ impl Job {
         let mut last_audio_checkpoint_len: usize = 0;
         let mut has_live_sentence = false;
         let mut history_pcm: Vec<i16> = Vec::new();
-        let session = self.audio_with_mode(
+        let session_res = self.audio_with_mode(
             open,
             |session, pcm| {
                 if !pcm.is_empty()
@@ -2539,7 +2539,28 @@ impl Job {
             recording,
             file_mode_asr,
             Some(raw_voice_flag),
-        )?;
+        );
+        let emit_cancel_audio = |history_pcm: &mut Vec<i16>| {
+            if self.page == Page::Dictation
+                && matches!(self.source, Source::Live)
+                && self.cancel.load(Ordering::Acquire)
+                && capture_history_pcm
+                && !history_pcm.is_empty()
+                && (save_audio
+                    || (raw_voice_heard.load(Ordering::Acquire)
+                        && !has_live_sentence
+                        && idle_watchdog.last_partial.trim().is_empty()))
+            {
+                let _ = self.send(Event::DictationAudio(std::mem::take(history_pcm)));
+            }
+        };
+        let session = match session_res {
+            Ok(session) => session,
+            Err(err) => {
+                emit_cancel_audio(&mut history_pcm);
+                return Err(err);
+            }
+        };
         if self.stop.is_idle_stopped() {
             let mut recognized = lines.join(" ");
             let tail = idle_watchdog.last_partial.trim();
@@ -2555,15 +2576,7 @@ impl Job {
             && matches!(self.source, Source::Live)
             && self.cancel.load(Ordering::Acquire)
         {
-            if capture_history_pcm
-                && !history_pcm.is_empty()
-                && (save_audio
-                    || (raw_voice_heard.load(Ordering::Acquire)
-                        && !has_live_sentence
-                        && idle_watchdog.last_partial.trim().is_empty()))
-            {
-                let _ = self.send(Event::DictationAudio(std::mem::take(&mut history_pcm)));
-            }
+            emit_cancel_audio(&mut history_pcm);
             return Err("已取消".into());
         }
         if matches!(self.page, Page::Dictation | Page::Assistant)
@@ -2850,6 +2863,9 @@ impl Job {
                     if matches!(self.source, Source::Interpret(_)) {
                         // 系统回环在静音时可能没有采样回调，同传仍需接收译音、尾句和断连事件。
                         loop {
+                            if self.cancel.load(Ordering::Acquire) {
+                                return Err("已取消".into());
+                            }
                             match rx.recv_timeout(Duration::from_millis(30)) {
                                 Ok(pcm) => feed(&mut session, &pcm)?,
                                 Err(mpsc::RecvTimeoutError::Timeout) => feed(&mut session, &[])?,
@@ -2861,6 +2877,9 @@ impl Job {
                     {
                         // 即使声卡短暂无采样回调，也定时推进空闲自动结束检查。
                         loop {
+                            if self.cancel.load(Ordering::Acquire) {
+                                return Err("已取消".into());
+                            }
                             match rx.recv_timeout(Duration::from_millis(250)) {
                                 Ok(pcm) => feed(&mut session, &pcm)?,
                                 Err(mpsc::RecvTimeoutError::Timeout) => feed(&mut session, &[])?,
@@ -2870,6 +2889,9 @@ impl Job {
                     } else if self.page == Page::Captions && matches!(self.source, Source::Live) {
                         // 系统回环静音期可能没有采样回调，仍需定时排空云端返回并推进静音断流计时。
                         loop {
+                            if self.cancel.load(Ordering::Acquire) {
+                                return Err("已取消".into());
+                            }
                             match rx.recv_timeout(Duration::from_millis(100)) {
                                 Ok(pcm) => feed(&mut session, &pcm)?,
                                 Err(mpsc::RecvTimeoutError::Timeout) => feed(&mut session, &[])?,
@@ -2878,6 +2900,9 @@ impl Job {
                         }
                     } else {
                         for pcm in rx {
+                            if self.cancel.load(Ordering::Acquire) {
+                                return Err("已取消".into());
+                            }
                             feed(&mut session, &pcm)?;
                         }
                     }
@@ -3027,9 +3052,18 @@ impl Job {
         drop(stream);
         drop(session);
         drop(mute);
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("已取消".into());
+        }
         self.send(Event::Status("正在收尾"))?;
         for chunk in rx {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("已取消".into());
+            }
             push(&chunk?.samples)?;
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("已取消".into());
         }
         if overrun.load(Ordering::Acquire) {
             return Err("识别速度跟不上录音，已中止以避免丢字".into());

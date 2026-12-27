@@ -482,6 +482,9 @@ impl Session {
                 Ok(Output::online(session.finish(None)?, &mut start, elapsed))
             }
             Self::Sentence(mut session) => {
+                if session.cancel.load(Ordering::Acquire) {
+                    return Err("本地语音识别已取消".into());
+                }
                 if session.live {
                     let padding = vec![0.; session.window];
                     session.vad.accept_waveform(&padding);
@@ -603,6 +606,7 @@ impl Decoder {
 pub(super) struct Sentence {
     recognizer: Decoder,
     vad: VoiceActivityDetector,
+    cancel: Arc<crate::cancellation::CancellationFlag>,
     live: bool,
     window: usize,
     samples: u64,
@@ -641,7 +645,7 @@ impl Sentence {
                 },
                 recent: String::new(),
                 draft: String::new(),
-                cancel,
+                cancel: Arc::clone(&cancel),
             })),
             Weights::Offline(recognizer) => Decoder::Sherpa(recognizer),
         };
@@ -664,6 +668,7 @@ impl Sentence {
         Ok(Self {
             recognizer,
             vad,
+            cancel,
             live,
             window: window as usize,
             samples: 0,
@@ -674,6 +679,9 @@ impl Sentence {
     }
     fn drain(&mut self, out: &mut Output) -> Result<(), String> {
         while let Some(segment) = self.vad.front() {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("本地语音识别已取消".into());
+            }
             let first = self.base + segment.start().max(0) as u64;
             let last = (first + segment.n().max(0) as u64).min(self.samples);
             let start = first * 1000 / RATE as u64;
@@ -718,6 +726,9 @@ impl Sentence {
     fn accept(&mut self, pcm: &[f32], stop: &AtomicBool) -> Result<Output, String> {
         let mut out = Output::default();
         for chunk in pcm.chunks(self.window) {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("本地语音识别已取消".into());
+            }
             self.vad.accept_waveform(chunk);
             self.samples += chunk.len() as u64;
             let previous = out.finals.len();
@@ -740,6 +751,9 @@ impl Sentence {
                 self.preview.drain(..self.preview.len() - RATE / 2);
             }
             if speech && self.preview.len() >= self.next_preview {
+                if self.cancel.load(Ordering::Acquire) {
+                    return Err("本地语音识别已取消".into());
+                }
                 let begin = std::time::Instant::now();
                 let text = self.recognizer.decode(&self.preview, true, true, 0, 0)?.0;
                 self.next_preview = self.preview.len()

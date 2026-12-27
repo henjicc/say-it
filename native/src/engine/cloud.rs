@@ -2172,12 +2172,14 @@ fn start_realtime_cancellable(
     let speech = request_to_speech(req);
     let (ev_tx, ev_rx) = mpsc::channel::<Reply>();
     let (start_tx, start_rx) = mpsc::sync_channel::<Result<host::RealtimeSession, String>>(1);
+    let host_cancel = host::CancelFlag::new(false);
+    let worker_cancel = host_cancel.clone();
     let abandoned = Arc::new(AtomicBool::new(false));
     let abandoned_bg = Arc::clone(&abandoned);
     std::thread::Builder::new()
         .name("nsh-realtime-open".into())
         .spawn(move || {
-            let res = host::RealtimeSession::start(speech, move |ev| {
+            let res = host::RealtimeSession::start_with_cancel(speech, worker_cancel, move |ev| {
                 let _ = ev_tx.send(realtime_event_to_reply(ev));
             });
             if abandoned_bg.load(Ordering::Acquire) {
@@ -2192,10 +2194,12 @@ fn start_realtime_cancellable(
     let session = loop {
         if cancel.load(Ordering::Acquire) || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
             abandoned.store(true, Ordering::Release);
+            host_cancel.cancel();
             return Err(format!("已取消{task}"));
         }
         if Instant::now() >= until {
             abandoned.store(true, Ordering::Release);
+            host_cancel.cancel();
             return Err(format!("云端{task}超时"));
         }
         match start_rx.recv_timeout(Duration::from_millis(50)) {
@@ -2870,6 +2874,9 @@ impl Session {
                         return Err(err);
                     }
                 } else {
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(out);
+                    }
                     if !self.waiting_reported && self.silence.is_some() {
                         self.waiting_reported = true;
                         out.waiting_for_voice = Some(true);
