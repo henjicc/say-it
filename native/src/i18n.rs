@@ -4113,8 +4113,22 @@ mod tests {
         );
         assert_eq!(t_for(Locale::ZhHant, "权限已就绪"), "權限已就緒");
         assert_eq!(t_for(Locale::En, "权限已就绪"), "Permissions ready");
-        assert_eq!(t_for(Locale::ZhHant, "重置并重新授权"), "重設並重新授權");
-        assert_eq!(t_for(Locale::En, "重置并重新授权"), "Reset & Re-authorize");
+        assert_eq!(
+            t_for(
+                Locale::ZhHant,
+                "由于原生版变更了程序签名，macOS 需重新确认以下权限（后续更新不再需要）："
+            ),
+            "由於原生版變更了程式簽名，macOS 需重新確認以下權限（後續更新不再需要）："
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "由于原生版变更了程序签名，macOS 需重新确认以下权限（后续更新不再需要）："
+            ),
+            "Because the native edition uses a new code signature, macOS needs you to confirm these permissions once (future updates will keep them):"
+        );
+        assert_eq!(t_for(Locale::ZhHant, "重新授权"), "重新授權");
+        assert_eq!(t_for(Locale::En, "重新授权"), "Re-authorize");
         assert_eq!(t_for(Locale::ZhHant, "打开备份目录"), "開啟備份目錄");
         assert_eq!(t_for(Locale::En, "打开备份目录"), "Open Backup Folder");
         assert_eq!(t_for(Locale::ZhHant, "反馈与诊断"), "回饋與診斷");

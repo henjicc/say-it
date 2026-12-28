@@ -15,7 +15,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { injectMacosLiquidGlassIcon } from "./build-macos-icon.mjs";
 import { spawnCargo } from "./cargo-exec.mjs";
 import { withMacBuildEnv } from "./macos-build-env.mjs";
-import { signLocalAppBundle } from "./macos-dev-signing.mjs";
+import {
+  readSigningP12Env,
+  signAppBundleWithP12,
+  signLocalAppBundle,
+} from "./macos-dev-signing.mjs";
 import { repairIncompleteSherpaCache } from "./rust-cache-guard.mjs";
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -125,6 +129,7 @@ export function parseMacPackageArgs(argv = []) {
   let skipBuild = false;
   let requireActool = false;
   let devSign = false;
+  let adHoc = false;
   let outputDir = null;
   let appDir = null;
 
@@ -138,6 +143,8 @@ export function parseMacPackageArgs(argv = []) {
       requireActool = true;
     } else if (arg === "--dev-sign") {
       devSign = true;
+    } else if (arg === "--ad-hoc") {
+      adHoc = true;
     } else if (arg === "--output-dir") {
       outputDir = argv[++i] ?? null;
       if (!outputDir) throw new Error("--output-dir 缺少目录参数");
@@ -155,15 +162,38 @@ export function parseMacPackageArgs(argv = []) {
     }
   }
 
-  return { stageOnly, skipBuild, requireActool, devSign, outputDir, appDir };
+  return { stageOnly, skipBuild, requireActool, devSign, adHoc, outputDir, appDir };
 }
 
-/** 决定 macOS 应用包签名模式：CI 与默认打包保持免费 ad-hoc，仅本机显式传 `--dev-sign` 才复用开发证书。 */
-export function resolveMacSigningMode({ devSign = false, ci = Boolean(process.env.CI) } = {}) {
-  if (devSign && ci) {
-    throw new Error("CI 构建禁止使用 --dev-sign，macOS 发布包必须保持免费 ad-hoc 签名。");
+/**
+ * 决定 macOS 应用包签名模式（全程免费，不依赖 Apple Developer 证书）：
+ * 1. 配置了固定自签名 .p12 环境变量（未显式指定 `--ad-hoc` / `--dev-sign`）→ `"p12"`（CI 正式版跨版本保权限）；
+ * 2. 本机非 CI 默认（或显式 `--dev-sign`）→ `"dev"`（复用本机开发自签名证书，对齐 `run-tauri.mjs`）；
+ * 3. CI 未配置 .p12 或显式 `--ad-hoc` → `"adhoc"`。
+ */
+export function resolveMacSigningMode({
+  devSign = false,
+  adHoc = false,
+  ci = Boolean(process.env.CI),
+  env = process.env,
+} = {}) {
+  if (devSign && adHoc) {
+    throw new Error("--dev-sign 与 --ad-hoc 不能同时使用。");
   }
-  return devSign ? "dev" : "adhoc";
+  if (devSign && ci) {
+    throw new Error("CI 构建禁止使用 --dev-sign，请通过固定自签名 .p12 Secret 或 ad-hoc 签名。");
+  }
+  if (adHoc) {
+    return "adhoc";
+  }
+  if (devSign) {
+    return "dev";
+  }
+  const p12 = readSigningP12Env(env);
+  if (p12) {
+    return "p12";
+  }
+  return ci ? "adhoc" : "dev";
 }
 
 /** 从 `otool -l` 输出中提取全部 `LC_RPATH` 路径（保留全部原始出现次数，确保重复构建机 rpath 逐条清理）。 */
@@ -729,7 +759,9 @@ function main() {
   const options = parseMacPackageArgs(process.argv.slice(2));
   const signingMode = resolveMacSigningMode({
     devSign: options.devSign,
+    adHoc: options.adHoc,
     ci: Boolean(process.env.CI),
+    env: process.env,
   });
   const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
   const tauriConf = JSON.parse(readFileSync(path.join(REPO_ROOT, "src-tauri/tauri.conf.json"), "utf8"));
@@ -829,7 +861,9 @@ function main() {
     resign: false,
     ci: Boolean(process.env.CI),
   });
-  if (signingMode === "dev") {
+  if (signingMode === "p12") {
+    signAppBundleWithP12(appPath, readSigningP12Env(process.env));
+  } else if (signingMode === "dev") {
     signLocalAppBundle(appPath, { repoRoot: REPO_ROOT });
   } else {
     adHocSignAppBundle(appPath, bundleIdentifier);

@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { signLocalAppBundle } from "./macos-dev-signing.mjs";
+import {
+  readSigningP12Env,
+  signAppBundleWithP12,
+  signLocalAppBundle,
+} from "./macos-dev-signing.mjs";
 
 const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const ICON_NAME = "AppIcon";
@@ -69,6 +73,9 @@ export function injectMacosLiquidGlassIcon(
     throw new Error(`macOS 应用包不存在，请先构建 .app：${resolvedAppPath}`);
   }
 
+  // 在修改 .app 内容与 Info.plist 之前先校验签名环境变量，防止半配置把现有有效签名破坏后再报错。
+  const p12 = resign ? readSigningP12Env(process.env) : null;
+
   const probe = detectXcode26Actool();
   if (!probe.available) {
     if (requireActool) {
@@ -121,10 +128,12 @@ export function injectMacosLiquidGlassIcon(
     );
 
     if (resign) {
-      if (!ci) {
+      if (p12) {
+        signAppBundleWithP12(resolvedAppPath, p12);
+      } else if (!ci) {
         signLocalAppBundle(resolvedAppPath);
       } else {
-        // macOS 发布包永久采用免费 ad-hoc 签名（"-"），不带 --deep 以保留内层 sayit-apple-speech 既有签名。
+        // CI 未配置固定自签名证书时回退免费 ad-hoc 签名（"-"），不带 --deep 以保留内层 sayit-apple-speech 既有签名。
         runChecked(
           "/usr/bin/codesign",
           ["--force", "--sign", "-", "--identifier", bundleIdentifier, resolvedAppPath],

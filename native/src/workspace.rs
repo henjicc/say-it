@@ -2064,13 +2064,30 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                     if rows.is_empty() && err.is_empty() {
                         return view();
                     }
+                    let has_rows = !rows.is_empty();
                     view()
                         .flex_col()
-                        .gap(px(6.))
-                        .children(
-                            rows.into_iter()
-                                .map(|(name, purpose)| missing_permission_row(name, purpose)),
-                        )
+                        .gap(px(8.))
+                        .when(has_rows, |v| {
+                            v.child(
+                                line(
+                                    "由于原生版变更了程序签名，macOS 需重新确认以下权限（后续更新不再需要）：",
+                                    12.5,
+                                    t.fg,
+                                )
+                                .font_weight(FontWeight::MEDIUM)
+                                .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                            )
+                        })
+                        .when(has_rows, |v| {
+                            v.child(
+                                view().flex_col().gap(px(6.)).children(
+                                    rows.into_iter().map(|(name, purpose)| {
+                                        missing_permission_row(name, purpose)
+                                    }),
+                                ),
+                            )
+                        })
                         .when(!err.is_empty(), |v| {
                             v.child(
                                 line(err, 12., t.err)
@@ -2166,12 +2183,12 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                             v.child(focus_on_mount(secondary("稍后处理", close_alert).h(px(30.))))
                                 .child(
                                     urgent_primary_dynamic(
-                                        "重置并重新授权",
+                                        "重新授权",
                                         move || {
                                             if alerts.mac_perm_busy.get() {
                                                 "请求中…"
                                             } else {
-                                                "重置并重新授权"
+                                                "重新授权"
                                             }
                                         },
                                         move || spawn_upgrade_reauthorize(s, alerts),

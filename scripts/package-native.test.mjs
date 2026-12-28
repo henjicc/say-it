@@ -516,20 +516,38 @@ test("parseMacPackageArgs 解析打包参数并拦截未知参数", () => {
     skipBuild: true,
     requireActool: true,
     devSign: false,
+    adHoc: false,
     outputDir: "out/dmg",
     appDir: "out/macos",
   });
   assert.equal(parseMacPackageArgs(["--dev-sign"]).devSign, true);
+  assert.equal(parseMacPackageArgs(["--ad-hoc"]).adHoc, true);
   assert.throws(() => parseMacPackageArgs(["--unknown"]), /未知参数/);
 });
 
-test("resolveMacSigningMode 默认保持 ad-hoc，CI 下拒绝 --dev-sign", () => {
-  assert.equal(resolveMacSigningMode({ devSign: false, ci: false }), "adhoc");
-  assert.equal(resolveMacSigningMode({ devSign: false, ci: true }), "adhoc");
-  assert.equal(resolveMacSigningMode({ devSign: true, ci: false }), "dev");
+test("resolveMacSigningMode 按 P12 > 本机开发证书 > CI ad-hoc 路由并拦截冲突或半配置", () => {
+  const emptyEnv = {};
+  const p12Env = {
+    SAYIT_MAC_SIGNING_P12_BASE64: "ZmFrZQ==",
+    SAYIT_MAC_SIGNING_P12_PASSWORD: "secret",
+  };
+  assert.equal(resolveMacSigningMode({ ci: false, env: emptyEnv }), "dev");
+  assert.equal(resolveMacSigningMode({ ci: true, env: emptyEnv }), "adhoc");
+  assert.equal(resolveMacSigningMode({ ci: true, env: p12Env }), "p12");
+  assert.equal(resolveMacSigningMode({ ci: false, env: p12Env }), "p12");
+  assert.equal(resolveMacSigningMode({ devSign: true, ci: false, env: p12Env }), "dev");
+  assert.equal(resolveMacSigningMode({ adHoc: true, ci: false, env: p12Env }), "adhoc");
   assert.throws(
-    () => resolveMacSigningMode({ devSign: true, ci: true }),
+    () => resolveMacSigningMode({ devSign: true, adHoc: true, ci: false, env: emptyEnv }),
+    /不能同时使用/,
+  );
+  assert.throws(
+    () => resolveMacSigningMode({ devSign: true, ci: true, env: emptyEnv }),
     /CI 构建禁止使用 --dev-sign/,
+  );
+  assert.throws(
+    () => resolveMacSigningMode({ ci: true, env: { SAYIT_MAC_SIGNING_P12_BASE64: "ZmFrZQ==" } }),
+    /禁止半配置静默回退/,
   );
 });
 

@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   utimesSync,
@@ -19,8 +20,11 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const DEV_SIGNING_IDENTITY = "SayIt Development";
+export const RELEASE_SIGNING_IDENTITY = "SayIt Release";
 export const DEV_BUNDLE_IDENTIFIER = "com.henjicc.sayit.dev";
 export const APP_BUNDLE_IDENTIFIER = "com.henjicc.sayit";
+export const MAC_SIGNING_P12_BASE64_ENV = "SAYIT_MAC_SIGNING_P12_BASE64";
+export const MAC_SIGNING_P12_PASSWORD_ENV = "SAYIT_MAC_SIGNING_P12_PASSWORD";
 const LEGACY_KEYCHAIN_PASSWORD = "sayit-dev";
 const KEYCHAIN_PASSWORD_FILENAME = "keychain-password";
 
@@ -62,6 +66,136 @@ function readCertificateFingerprint(keychain, identity) {
     throw new Error(`开发签名钥匙串缺少证书 ${identity}：${keychain}`);
   }
   return match[1].toLowerCase();
+}
+
+function readSingleCertificateFingerprint(keychain) {
+  const output = runTool(
+    "/usr/bin/security",
+    ["find-certificate", "-a", "-Z", keychain],
+    "读取自签名证书指纹",
+  );
+  const hashes = Array.from(output.matchAll(/SHA-1 hash:\s*([0-9A-Fa-f]{40})/g)).map((m) =>
+    m[1].toLowerCase(),
+  );
+  if (hashes.length !== 1) {
+    throw new Error(`自签名 .p12 必须恰好包含 1 张代码签名证书，实际找到 ${hashes.length} 张`);
+  }
+  return hashes[0];
+}
+
+/** 读取环境变量中的固定自签名 .p12 凭据；仅配置一半时直接报错，防止静默退回 ad-hoc。 */
+export function readSigningP12Env(env = process.env) {
+  const p12Base64 = String(env?.[MAC_SIGNING_P12_BASE64_ENV] ?? "").trim();
+  const p12Password = String(env?.[MAC_SIGNING_P12_PASSWORD_ENV] ?? "").trim();
+  if (!p12Base64 && !p12Password) {
+    return null;
+  }
+  if (!p12Base64 || !p12Password) {
+    throw new Error(
+      `请同时配置 ${MAC_SIGNING_P12_BASE64_ENV} 与 ${MAC_SIGNING_P12_PASSWORD_ENV}，禁止半配置静默回退 ad-hoc 签名。`,
+    );
+  }
+  return { p12Base64, p12Password };
+}
+
+/** 生成用于跨版本保留 macOS TCC 权限的免费长期自签名代码签名证书（PKCS#12）。 */
+export function generateSelfSignedP12({
+  commonName = RELEASE_SIGNING_IDENTITY,
+  days = 7300,
+  password = null,
+} = {}) {
+  if (process.platform !== "darwin") {
+    throw new Error("生成 macOS 自签名证书仅支持在 macOS 上运行");
+  }
+  const normalizedName = String(commonName ?? "").trim();
+  if (!normalizedName) {
+    throw new Error("自签名证书缺少名称（commonName）");
+  }
+  const resolvedPassword =
+    password && String(password).trim()
+      ? String(password).trim()
+      : randomBytes(24).toString("base64url");
+  const work = mkdtempSync(join(tmpdir(), "sayit-p12-gen-"));
+  try {
+    chmodSync(work, 0o700);
+    const configPath = join(work, "cert.cnf");
+    const keyPath = join(work, "key.pem");
+    const certPath = join(work, "cert.pem");
+    const p12Path = join(work, "identity.p12");
+    const passFilePath = join(work, "p12.pass");
+    writeFileSync(passFilePath, `${resolvedPassword}\n`, { mode: 0o600 });
+    writeFileSync(
+      configPath,
+      [
+        "[req]",
+        "distinguished_name = dn",
+        "x509_extensions = ext",
+        "prompt = no",
+        "[dn]",
+        `CN = ${normalizedName}`,
+        "[ext]",
+        "basicConstraints = critical,CA:false",
+        "keyUsage = critical,digitalSignature",
+        "extendedKeyUsage = critical,codeSigning",
+        "",
+      ].join("\n"),
+    );
+    runTool(
+      "/usr/bin/openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        String(days),
+        "-config",
+        configPath,
+        "-keyout",
+        keyPath,
+        "-out",
+        certPath,
+      ],
+      "生成免费自签名代码签名证书",
+    );
+    runTool(
+      "/usr/bin/openssl",
+      [
+        "pkcs12",
+        "-export",
+        "-inkey",
+        keyPath,
+        "-in",
+        certPath,
+        "-out",
+        p12Path,
+        "-passout",
+        `file:${passFilePath}`,
+      ],
+      "导出自签名 PKCS#12 证书包",
+    );
+    const fpOut = runTool(
+      "/usr/bin/openssl",
+      ["x509", "-in", certPath, "-noout", "-fingerprint", "-sha1"],
+      "读取自签名证书 SHA-1 指纹",
+    );
+    const fpMatch = fpOut.match(/=([0-9A-Fa-f:]{59})/);
+    if (!fpMatch) {
+      throw new Error(`无法解析证书 SHA-1 指纹：${fpOut.trim()}`);
+    }
+    const fingerprint = fpMatch[1].replace(/:/g, "").toLowerCase();
+    const p12Buffer = readFileSync(p12Path);
+    return {
+      commonName: normalizedName,
+      fingerprint,
+      password: resolvedPassword,
+      p12Buffer,
+      p12Base64: p12Buffer.toString("base64"),
+    };
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 }
 
 function loadOrCreateKeychainPassword(dir, keychainExists) {
@@ -123,63 +257,10 @@ export function ensureDevSigningIdentity(options = {}) {
   if (!existsSync(keychain)) {
     const work = mkdtempSync(join(tmpdir(), "sayit-dev-signing-"));
     try {
-      const configPath = join(work, "cert.cnf");
-      const keyPath = join(work, "key.pem");
-      const certPath = join(work, "cert.pem");
+      chmodSync(work, 0o700);
+      const generated = generateSelfSignedP12({ commonName: identity, days: 3650, password });
       const p12Path = join(work, "identity.p12");
-      const passFilePath = join(work, "p12.pass");
-      writeFileSync(passFilePath, `${password}\n`, { mode: 0o600 });
-      writeFileSync(
-        configPath,
-        [
-          "[req]",
-          "distinguished_name = dn",
-          "x509_extensions = ext",
-          "prompt = no",
-          "[dn]",
-          `CN = ${identity}`,
-          "[ext]",
-          "basicConstraints = critical,CA:false",
-          "keyUsage = critical,digitalSignature",
-          "extendedKeyUsage = critical,codeSigning",
-          "",
-        ].join("\n"),
-      );
-      runTool(
-        "/usr/bin/openssl",
-        [
-          "req",
-          "-x509",
-          "-newkey",
-          "rsa:2048",
-          "-nodes",
-          "-days",
-          "3650",
-          "-config",
-          configPath,
-          "-keyout",
-          keyPath,
-          "-out",
-          certPath,
-        ],
-        "生成本地自签名代码签名证书",
-      );
-      runTool(
-        "/usr/bin/openssl",
-        [
-          "pkcs12",
-          "-export",
-          "-inkey",
-          keyPath,
-          "-in",
-          certPath,
-          "-out",
-          p12Path,
-          "-passout",
-          `file:${passFilePath}`,
-        ],
-        "导出本地开发签名 PKCS#12",
-      );
+      writeFileSync(p12Path, generated.p12Buffer, { mode: 0o600 });
       runTool(
         "/usr/bin/security",
         ["create-keychain", "-p", password, keychain],
@@ -187,7 +268,7 @@ export function ensureDevSigningIdentity(options = {}) {
       );
       runTool(
         "/usr/bin/security",
-        ["import", p12Path, "-k", keychain, "-P", password, "-T", "/usr/bin/codesign"],
+        ["import", p12Path, "-k", keychain, "-P", password, "-f", "pkcs12", "-T", "/usr/bin/codesign"],
         "导入本地开发签名证书",
       );
       created = true;
@@ -224,15 +305,24 @@ function listUserKeychains() {
     .filter(Boolean);
 }
 
+function canonicalPath(targetPath) {
+  const resolved = resolve(targetPath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 function withKeychainInSearchList(keychain, fn) {
-  const resolved = resolve(keychain);
+  const resolved = canonicalPath(keychain);
   const previous = listUserKeychains();
-  const alreadyPresent = previous.some((entry) => resolve(entry) === resolved);
+  const alreadyPresent = previous.some((entry) => canonicalPath(entry) === resolved);
   if (alreadyPresent) return fn();
   runTool(
     "/usr/bin/security",
     ["list-keychains", "-d", "user", "-s", resolved, ...previous],
-    "临时注册开发签名钥匙串",
+    "临时注册签名钥匙串",
   );
   try {
     return fn();
@@ -257,18 +347,23 @@ export function signWithDevIdentity(targetPath, options = {}) {
   }
   args.push(targetPath);
   withKeychainInSearchList(signing.keychain, () => {
-    runTool("/usr/bin/codesign", args, `使用本地开发证书签名 ${basename(targetPath)}`);
+    runTool("/usr/bin/codesign", args, `使用自签名证书签名 ${basename(targetPath)}`);
   });
   return signing;
 }
 
-export function hasExpectedDevSignature(targetPath, { identifier, fingerprint, deep = false }) {
+function hasExpectedDesignatedRequirement(targetPath, { identifier, fingerprint }) {
   if (!existsSync(targetPath)) return false;
   const req = spawnSync("/usr/bin/codesign", ["-d", "-r-", targetPath], { encoding: "utf8" });
   if (req.error || req.status !== 0) return false;
   const output = `${req.stdout || ""}\n${req.stderr || ""}`;
   if (!output.includes(`certificate leaf = H"${fingerprint.toLowerCase()}"`)) return false;
   if (identifier && !output.includes(`identifier "${identifier}"`)) return false;
+  return true;
+}
+
+export function hasExpectedDevSignature(targetPath, { identifier, fingerprint, deep = false }) {
+  if (!hasExpectedDesignatedRequirement(targetPath, { identifier, fingerprint })) return false;
   const verifyArgs = ["--verify", "--strict"];
   if (deep) verifyArgs.push("--deep");
   verifyArgs.push(targetPath);
@@ -577,15 +672,11 @@ export function prepareDevAppBundle(binaryPath, options = {}) {
   };
 }
 
-/**
- * 为本地 tauri:build 产出的应用包做由内到外的自签名，保持固定证书指纹以保留本机权限。
- */
-export function signLocalAppBundle(appPath, options = {}) {
+function signAppBundleWithIdentity(appPath, signing) {
   const resolvedApp = resolve(appPath);
   if (!existsSync(resolvedApp)) {
     throw new Error(`待签名的 macOS 应用包不存在：${resolvedApp}`);
   }
-  const signing = ensureDevSigningIdentity(options);
   const infoPlist = join(resolvedApp, "Contents/Info.plist");
   const mainExecutable = runTool(
     "/usr/bin/plutil",
@@ -598,35 +689,128 @@ export function signLocalAppBundle(appPath, options = {}) {
     "读取应用包标识",
   ).trim();
 
-  const frameworksDir = join(resolvedApp, "Contents/Frameworks");
-  if (existsSync(frameworksDir)) {
-    for (const name of readdirSync(frameworksDir)) {
-      const target = join(frameworksDir, name);
-      if (lstatSync(target).isFile()) {
-        signWithDevIdentity(target, { signing });
+  withKeychainInSearchList(signing.keychain, () => {
+    const frameworksDir = join(resolvedApp, "Contents/Frameworks");
+    if (existsSync(frameworksDir)) {
+      for (const name of readdirSync(frameworksDir).sort()) {
+        const target = join(frameworksDir, name);
+        if (lstatSync(target).isFile()) {
+          signWithDevIdentity(target, { signing });
+        }
       }
     }
-  }
 
-  const macosDir = join(resolvedApp, "Contents/MacOS");
-  if (existsSync(macosDir)) {
-    for (const name of readdirSync(macosDir)) {
-      if (name === mainExecutable) continue;
-      const target = join(macosDir, name);
-      if (!lstatSync(target).isFile()) continue;
-      // Apple 语音识别助手必须沿用主应用标识（validate-macos-bundle.mjs 会校验）。
-      const identifier = name === "sayit-apple-speech" ? bundleIdentifier : undefined;
-      signWithDevIdentity(target, { signing, identifier });
+    const macosDir = join(resolvedApp, "Contents/MacOS");
+    if (existsSync(macosDir)) {
+      for (const name of readdirSync(macosDir).sort()) {
+        if (name === mainExecutable) continue;
+        const target = join(macosDir, name);
+        if (!lstatSync(target).isFile()) continue;
+        // Apple 语音识别助手必须沿用主应用标识（validate-macos-bundle.mjs 会校验）。
+        const identifier = name === "sayit-apple-speech" ? bundleIdentifier : undefined;
+        signWithDevIdentity(target, { signing, identifier });
+      }
     }
-  }
 
-  signWithDevIdentity(resolvedApp, { signing, identifier: bundleIdentifier });
+    signWithDevIdentity(resolvedApp, { signing, identifier: bundleIdentifier });
+  });
+
   runTool(
     "/usr/bin/codesign",
     ["--verify", "--deep", "--strict", resolvedApp],
-    "校验本地应用包签名",
+    "校验应用包代码签名",
   );
+  if (
+    !hasExpectedDesignatedRequirement(resolvedApp, {
+      identifier: bundleIdentifier,
+      fingerprint: signing.fingerprint,
+    })
+  ) {
+    throw new Error(`应用包签名未绑定固定证书指纹（预期 ${signing.fingerprint}）：${resolvedApp}`);
+  }
   return signing;
+}
+
+/**
+ * 为本地打包产出的应用包做由内到外的自签名，保持固定证书指纹以保留本机权限。
+ */
+export function signLocalAppBundle(appPath, options = {}) {
+  const signing = ensureDevSigningIdentity(options);
+  return signAppBundleWithIdentity(appPath, signing);
+}
+
+/**
+ * 导入一次性临时钥匙串中的免费固定自签名 .p12 证书，由内到外签署应用包并在结束后彻底清理钥匙串，
+ * 使正式版跨版本更新保留 macOS TCC 权限且用户端无需信任证书。
+ */
+export function signAppBundleWithP12(appPath, { p12Base64, p12Password } = {}) {
+  if (process.platform !== "darwin") {
+    throw new Error("macOS 应用包签名仅支持在 macOS 上运行");
+  }
+  const encoded = String(p12Base64 ?? "").replace(/\s+/g, "");
+  const password = String(p12Password ?? "").trim();
+  if (!encoded || !password) {
+    throw new Error("使用 .p12 签名必须提供非空的 p12Base64 与 p12Password");
+  }
+  const p12Bytes = Buffer.from(encoded, "base64");
+  if (p12Bytes.length === 0) {
+    throw new Error("无法解码自签名 .p12 内容");
+  }
+
+  const workDir = mkdtempSync(join(tmpdir(), "sayit-p12-signing-"));
+  const keychain = join(workDir, "ephemeral.keychain-db");
+  let keychainCreated = false;
+  try {
+    chmodSync(workDir, 0o700);
+    const p12Path = join(workDir, "identity.p12");
+    writeFileSync(p12Path, p12Bytes, { mode: 0o600 });
+    const keychainPassword = randomBytes(24).toString("base64url");
+
+    runTool(
+      "/usr/bin/security",
+      ["create-keychain", "-p", keychainPassword, keychain],
+      "创建临时签名钥匙串",
+    );
+    keychainCreated = true;
+    runTool(
+      "/usr/bin/security",
+      ["unlock-keychain", "-p", keychainPassword, keychain],
+      "解锁临时签名钥匙串",
+    );
+    runTool(
+      "/usr/bin/security",
+      ["set-keychain-settings", "-u", keychain],
+      "关闭临时签名钥匙串自动锁定",
+    );
+    runTool(
+      "/usr/bin/security",
+      ["import", p12Path, "-k", keychain, "-P", password, "-f", "pkcs12", "-T", "/usr/bin/codesign"],
+      "导入固定自签名证书",
+    );
+    runTool(
+      "/usr/bin/security",
+      [
+        "set-key-partition-list",
+        "-S",
+        "apple-tool:,apple:,codesign:",
+        "-s",
+        "-k",
+        keychainPassword,
+        keychain,
+      ],
+      "配置临时签名钥匙串访问权限",
+    );
+
+    const fingerprint = readSingleCertificateFingerprint(keychain);
+    signAppBundleWithIdentity(appPath, { keychain, fingerprint });
+    console.error(`mac-signing: 已使用固定自签名证书签名 ${basename(resolve(appPath))}（指纹 ${fingerprint}）。`);
+    return { fingerprint };
+  } finally {
+    if (keychainCreated) {
+      spawnSync("/usr/bin/security", ["delete-keychain", keychain], { stdio: "ignore" });
+    }
+    rmSync(workDir, { recursive: true, force: true });
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -644,8 +828,39 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       process.exit(64);
     }
     signLocalAppBundle(target);
+  } else if (subcommand === "generate-release-p12") {
+    if (!target) {
+      console.error("用法：node scripts/macos-dev-signing.mjs generate-release-p12 <输出目录>");
+      process.exit(64);
+    }
+    const outDir = resolve(target);
+    const p12Path = join(outDir, "sayit-mac-signing.p12");
+    if (existsSync(p12Path)) {
+      console.error(`拒绝覆盖已有发布证书：${p12Path}`);
+      process.exit(1);
+    }
+    mkdirSync(outDir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(outDir, 0o700);
+    } catch {
+      // 忽略非 POSIX 文件系统权限错误
+    }
+    const generated = generateSelfSignedP12();
+    writeFileSync(p12Path, generated.p12Buffer, { mode: 0o600 });
+    writeFileSync(join(outDir, "sayit-mac-signing.p12.base64"), `${generated.p12Base64}\n`, {
+      mode: 0o600,
+    });
+    writeFileSync(join(outDir, "sayit-mac-signing.password"), `${generated.password}\n`, {
+      mode: 0o600,
+    });
+    writeFileSync(
+      join(outDir, "sayit-mac-signing.fingerprint.txt"),
+      `CN=${generated.commonName}\nSHA1=${generated.fingerprint}\n`,
+      { mode: 0o644 },
+    );
+    process.stdout.write(`已生成免费固定自签名证书（CN=${generated.commonName}，SHA1=${generated.fingerprint}）-> ${outDir}\n`);
   } else {
-    console.error("未知子命令，支持：prepare-dev-app | sign-app");
+    console.error("未知子命令，支持：prepare-dev-app | sign-app | generate-release-p12");
     process.exit(64);
   }
 }

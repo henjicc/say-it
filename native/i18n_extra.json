@@ -5891,10 +5891,6 @@
     "偵測到舊版「說吧！」仍在執行，請先從狀態列結束舊版後再啟動新版，以避免資料衝突。",
     "An older version of SayIt is still running. Please quit it from the menu bar before launching the new version to avoid data conflicts."
   ],
-  "重置并重新授权": [
-    "重設並重新授權",
-    "Reset & Re-authorize"
-  ],
   "打开备份目录": [
     "開啟備份目錄",
     "Open Backup Folder"
@@ -6202,6 +6198,14 @@
   "你的设置、密钥、历史与模型已全部自动迁移保留。全新原生架构带来更低的内存占用与更顺滑的响应体验。": [
     "你的設定、金鑰、歷史與模型已全部自動遷移保留。全新原生架構帶來更低的記憶體佔用與更順滑的回應體驗。",
     "Your settings, API keys, history, and models have all been migrated automatically. The new native architecture uses less memory and responds faster."
+  ],
+  "由于原生版变更了程序签名，macOS 需重新确认以下权限（后续更新不再需要）：": [
+    "由於原生版變更了程式簽名，macOS 需重新確認以下權限（後續更新不再需要）：",
+    "Because the native edition uses a new code signature, macOS needs you to confirm these permissions once (future updates will keep them):"
+  ],
+  "重新授权": [
+    "重新授權",
+    "Re-authorize"
   ],
   "用于全局快捷键与文字自动上屏": [
     "用於全域快捷鍵與文字自動輸入",

@@ -164,12 +164,16 @@ jobs:
 
       - name: build macOS native app bundle and disk image
         if: ${{ (inputs.edition || 'native') == 'native' }}
+        env:
+          SAYIT_MAC_SIGNING_P12_BASE64: ${{ secrets.SAYIT_MAC_SIGNING_P12_BASE64 }}
+          SAYIT_MAC_SIGNING_P12_PASSWORD: ${{ secrets.SAYIT_MAC_SIGNING_P12_PASSWORD }}
         run: npm run native:build:mac
 
       - name: validate macOS native bundle and disk image
         if: ${{ (inputs.edition || 'native') == 'native' }}
         env:
           EXPECTED_ARCH: arm64
+          HAS_MAC_SIGNING_P12: ${{ secrets.SAYIT_MAC_SIGNING_P12_BASE64 != '' }}
         run: |
           set -euo pipefail
           app_path="$(find native/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit)"
@@ -177,6 +181,9 @@ jobs:
           binary="$app_path/Contents/MacOS/SayIt"
           test "$(lipo -archs "$binary")" = "$EXPECTED_ARCH"
           codesign --verify --deep --strict --verbose=2 "$app_path"
+          if [ "$HAS_MAC_SIGNING_P12" = "true" ]; then
+            codesign -d -r - "$app_path" 2>&1 | grep -q 'certificate leaf = H"'
+          fi
           otool -L "$binary" | grep -q '@rpath/libsherpa-onnx-c-api.dylib'
           otool -L "$binary" | grep -q '@rpath/libonnxruntime.dylib'
           test -f "$app_path/Contents/Frameworks/libsherpa-onnx-c-api.dylib"
@@ -208,16 +215,20 @@ jobs:
         if: ${{ (inputs.edition || 'native') == 'webview' }}
         run: node scripts/build-macos-speech.mjs --require-sdk-26
 
-      # macOS 仅支持 Apple Silicon（arm64），发布包统一使用免费 ad-hoc 签名（由 scripts/run-tauri.mjs 设置 APPLE_SIGNING_IDENTITY="-"），
-      # 不接入 Apple Developer 证书与公证流程；DMG 改由 dmgbuild 纯代码生成 .DS_Store，避免无头 CI 跳过 Finder AppleScript。
+      # macOS 仅支持 Apple Silicon（arm64），发布包优先使用免费固定自签名证书（保留跨版本 TCC 权限），未配置 Secret 时自动回退 ad-hoc，
+      # 不接入付费 Apple Developer 证书与公证流程；DMG 改由 dmgbuild 纯代码生成 .DS_Store，避免无头 CI 跳过 Finder AppleScript。
       - name: build macOS app bundle (WebView)
         if: ${{ (inputs.edition || 'native') == 'webview' }}
+        env:
+          SAYIT_MAC_SIGNING_P12_BASE64: ${{ secrets.SAYIT_MAC_SIGNING_P12_BASE64 }}
+          SAYIT_MAC_SIGNING_P12_PASSWORD: ${{ secrets.SAYIT_MAC_SIGNING_P12_PASSWORD }}
         run: npm run tauri:build -- --bundles app
 
       - name: validate macOS bundle (WebView)
         if: ${{ (inputs.edition || 'native') == 'webview' }}
         env:
           EXPECTED_ARCH: arm64
+          HAS_MAC_SIGNING_P12: ${{ secrets.SAYIT_MAC_SIGNING_P12_BASE64 != '' }}
         run: |
           set -euo pipefail
           app_path="$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit)"
@@ -225,6 +236,9 @@ jobs:
           binary="$app_path/Contents/MacOS/SayIt"
           test "$(lipo -archs "$binary")" = "$EXPECTED_ARCH"
           codesign --verify --deep --strict --verbose=2 "$app_path"
+          if [ "$HAS_MAC_SIGNING_P12" = "true" ]; then
+            codesign -d -r - "$app_path" 2>&1 | grep -q 'certificate leaf = H"'
+          fi
           otool -L "$binary" | grep -q '@rpath/libsherpa-onnx-c-api.dylib'
           otool -L "$binary" | grep -q '@rpath/libonnxruntime.dylib'
           test -f "$app_path/Contents/Frameworks/libsherpa-onnx-c-api.dylib"

@@ -9,8 +9,13 @@ import { fileURLToPath } from "node:url";
 import {
   APP_BUNDLE_IDENTIFIER,
   DEV_BUNDLE_IDENTIFIER,
+  MAC_SIGNING_P12_BASE64_ENV,
+  MAC_SIGNING_P12_PASSWORD_ENV,
   ensureDevSigningIdentity,
+  generateSelfSignedP12,
   prepareDevAppBundle,
+  readSigningP12Env,
+  signAppBundleWithP12,
   signLocalAppBundle,
 } from "./macos-dev-signing.mjs";
 
@@ -145,6 +150,81 @@ test("signLocalAppBundle 由内到外签名并保留 Apple 语音助手主应用
     const req = spawnSync("/usr/bin/codesign", ["-d", "-r-", appPath], { encoding: "utf8" });
     const reqOut = `${req.stdout || ""}\n${req.stderr || ""}`;
     assert.match(reqOut, new RegExp(`identifier "${APP_BUNDLE_IDENTIFIER}" and certificate leaf = H"${signing.fingerprint}"`));
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("readSigningP12Env 正确识别空配置、完整配置并拒绝半配置", () => {
+  assert.equal(readSigningP12Env({}), null);
+  assert.deepEqual(
+    readSigningP12Env({
+      [MAC_SIGNING_P12_BASE64_ENV]: "  abc==  ",
+      [MAC_SIGNING_P12_PASSWORD_ENV]: "  pass  ",
+    }),
+    { p12Base64: "abc==", p12Password: "pass" },
+  );
+  assert.throws(
+    () => readSigningP12Env({ [MAC_SIGNING_P12_BASE64_ENV]: "abc==" }),
+    /禁止半配置静默回退/,
+  );
+  assert.throws(
+    () => readSigningP12Env({ [MAC_SIGNING_P12_PASSWORD_ENV]: "pass" }),
+    /禁止半配置静默回退/,
+  );
+});
+
+test("generateSelfSignedP12 与 signAppBundleWithP12 在无系统信任下校验通过且绑定固定证书指纹", { skip: !isMac }, () => {
+  const workspace = mkdtempSync(join(tmpdir(), "sayit-p12-app-test-"));
+  try {
+    const generated = generateSelfSignedP12({ commonName: "SayIt Test Release", days: 30 });
+    assert.match(generated.fingerprint, /^[0-9a-f]{40}$/);
+    assert.ok(generated.p12Base64.length > 0);
+
+    const appPath = join(workspace, "SayItRelease.app");
+    const macosDir = join(appPath, "Contents/MacOS");
+    mkdirSync(macosDir, { recursive: true });
+    writeFileSync(
+      join(appPath, "Contents/Info.plist"),
+      [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+        '<plist version="1.0"><dict>',
+        "<key>CFBundleExecutable</key><string>SayIt</string>",
+        `<key>CFBundleIdentifier</key><string>${APP_BUNDLE_IDENTIFIER}</string>`,
+        "<key>CFBundlePackageType</key><string>APPL</string>",
+        "</dict></plist>",
+      ].join(""),
+    );
+    const mainBin = join(macosDir, "SayIt");
+    const speechBin = join(macosDir, "sayit-apple-speech");
+    buildTinyMachO(mainBin, "main");
+    buildTinyMachO(speechBin, "speech");
+    chmodSync(mainBin, 0o755);
+    chmodSync(speechBin, 0o755);
+
+    const signed = signAppBundleWithP12(appPath, {
+      p12Base64: generated.p12Base64,
+      p12Password: generated.password,
+    });
+    assert.equal(signed.fingerprint, generated.fingerprint);
+
+    const speechInfo = spawnSync("/usr/bin/codesign", ["-d", "--verbose=4", speechBin], { encoding: "utf8" });
+    const speechOut = `${speechInfo.stdout || ""}\n${speechInfo.stderr || ""}`;
+    assert.match(speechOut, new RegExp(`^Identifier=${APP_BUNDLE_IDENTIFIER}$`, "m"));
+
+    // 临时钥匙串已彻底删除后，仍应通过严格校验与 Designated Requirement 校验。
+    const verify = spawnSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", appPath], {
+      encoding: "utf8",
+    });
+    assert.equal(verify.status, 0, verify.stderr);
+
+    const req = spawnSync("/usr/bin/codesign", ["-d", "-r-", appPath], { encoding: "utf8" });
+    const reqOut = `${req.stdout || ""}\n${req.stderr || ""}`;
+    assert.match(
+      reqOut,
+      new RegExp(`identifier "${APP_BUNDLE_IDENTIFIER}" and certificate leaf = H"${generated.fingerprint}"`),
+    );
   } finally {
     rmSync(workspace, { recursive: true, force: true });
   }

@@ -6,7 +6,11 @@ import { fileURLToPath } from "node:url";
 
 import { withMacBuildEnv } from "./macos-build-env.mjs";
 import { injectMacosLiquidGlassIcon } from "./build-macos-icon.mjs";
-import { signLocalAppBundle } from "./macos-dev-signing.mjs";
+import {
+  readSigningP12Env,
+  signAppBundleWithP12,
+  signLocalAppBundle,
+} from "./macos-dev-signing.mjs";
 import { buildWithFreshRelease, repairIncompleteSherpaCache, replacesLocalRelease } from "./rust-cache-guard.mjs";
 
 const [command, ...args] = process.argv.slice(2);
@@ -40,6 +44,14 @@ function resolveTargetTriple(cliArgs) {
 }
 
 const isHelp = args.includes("--help") || args.includes("-h");
+const willSignMacReleaseBundle =
+  !isHelp &&
+  process.platform === "darwin" &&
+  command === "build" &&
+  replacesLocalRelease(args) &&
+  !args.includes("--no-bundle");
+// 启动耗时的 Tauri 编译前先校验固定自签名 .p12 环境变量，避免半配置拖到构建末尾才报错。
+const macReleaseP12 = willSignMacReleaseBundle ? readSigningP12Env(env) : null;
 // Windows 的 npm 命令入口是 .cmd，不能直接作为 spawnSync 的可执行文件。
 const require = createRequire(import.meta.url);
 const tauriCli = require.resolve("@tauri-apps/cli/tauri.js");
@@ -63,21 +75,19 @@ const runTauri = () => {
 const result = command === "build" ? buildWithFreshRelease(args, runTauri) : runTauri();
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status ?? 1);
-if (
-  process.platform === "darwin" &&
-  command === "build" &&
-  replacesLocalRelease(args) &&
-  !args.includes("--no-bundle")
-) {
+if (willSignMacReleaseBundle) {
   const { productName } = JSON.parse(readFileSync(resolve("src-tauri/tauri.conf.json"), "utf8"));
   const localAppPath = resolve(`src-tauri/target/release/bundle/macos/${productName}.app`);
   if (existsSync(localAppPath)) {
+    const willResignWithCert = Boolean(macReleaseP12) || !env.CI;
     injectMacosLiquidGlassIcon(localAppPath, {
       requireActool: Boolean(env.CI),
-      resign: Boolean(env.CI),
+      resign: !willResignWithCert,
       ci: Boolean(env.CI),
     });
-    if (!env.CI) {
+    if (macReleaseP12) {
+      signAppBundleWithP12(localAppPath, macReleaseP12);
+    } else if (!env.CI) {
       signLocalAppBundle(localAppPath);
     }
   }
