@@ -28,8 +28,34 @@ use sayit_overlay_core::{
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
-use std::sync::{Arc, Once};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Once, OnceLock};
+use std::time::{Duration, Instant};
+
+const NONACTIVATING_INTERACTION_WINDOW_MS: u64 = 450;
+static INTERACTION_EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_NONACTIVATING_INTERACTION_MS: AtomicU64 = AtomicU64::new(0);
+
+fn interaction_now_ms() -> u64 {
+    let elapsed = INTERACTION_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis();
+    (elapsed.min(u64::MAX as u128) as u64).max(1)
+}
+
+fn record_nonactivating_interaction() {
+    LAST_NONACTIVATING_INTERACTION_MS.store(interaction_now_ms(), Ordering::Release);
+}
+
+pub(crate) fn recent_nonactivating_interaction() -> bool {
+    let last = LAST_NONACTIVATING_INTERACTION_MS.load(Ordering::Acquire);
+    last != 0 && interaction_now_ms().saturating_sub(last) <= NONACTIVATING_INTERACTION_WINDOW_MS
+}
+
+fn should_ignore_scroll_axis(dx: f64, dy: f64) -> bool {
+    !dx.is_finite() || !dy.is_finite() || dy == 0.0 || dx.abs() > dy.abs()
+}
 
 /// 设为状态栏层级，确保原生浮层覆盖 macOS 全屏与分屏（Split View）空间，
 /// 同时低于系统弹出菜单与输入法候选窗层级（NSPopUpMenuWindowLevel）。
@@ -69,6 +95,8 @@ pub(crate) struct ViewIvars {
     dragging: Cell<bool>,
     /// 输入法组字中（setMarkedText 之后、上屏或取消之前）。
     marked: Cell<bool>,
+    /// 当前组字文本的 UTF-16 长度，供 `markedRange` 返回真实范围。
+    marked_len: Cell<usize>,
     /// AppKit 指针追踪区域是否报告指针当前位于本视图内。
     pointer_inside: Cell<bool>,
     /// 本视图最近一次应用到系统的光标形状；用于 60fps 刷新去重以及离开/隐藏时决定是否还原箭头。
@@ -94,6 +122,21 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             if self.ivars().slot.focusable {
+                let was_marked = self.ivars().marked.replace(false);
+                self.ivars().marked_len.set(0);
+                if was_marked {
+                    // `objc2-app-kit` 未启用 NSTextInputContext 特性，通过动态消息通知输入法丢弃未上屏组字。
+                    unsafe {
+                        let ctx: Option<Retained<AnyObject>> = msg_send![self, inputContext];
+                        if let Some(ctx) = ctx {
+                            let _: () = msg_send![&*ctx, discardMarkedText];
+                        }
+                    }
+                    self.key(KeyInput::Compose {
+                        text: String::new(),
+                        caret: 0,
+                    });
+                }
                 render::window_event(self.ivars().slot.id, WindowEvent::Focus(false));
             }
         }
@@ -111,6 +154,7 @@ define_class!(
         #[unsafe(method(insertText:replacementRange:))]
         fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
             self.ivars().marked.set(false);
+            self.ivars().marked_len.set(0);
             self.key(KeyInput::Text(plain_text(string)));
         }
         #[unsafe(method(doCommandBySelector:))]
@@ -120,13 +164,16 @@ define_class!(
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(&self, string: &AnyObject, selected: NSRange, _replacement: NSRange) {
             let text = plain_text(string);
-            self.ivars().marked.set(!text.is_empty());
+            let utf16_len = text.encode_utf16().count();
+            self.ivars().marked.set(utf16_len > 0);
+            self.ivars().marked_len.set(utf16_len);
             let caret = (selected.location as u64).min(u32::MAX as u64) as u32;
             self.key(KeyInput::Compose { text, caret });
         }
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
             self.ivars().marked.set(false);
+            self.ivars().marked_len.set(0);
             self.key(KeyInput::Compose { text: String::new(), caret: 0 });
         }
         #[unsafe(method(selectedRange))]
@@ -136,7 +183,10 @@ define_class!(
         #[unsafe(method(markedRange))]
         fn marked_range(&self) -> NSRange {
             if self.ivars().marked.get() {
-                NSRange { location: 0, length: 0 }
+                NSRange {
+                    location: 0,
+                    length: self.ivars().marked_len.get() as NSUInteger,
+                }
             } else {
                 NSRange { location: NSNotFound as NSUInteger, length: 0 }
             }
@@ -198,13 +248,19 @@ define_class!(
         }
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
+            let dx = event.scrollingDeltaX();
+            let dy = event.scrollingDeltaY();
+            if should_ignore_scroll_axis(dx, dy) {
+                return;
+            }
             let Some((client, _)) = self.coordinates(event) else { return };
             let Some(window) = self.window() else { return };
             let scale = window.backingScaleFactor() as f32;
-            let delta = event.scrollingDeltaY() as f32;
+            let delta = dy as f32;
             // 触控板给的是点，换算成「行」：一行约 20 点。
             let lines = if event.hasPreciseScrollingDeltas() { delta / 20.0 } else { delta };
             if lines != 0.0 && lines.is_finite() {
+                record_nonactivating_interaction();
                 let point = Point::new(client.0 as f32 / scale, client.1 as f32 / scale);
                 if let Some(input) = self.ivars().input.borrow().as_ref() {
                     input.wheel(point, lines);
@@ -223,6 +279,7 @@ define_class!(
         fn update_layer(&self) {} // 位图归提交队列所有，AppKit 的显示循环不能重画它。
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            record_nonactivating_interaction();
             let control = event.modifierFlags().contains(NSEventModifierFlags::Control);
             self.ivars().control_down.set(control);
             if !control {
@@ -234,6 +291,7 @@ define_class!(
         }
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
+            record_nonactivating_interaction();
             if let Some((client, _)) = self.coordinates(event) {
                 let control = self.ivars().control_down.replace(false)
                     || event.modifierFlags().contains(NSEventModifierFlags::Control);
@@ -246,6 +304,7 @@ define_class!(
         }
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
+            record_nonactivating_interaction();
             if !self.ivars().control_down.get() { self.moved(event); }
         }
         #[unsafe(method(mouseMoved:))]
@@ -269,17 +328,24 @@ define_class!(
             self.sync_cursor(true, false);
         }
         #[unsafe(method(rightMouseDown:))]
-        fn right_mouse_down(&self, _event: &NSEvent) {}
+        fn right_mouse_down(&self, _event: &NSEvent) {
+            record_nonactivating_interaction();
+        }
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) {
+            record_nonactivating_interaction();
             if let Some((client, _)) = self.coordinates(event) { self.dispatch(PointerEvent::RightUp { client }); }
         }
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, _event: &NSEvent) {}
         #[unsafe(method(otherMouseDown:))]
-        fn other_mouse_down(&self, _event: &NSEvent) {}
+        fn other_mouse_down(&self, _event: &NSEvent) {
+            record_nonactivating_interaction();
+        }
         #[unsafe(method(otherMouseUp:))]
-        fn other_mouse_up(&self, _event: &NSEvent) {}
+        fn other_mouse_up(&self, _event: &NSEvent) {
+            record_nonactivating_interaction();
+        }
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, _event: &NSEvent) {}
         #[unsafe(method(updateTrackingAreas))]
@@ -313,6 +379,7 @@ impl OverlayView {
             control_down: Cell::new(false),
             dragging: Cell::new(false),
             marked: Cell::new(false),
+            marked_len: Cell::new(0),
             pointer_inside: Cell::new(false),
             applied_cursor: Cell::new(None),
             slot,
@@ -512,6 +579,7 @@ impl OverlayView {
         }
         let down = self.ivars().down.borrow_mut().take();
         if let (Some(window), Some(down)) = (self.window(), down) {
+            record_nonactivating_interaction();
             self.ivars().slot.begin_drag();
             self.ivars().dragging.set(true);
             window.performWindowDragWithEvent(&down);
@@ -523,6 +591,7 @@ impl OverlayView {
         if !self.ivars().dragging.get() {
             return;
         }
+        record_nonactivating_interaction();
         if NSEvent::pressedMouseButtons() == 0 {
             self.ivars().dragging.set(false);
             let epoch = self.ivars().slot.drag_epoch();
@@ -793,5 +862,23 @@ mod tests {
             next_cursor_action(None, false, CursorShape::Hand, false),
             (None, CursorAction::None)
         );
+    }
+
+    #[test]
+    fn scroll_axis_ignores_horizontal_dominant_and_non_finite_deltas() {
+        assert!(should_ignore_scroll_axis(12.0, 4.0));
+        assert!(should_ignore_scroll_axis(-8.0, 2.0));
+        assert!(should_ignore_scroll_axis(0.0, 0.0));
+        assert!(should_ignore_scroll_axis(0.0, -0.0));
+        assert!(should_ignore_scroll_axis(f64::NAN, 1.0));
+        assert!(should_ignore_scroll_axis(0.0, f64::INFINITY));
+        assert!(!should_ignore_scroll_axis(3.0, -10.0));
+        assert!(!should_ignore_scroll_axis(5.0, 5.0));
+    }
+
+    #[test]
+    fn nonactivating_interaction_tracks_recent_window() {
+        record_nonactivating_interaction();
+        assert!(recent_nonactivating_interaction());
     }
 }

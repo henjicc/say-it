@@ -1,9 +1,9 @@
 //! macOS 外部窗口听写与助手文本交付：复用 `crate::macos_native`（AXUIElement / CGEvent /
 //! CoreGraphics / Vision），与 Windows `delivery` 及主分支行为保持 1:1 对齐。
 use super::{
-    InputHitEditability, NO_SELECTION, Origin, Previous, Target, TargetInjectionCheck,
-    VerifiedInputTarget, delivered_text, should_trigger_rapid_click_input,
-    validate_injection_target,
+    InputHitEditability, LiveTargetProbe, NO_SELECTION, Origin, Previous, Target,
+    TargetInjectionCheck, VerifiedInputTarget, delivered_text, sha256_text,
+    should_trigger_rapid_click_input, validate_injection_target, verify_live_target,
 };
 use crate::engine::{Event, Job, Stage, Task};
 use crate::macos_native::{self, MacFinalDraftEventKind};
@@ -209,6 +209,13 @@ impl Target {
         }
         self.ensure_foreground(allow_reactivate)
             .map_err(String::from)?;
+        if !macos_native::wait_modifiers_released(350) {
+            return Err("组合键尚未松开".into());
+        }
+        if job.cancel.load(Ordering::Acquire) {
+            return Err("已取消处理".into());
+        }
+        self.ensure_foreground(false).map_err(String::from)?;
         let check = probe_target_mac(self).map_err(String::from)?;
         validate_injection_target(check).map_err(String::from)?;
         self.ensure_foreground(false).map_err(String::from)?;
@@ -261,32 +268,248 @@ fn deliver_or_fallback(
     }
 }
 
+pub(super) fn ax_focus_fingerprint(
+    ax: &macos_native::MacAccessibilityContext,
+    window_bounds: Option<&macos_native::MacAccessibilityBounds>,
+) -> Vec<i32> {
+    let role = ax.focused_role.as_deref().map(str::trim).unwrap_or("");
+    let subrole = ax.focused_subrole.as_deref().map(str::trim).unwrap_or("");
+    let title = ax.focused_title.as_deref().map(str::trim).unwrap_or("");
+    let identifier = ax
+        .focused_identifier
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let dom_id = ax
+        .focused_dom_identifier
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    let rel_bounds = ax.focused_bounds.as_ref().and_then(|b| {
+        if !b.x.is_finite()
+            || !b.y.is_finite()
+            || !b.width.is_finite()
+            || !b.height.is_finite()
+            || b.width <= 0.0
+            || b.height <= 0.0
+        {
+            return None;
+        }
+        let quant = |v: f64| (v / 8.0).round() as i64;
+        if let Some(win) = window_bounds.filter(|w| w.x.is_finite() && w.y.is_finite()) {
+            Some(format!(
+                "{},{},{},{}",
+                quant(b.x - win.x),
+                quant(b.y - win.y),
+                quant(b.width),
+                quant(b.height)
+            ))
+        } else {
+            Some(format!("{},{}", quant(b.width), quant(b.height)))
+        }
+    });
+    if role.is_empty()
+        && subrole.is_empty()
+        && title.is_empty()
+        && identifier.is_empty()
+        && dom_id.is_empty()
+        && rel_bounds.is_none()
+    {
+        return Vec::new();
+    }
+    let payload = format!(
+        "r={role}\0sr={subrole}\0t={title}\0id={identifier}\0dom={dom_id}\0b={}",
+        rel_bounds.as_deref().unwrap_or("")
+    );
+    let digest = sha256_text(&payload);
+    digest
+        .chunks_exact(4)
+        .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
+pub(super) fn ax_selection_digest(ax: &macos_native::MacAccessibilityContext) -> Option<[u8; 32]> {
+    if let Some(sel) = ax.selected_text.as_deref() {
+        return Some(sha256_text(sel));
+    }
+    if ax.selection_length == Some(0) {
+        return Some(sha256_text(""));
+    }
+    None
+}
+
+fn resolve_window_title(
+    ax: Option<&macos_native::MacAccessibilityContext>,
+    win_info: Option<&macos_native::MacWindowInfo>,
+) -> Option<String> {
+    ax.and_then(|a| a.window_title.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            win_info
+                .and_then(|i| i.window_title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
 fn capture_verified_for_target(target: Target) -> Option<VerifiedInputTarget> {
     let now = Target::foreground()?;
     if !same_target_window(now, target) {
         return None;
     }
-    let check = probe_target_mac(target).ok()?;
+    let wid = if target.window != 0 {
+        target.window
+    } else {
+        now.window
+    };
+    let normalized_target = Target {
+        window: wid,
+        ..target
+    };
+    let check = probe_target_mac(normalized_target).ok()?;
     validate_injection_target(check).ok()?;
-    if target_is_sensitive_app(target) {
+    let win_info = target_window_info(normalized_target);
+    if win_info
+        .as_ref()
+        .is_some_and(crate::context::is_mac_window_sensitive)
+    {
         return None;
     }
-    let app_name = target.app_name()?;
+    let app_name = win_info
+        .as_ref()
+        .and_then(resolve_app_label)
+        .or_else(|| normalized_target.app_name())?;
     if crate::context::sensitive(&app_name) {
         return None;
     }
+    let ax = macos_native::accessibility_context_with_focus_metadata(
+        normalized_target.process,
+        6000,
+        false,
+    )
+    .ok();
+    if ax.as_ref().is_some_and(|a| a.secure) {
+        return None;
+    }
+    let win_bounds = (wid != 0)
+        .then(|| macos_native::window_bounds(wid as u32))
+        .flatten();
+    let window_title = resolve_window_title(ax.as_ref(), win_info.as_ref());
+    let field_runtime_id = ax
+        .as_ref()
+        .map(|a| ax_focus_fingerprint(a, win_bounds.as_ref()))
+        .unwrap_or_default();
+    let selection_digest = ax.as_ref().and_then(ax_selection_digest);
+    let caret_offset = ax
+        .as_ref()
+        .and_then(|a| a.selection_location)
+        .and_then(|loc| i32::try_from(loc).ok());
     Some(VerifiedInputTarget {
-        target,
-        field_runtime_id: Vec::new(),
+        target: normalized_target,
+        field_runtime_id,
         app_name,
-        selection_digest: None,
-        caret_offset: None,
+        window_title,
+        selection_digest,
+        caret_offset,
     })
 }
 
 pub fn capture_verified_input_target() -> Option<VerifiedInputTarget> {
     let target = Target::foreground()?;
     capture_verified_for_target(target)
+}
+
+fn probe_live_target_mac(expected: &VerifiedInputTarget) -> LiveTargetProbe {
+    let win_info = if expected.target.window != 0 {
+        (expected.target.process != 0)
+            .then(|| {
+                macos_native::window_info(
+                    expected.target.window as u32,
+                    expected.target.process,
+                )
+                .ok()
+            })
+            .flatten()
+    } else {
+        target_window_info(expected.target)
+    };
+    let window_alive = win_info.is_some();
+    let foreground_target = Target::foreground();
+    let live_win_info = foreground_target
+        .and_then(target_window_info)
+        .or(win_info);
+    let sensitive_app = live_win_info
+        .as_ref()
+        .is_some_and(crate::context::is_mac_window_sensitive);
+    let app_name = if sensitive_app {
+        String::new()
+    } else {
+        live_win_info
+            .as_ref()
+            .and_then(resolve_app_label)
+            .unwrap_or_default()
+    };
+    let mut probe = LiveTargetProbe {
+        window_alive,
+        minimized: false,
+        foreground_target,
+        app_name,
+        window_title: resolve_window_title(None, live_win_info.as_ref()),
+        editable: false,
+        is_password: false,
+        is_readonly: false,
+        has_focus: false,
+        is_enabled: false,
+        field_runtime_id: None,
+        selection_digest: None,
+        caret_offset: None,
+    };
+    let Some(live) = foreground_target else {
+        return probe;
+    };
+    if !window_alive || !same_target_window(live, expected.target) || sensitive_app {
+        return probe;
+    }
+    let ax = macos_native::accessibility_context_with_focus_metadata(
+        expected.target.process,
+        6000,
+        false,
+    )
+    .ok();
+    probe.window_title = resolve_window_title(ax.as_ref(), live_win_info.as_ref());
+    if let Ok(check) = probe_target_mac(expected.target) {
+        let is_secure = check.is_sensitive || ax.as_ref().is_some_and(|a| a.secure);
+        probe.is_password = is_secure;
+        probe.is_readonly = check.editable == Some(false);
+        probe.editable = !is_secure && check.editable != Some(false);
+        probe.has_focus = true;
+        probe.is_enabled = check.editable != Some(false);
+    }
+    if let Some(ref ax) = ax {
+        if ax.secure {
+            probe.is_password = true;
+            probe.editable = false;
+        } else {
+            let wid = if live.window != 0 {
+                live.window
+            } else {
+                expected.target.window
+            };
+            let win_bounds = (wid != 0)
+                .then(|| macos_native::window_bounds(wid as u32))
+                .flatten();
+            let fp = ax_focus_fingerprint(ax, win_bounds.as_ref());
+            probe.field_runtime_id = (!fp.is_empty()).then_some(fp);
+            probe.selection_digest = ax_selection_digest(ax);
+            probe.caret_offset = ax
+                .selection_location
+                .and_then(|loc| i32::try_from(loc).ok());
+        }
+    }
+    probe
 }
 
 pub fn reactivate_and_insert_verified(
@@ -307,29 +530,17 @@ pub fn reactivate_and_insert_verified(
     let deadline = Instant::now() + Duration::from_millis(240);
     while Instant::now() < deadline {
         still_valid()?;
-        if Target::foreground().is_some_and(|now| same_target_window(now, expected.target)) {
+        let probe = probe_live_target_mac(&expected);
+        if verify_live_target(&expected, &probe, false, false).is_ok() {
             break;
         }
         std::thread::sleep(Duration::from_millis(15));
     }
     still_valid()?;
-    let Some(live) = Target::foreground() else {
-        return Err("输入焦点已改变，已取消自动插入，回答已保留，可手动复制".into());
-    };
-    if !same_target_window(live, expected.target) {
-        return Err("输入焦点已改变，已取消自动插入，回答已保留，可手动复制".into());
-    }
-    let live_app = live.app_name().unwrap_or_default();
-    if target_is_sensitive_app(live)
-        || crate::context::sensitive(&live_app)
-        || (!live_app.is_empty() && !live_app.eq_ignore_ascii_case(&expected.app_name))
-    {
-        return Err("原输入窗口身份已变化或属于受保护应用，已取消自动插入，请手动复制".into());
-    }
-    let check = probe_target_mac(expected.target).map_err(String::from)?;
-    if check.is_sensitive || check.editable == Some(false) {
-        return Err("当前输入控件不可写、为密码框或已失焦，已取消自动插入，请手动复制".into());
-    }
+    let modifiers_down = !macos_native::wait_modifiers_released(350);
+    still_valid()?;
+    let probe = probe_live_target_mac(&expected);
+    verify_live_target(&expected, &probe, false, modifiers_down)?;
     macos_native::paste_text(&value)
 }
 
@@ -345,10 +556,15 @@ pub fn submit_enter(target: Target) -> Result<(), String> {
         return Err("已切换到其他窗口，取消发送回车".into());
     }
     target.ensure_foreground(true).map_err(String::from)?;
+    if !macos_native::wait_modifiers_released(350) {
+        return Err("组合键尚未松开，取消发送回车".into());
+    }
+    target.ensure_foreground(false).map_err(String::from)?;
     let check = probe_target_mac(target).map_err(String::from)?;
     if check.is_sensitive {
         return Err("当前为密码框，取消发送回车".into());
     }
+    target.ensure_foreground(false).map_err(String::from)?;
     macos_native::press_return(target.process)
 }
 
@@ -362,6 +578,9 @@ pub(crate) fn reinject_text(
         return Err("这条记录没有可重试注入的结果".into());
     }
     std::thread::sleep(Duration::from_millis(250));
+    if !macos_native::wait_modifiers_released(350) {
+        return Err("组合键尚未松开，请松开后重试输入".into());
+    }
     let info = macos_native::frontmost_window().map_err(|_| "没有可输入的目标窗口".to_owned())?;
     if info.process_id == 0 || info.process_id == std::process::id() {
         return Err("请先聚焦到目标输入框再重试输入".into());
@@ -381,8 +600,10 @@ pub(crate) fn reinject_text(
         window: info.window_id as usize,
         focus: 0,
     };
+    target.ensure_foreground(false).map_err(String::from)?;
     let check = probe_target_mac(target).map_err(String::from)?;
     validate_injection_target(check).map_err(String::from)?;
+    target.ensure_foreground(false).map_err(String::from)?;
     let value = paste_value_macos(delivered).map_err(String::from)?;
     if super::should_use_paste_for_delivery(paste_mode, &value) {
         macos_native::paste_text(&value)
@@ -403,9 +624,12 @@ pub(crate) fn inject_raw_fallback(
     std::thread::sleep(Duration::from_millis(120));
     let can_inject = target.is_some_and(|t| {
         t.ensure_foreground(true).is_ok()
+            && macos_native::wait_modifiers_released(350)
+            && t.ensure_foreground(false).is_ok()
             && probe_target_mac(t)
                 .ok()
                 .is_some_and(|chk| validate_injection_target(chk).is_ok())
+            && t.ensure_foreground(false).is_ok()
     });
     if can_inject && let Ok(value) = paste_value_macos(delivered) {
         let ok = if super::should_use_paste_for_delivery(paste_mode, &value) {
@@ -600,11 +824,14 @@ pub(crate) fn spawn_draft_observer(
         });
 }
 
+const WINDOW_CAPTURE_OCR_TIMEOUT: Duration = Duration::from_secs(12);
+const WINDOW_COLLECT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const PLUGIN_OCR_TIMEOUT: Duration = Duration::from_secs(12);
+
 struct WindowRead {
     result: std::sync::mpsc::Receiver<Result<crate::context::WindowOcrStage, &'static str>>,
     ready_cache: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     plugin_ocr: Option<crate::engine::cloud::PluginOcrSpec>,
-    deadline: Instant,
     _active: std::sync::Arc<()>,
 }
 
@@ -618,7 +845,7 @@ impl WindowRead {
         let (tx, result) = std::sync::mpsc::channel();
         let ready_cache = std::sync::Arc::new(std::sync::Mutex::new(None));
         let cache_tx = ready_cache.clone();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let capture_deadline = Instant::now() + WINDOW_CAPTURE_OCR_TIMEOUT;
         let active = std::sync::Arc::new(());
         let session = std::sync::Arc::downgrade(&active);
         let plugin_ocr = job
@@ -632,7 +859,7 @@ impl WindowRead {
                 let pending = || {
                     session.strong_count() != 0
                         && !cancel.load(Ordering::Acquire)
-                        && Instant::now() < deadline
+                        && Instant::now() < capture_deadline
                 };
                 let valid = || {
                     pending()
@@ -663,38 +890,100 @@ impl WindowRead {
             result,
             ready_cache,
             plugin_ocr,
-            deadline,
             _active: active,
         })
     }
 
-    fn collect(&self, job: &Job) -> Result<Option<String>, String> {
-        while !job.cancel.load(Ordering::Acquire) && !job.stop.skip.load(Ordering::Acquire) {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
-            match self
-                .result
-                .recv_timeout(remaining.min(Duration::from_millis(50)))
-            {
-                Ok(Ok(crate::context::WindowOcrStage::Ready(text))) => return Ok(text),
-                Ok(Ok(crate::context::WindowOcrStage::DeferredPlugin { native, image })) => {
-                    if job.stop.skip.load(Ordering::Acquire) {
-                        return Ok(native.format_non_empty(&[]));
+    fn finish_stage(
+        &self,
+        job: &Job,
+        stage: Result<crate::context::WindowOcrStage, &'static str>,
+    ) -> Result<Option<String>, String> {
+        match stage {
+            Ok(crate::context::WindowOcrStage::Ready(text)) => Ok(text),
+            Ok(crate::context::WindowOcrStage::DeferredPlugin { native, image }) => {
+                if job.stop.skip.load(Ordering::Acquire) {
+                    return Ok(native.format_non_empty(&[]));
+                }
+                let Some(spec) = self.plugin_ocr.as_ref() else {
+                    return Ok(native.format_non_empty(&[]));
+                };
+                let plugin_deadline = Instant::now() + PLUGIN_OCR_TIMEOUT;
+                let plugin_cancel = crate::cancellation::CancellationFlag::new(
+                    job.cancel.load(Ordering::Acquire),
+                );
+                let done = std::sync::atomic::AtomicBool::new(false);
+                let timed_out = std::sync::atomic::AtomicBool::new(false);
+                let result = std::thread::scope(|scope| {
+                    let done_ref = &done;
+                    let cancel_ref = &plugin_cancel;
+                    let timed_out_ref = &timed_out;
+                    let job_cancel = &job.cancel;
+                    let job_skip = &job.stop.skip;
+                    scope.spawn(move || {
+                        while !done_ref.load(Ordering::Acquire) {
+                            if job_cancel.load(Ordering::Acquire)
+                                || job_skip.load(Ordering::Acquire)
+                            {
+                                cancel_ref.store(true, Ordering::Release);
+                                return;
+                            }
+                            if Instant::now() >= plugin_deadline {
+                                timed_out_ref.store(true, Ordering::Release);
+                                cancel_ref.store(true, Ordering::Release);
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    });
+                    struct DoneGuard<'a>(&'a std::sync::atomic::AtomicBool);
+                    impl Drop for DoneGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.store(true, Ordering::Release);
+                        }
                     }
-                    let Some(spec) = self.plugin_ocr.as_ref() else {
-                        return Ok(native.format_non_empty(&[]));
-                    };
-                    return crate::context::finalize_plugin_window_ocr(
+                    let _done_guard = DoneGuard(&done);
+                    crate::context::finalize_plugin_window_ocr(
                         spec,
                         &native,
                         &image,
-                        &job.cancel,
+                        &plugin_cancel,
                         |notice| {
                             let _ = job.tx.send(Event::Notice(notice));
                         },
                     )
-                    .map_err(String::from);
+                });
+                match result {
+                    Ok(None) if timed_out.load(Ordering::Acquire) => {
+                        Err("屏幕文字插件识别超时，已跳过看屏识词".into())
+                    }
+                    other => other.map_err(String::from),
                 }
-                Ok(Err(err)) => return Err(err.into()),
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn collect(&self, job: &Job) -> Result<Option<String>, String> {
+        if job.cancel.load(Ordering::Acquire) || job.stop.skip.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        // 长句听写期间后台截屏与 Vision OCR 往往早已完成，优先无等待取回结果，绝不因录音时长丢弃。
+        match self.result.try_recv() {
+            Ok(stage) => return self.finish_stage(job, stage),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err("窗口文字识别未及时完成，已跳过看屏识词".into());
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        let wait_deadline = Instant::now() + WINDOW_COLLECT_WAIT_TIMEOUT;
+        while !job.cancel.load(Ordering::Acquire) && !job.stop.skip.load(Ordering::Acquire) {
+            let remaining = wait_deadline.saturating_duration_since(Instant::now());
+            match self
+                .result
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+            {
+                Ok(stage) => return self.finish_stage(job, stage),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !remaining.is_zero() => continue,
                 Err(_) => return Err("窗口文字识别未及时完成，已跳过看屏识词".into()),
             }
@@ -784,6 +1073,18 @@ pub fn assistant(
                         {
                             return (false, sel);
                         }
+                    }
+                    if !worker_stop.load(Ordering::Acquire)
+                        && !job_cancel.load(Ordering::Acquire)
+                        && Target::foreground().is_some_and(|now| same_target_window(now, target))
+                        && macos_native::wait_modifiers_released(150)
+                        && !worker_stop.load(Ordering::Acquire)
+                        && !job_cancel.load(Ordering::Acquire)
+                        && Target::foreground().is_some_and(|now| same_target_window(now, target))
+                        && let Ok(copied) = macos_native::copy_selection_text(target.process)
+                        && !copied.trim().is_empty()
+                    {
+                        return (false, copied);
                     }
                     (false, String::new())
                 })
@@ -1186,6 +1487,7 @@ pub fn run(
                     };
                     let mut tracker = PointerTracker::new(quartz_cursor_pos().unwrap_or((0, 0)));
                     let mut last_win = base_target.window;
+                    let mut last_scroll_hash: u64 = 0;
                     let mut last_pointer = String::new();
                     let mut last_sel = String::new();
                     let mut tick_count: u32 = 0;
@@ -1325,6 +1627,7 @@ pub fn run(
                         let ax_secure = ax_res.as_ref().map_or(true, |ax| ax.secure);
                         if fg.window != last_win {
                             last_win = fg.window;
+                            last_scroll_hash = 0;
                             if !ax_secure {
                                 let entry = format!("切换到窗口：{app_name}");
                                 if let Ok(mut guard) = log.lock()
@@ -1343,6 +1646,36 @@ pub fn run(
                                             at_ms,
                                             "window_ocr",
                                             format!("切换窗口内容：{excerpt}"),
+                                            excerpt,
+                                        ));
+                                    }
+                                }
+                            }
+                        } else if tick_count % 18 == 0
+                            && !ax_secure
+                            && log.lock().is_ok_and(|g| g.len() < 16)
+                        {
+                            // 低频检测同窗口视觉滚动/内容切换，变化时补充最新可见区域 OCR（对齐 Windows）。
+                            if let Some(h) =
+                                crate::context::window_thumbnail_hash_macos(fg.window as u32)
+                            {
+                                let prev = std::mem::replace(&mut last_scroll_hash, h);
+                                if prev != 0
+                                    && prev != h
+                                    && !stop_flag.load(Ordering::Acquire)
+                                    && !cancel_flag.load(Ordering::Acquire)
+                                    && let Some(scrolled_ocr) =
+                                        crate::context::quick_window_ocr_macos(fg.window as u32)
+                                {
+                                    let excerpt: String = scrolled_ocr.chars().take(400).collect();
+                                    if let Ok(mut guard) = log.lock()
+                                        && guard.len() < 16
+                                        && !guard.iter().any(|(_, _, _, raw)| raw == &excerpt)
+                                    {
+                                        guard.push((
+                                            at_ms,
+                                            "scroll",
+                                            format!("页面滚动后可见内容：{excerpt}"),
                                             excerpt,
                                         ));
                                     }
@@ -1774,7 +2107,11 @@ pub fn run(
     if injected {
         if auto_enter && !delivered.trim().is_empty() {
             std::thread::sleep(Duration::from_millis(100));
-            let submit = !target_is_sensitive && valid_window();
+            let submit = !target_is_sensitive
+                && macos_native::wait_modifiers_released(350)
+                && valid_window()
+                && probe_target_mac(target).is_ok_and(|check| !check.is_sensitive)
+                && valid_window();
             if !submit || macos_native::press_return(target.process).is_err() {
                 if track {
                     let _ = job.tx.send(Event::Delivered(Previous::macos(target, delivered)));

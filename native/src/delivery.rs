@@ -2356,7 +2356,10 @@ pub fn run(
                                     guard.push((at_ms, "window", entry, raw_key));
                                 }
                             }
-                        } else if tick_count % 12 == 0 && !fg_sensitive {
+                        } else if tick_count % 12 == 0
+                            && !fg_sensitive
+                            && log.lock().is_ok_and(|g| g.len() < 16)
+                        {
                             // 每约 480ms 检测前台窗口视觉滚动变化，内容变动时补充最新视野 OCR。
                             if let Some(h) =
                                 crate::context::window_thumbnail_hash_windows(fg.window as isize)
@@ -2870,6 +2873,7 @@ pub struct VerifiedInputTarget {
     pub target: Target,
     pub field_runtime_id: Vec<i32>,
     pub app_name: String,
+    pub window_title: Option<String>,
     pub selection_digest: Option<[u8; 32]>,
     pub caret_offset: Option<i32>,
 }
@@ -2880,6 +2884,7 @@ struct LiveTargetProbe {
     minimized: bool,
     foreground_target: Option<Target>,
     app_name: String,
+    window_title: Option<String>,
     editable: bool,
     is_password: bool,
     is_readonly: bool,
@@ -2922,6 +2927,7 @@ fn capture_verified_from_field(
         target,
         field_runtime_id,
         app_name,
+        window_title: None,
         selection_digest,
         caret_offset,
     })
@@ -2946,6 +2952,7 @@ fn capture_verified_for_target(target: Target) -> Option<VerifiedInputTarget> {
             target,
             field_runtime_id: Vec::new(),
             app_name,
+            window_title: None,
             selection_digest: None,
             caret_offset: None,
         })
@@ -3023,11 +3030,28 @@ fn verify_live_target(
     if modifiers_down {
         return Err("组合键尚未松开，已取消自动插入，请稍后重试或手动复制".into());
     }
-    if !live
-        .foreground_target
-        .is_some_and(|now| now.same_window(expected.target))
-    {
+    let same_window = live.foreground_target.is_some_and(|now| {
+        now.same_window(expected.target)
+            || (cfg!(target_os = "macos")
+                && expected.target.window == 0
+                && now.process == expected.target.process)
+    });
+    if !same_window {
         return Err("输入焦点已改变，已取消自动插入，回答已保留，可手动复制".into());
+    }
+    if let Some(expected_title) = expected
+        .window_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let live_title = live.window_title.as_deref().map(str::trim).unwrap_or("");
+        if live_title.is_empty() || live_title != expected_title {
+            return Err(
+                "目标窗口标题已变化（可能切换了标签页或文档），已取消自动插入，回答已保留，请手动复制"
+                    .into(),
+            );
+        }
     }
     if !live.editable
         || live.is_password
@@ -3068,6 +3092,7 @@ fn probe_live_target(expected: &VerifiedInputTarget) -> LiveTargetProbe {
         minimized,
         foreground_target,
         app_name,
+        window_title: None,
         editable: false,
         is_password: false,
         is_readonly: false,
@@ -4112,6 +4137,7 @@ mod tests {
         assert!(!should_trigger_rapid_click_input(InputHitEditability::Unknown, false));
     }
 
+    #[cfg(windows)]
     #[test]
     fn previous_delivery_checks_control_position_and_exact_text() {
         let mut start = Anchor {
@@ -4207,6 +4233,7 @@ mod tests {
             target,
             field_runtime_id: vec![42, 7, 9],
             app_name: "chrome.exe".into(),
+            window_title: None,
             selection_digest: Some(sha256_text("原选区")),
             caret_offset: Some(12),
         };
@@ -4219,6 +4246,7 @@ mod tests {
                 focus: 0,
             }),
             app_name: "chrome.exe".into(),
+            window_title: None,
             editable: true,
             is_password: false,
             is_readonly: false,
@@ -4235,6 +4263,7 @@ mod tests {
             target,
             field_runtime_id: Vec::new(),
             app_name: "Antigravity.exe".into(),
+            window_title: None,
             selection_digest: None,
             caret_offset: None,
         };
@@ -4284,6 +4313,119 @@ mod tests {
 
         assert!(verify_live_target(&expected, &valid_probe, true, false).is_err());
         assert!(verify_live_target(&expected, &valid_probe, false, true).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_previous_trims_trailing_newlines_and_enforces_bounds() {
+        let target = Target::for_test(42, 0x2000);
+        let prev = Previous::macos(target, "你好，macOS！\r\n").unwrap();
+        assert_eq!(prev.target, target);
+        assert_eq!(prev.text, "你好，macOS！");
+        assert!(Previous::macos(target, "  \r\n ").is_none());
+        assert!(Previous::macos(target, &"字".repeat(1000)).is_some());
+        assert!(Previous::macos(target, &"字".repeat(1001)).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_verified_insert_rejects_same_window_tab_switch_and_focus_fingerprint_mismatch() {
+        use crate::macos_native::{MacAccessibilityBounds, MacAccessibilityContext};
+
+        let target = Target::for_test(512, 0x3300);
+        let win_bounds = MacAccessibilityBounds {
+            x: 100.0,
+            y: 80.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let tab_a_ax = MacAccessibilityContext {
+            window_title: Some("文档 A - Google Chrome".into()),
+            focused_role: Some("AXTextArea".into()),
+            focused_title: Some("消息输入".into()),
+            focused_dom_identifier: Some("prompt-textarea".into()),
+            focused_bounds: Some(MacAccessibilityBounds {
+                x: 220.0,
+                y: 680.0,
+                width: 720.0,
+                height: 88.0,
+            }),
+            selection_location: Some(4),
+            selection_length: Some(0),
+            ..Default::default()
+        };
+        let fp_a = macos::ax_focus_fingerprint(&tab_a_ax, Some(&win_bounds));
+        assert!(!fp_a.is_empty());
+        let expected = VerifiedInputTarget {
+            target,
+            field_runtime_id: fp_a.clone(),
+            app_name: "Google Chrome".into(),
+            window_title: tab_a_ax.window_title.clone(),
+            selection_digest: macos::ax_selection_digest(&tab_a_ax),
+            caret_offset: Some(4),
+        };
+        let valid_probe = LiveTargetProbe {
+            window_alive: true,
+            minimized: false,
+            foreground_target: Some(target),
+            app_name: "Google Chrome".into(),
+            window_title: Some("文档 A - Google Chrome".into()),
+            editable: true,
+            is_password: false,
+            is_readonly: false,
+            has_focus: true,
+            is_enabled: true,
+            field_runtime_id: Some(fp_a.clone()),
+            selection_digest: macos::ax_selection_digest(&tab_a_ax),
+            caret_offset: Some(4),
+        };
+        assert!(verify_live_target(&expected, &valid_probe, false, false).is_ok());
+
+        // 拖动原窗口但仍是同一输入框时相对坐标不变，指纹仍匹配。
+        let moved_win = MacAccessibilityBounds {
+            x: 340.0,
+            y: 160.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let mut moved_ax = tab_a_ax.clone();
+        moved_ax.focused_bounds = Some(MacAccessibilityBounds {
+            x: 460.0,
+            y: 760.0,
+            width: 720.0,
+            height: 88.0,
+        });
+        assert_eq!(
+            macos::ax_focus_fingerprint(&moved_ax, Some(&moved_win)),
+            fp_a
+        );
+
+        // 同窗口切换标签页（CGWindowID/PID 均未变，但窗口标题变化）必须拦截。
+        let mut switched_tab = valid_probe.clone();
+        switched_tab.window_title = Some("邮件 B - Google Chrome".into());
+        assert!(verify_live_target(&expected, &switched_tab, false, false).is_err());
+
+        // 同窗口标题缺失（无法核对标签页）按 fail-closed 拦截。
+        let mut missing_title = valid_probe.clone();
+        missing_title.window_title = None;
+        assert!(verify_live_target(&expected, &missing_title, false, false).is_err());
+
+        // 同标签页切换到另一输入框（DOM ID 或控件位置变化导致指纹失配）必须拦截。
+        let mut other_input_ax = tab_a_ax.clone();
+        other_input_ax.focused_dom_identifier = Some("search-box".into());
+        let fp_other = macos::ax_focus_fingerprint(&other_input_ax, Some(&win_bounds));
+        assert_ne!(fp_other, fp_a);
+        let mut switched_input = valid_probe.clone();
+        switched_input.field_runtime_id = Some(fp_other);
+        assert!(verify_live_target(&expected, &switched_input, false, false).is_err());
+
+        // 选区内容变化必须拦截。
+        let mut sel_changed_ax = tab_a_ax;
+        sel_changed_ax.selected_text = Some("新选中文字".into());
+        sel_changed_ax.selection_length = Some(5);
+        let mut sel_changed = valid_probe;
+        sel_changed.selection_digest = macos::ax_selection_digest(&sel_changed_ax);
+        assert!(verify_live_target(&expected, &sel_changed, false, false).is_err());
     }
 
     #[cfg(windows)]

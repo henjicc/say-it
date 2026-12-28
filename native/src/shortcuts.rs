@@ -741,11 +741,13 @@ fn supports_hold(vk: u16, platform: Os) -> bool {
     }
 }
 
+const CAPSLOCK_HOLD_UNSUPPORTED_ERR: &str = "此平台的大写锁定键仅支持按一下开关模式";
+
 fn validate_hold_support(vk: u16, hold: bool, platform: Os) -> Result<(), String> {
     if !hold || supports_hold(vk, platform) {
         return Ok(());
     }
-    Err("此平台的大写锁定键仅支持按一下开关模式".into())
+    Err(CAPSLOCK_HOLD_UNSUPPORTED_ERR.into())
 }
 
 fn validate_assistant_hold(raw: &str, hold: bool, platform: Os) -> Result<(), String> {
@@ -940,15 +942,18 @@ fn set_binding(s: Studio, i: usize, update: impl FnOnce(&mut Binding)) -> bool {
     }
 }
 
-pub fn format_key(key: &str) -> String {
+fn format_key_for(key: &str, platform: Os) -> String {
     if key.trim().is_empty() {
         return String::new();
     }
-    let platform = host_os();
     match parse_raw(key, platform) {
         Ok(k) => k.display(platform),
         Err(_) => key.to_owned(),
     }
+}
+
+pub fn format_key(key: &str) -> String {
+    format_key_for(key, host_os())
 }
 
 pub(crate) fn refresh_macos_after_permission() {
@@ -2080,6 +2085,10 @@ pub fn bind(s: Studio, global: bool) {
                             macos::refresh_tap_after_mouse_release();
                             continue;
                         }
+                        if matches!(event, macos::TapEvent::ReleaseFnCapture) {
+                            macos::refresh_tap_after_fn_release();
+                            continue;
+                        }
                         if s.exiting.get() || s.recording_key.get_untracked().is_some() {
                             continue;
                         }
@@ -2090,7 +2099,8 @@ pub fn bind(s: Studio, global: bool) {
                         }
                         match event {
                             macos::TapEvent::CaptureKey { .. }
-                            | macos::TapEvent::ReleaseMouseCapture => {}
+                            | macos::TapEvent::ReleaseMouseCapture
+                            | macos::TapEvent::ReleaseFnCapture => {}
                             macos::TapEvent::DictationCancel => {
                                 if s.answer.with(|c| c.stop_voice_from_hotkey(s, true)) {
                                     continue;
@@ -3742,10 +3752,14 @@ mod tests {
             )
             .is_ok()
         );
-        assert_eq!(format_key("capslock"), "Caps Lock");
-        assert_eq!(format_key("capslock+a"), "Caps Lock + A");
-        assert_eq!(format_key("altright"), "右 Alt");
-        assert_eq!(format_key("mousex1"), "鼠标侧键 1");
+        assert_eq!(format_key_for("capslock", Os::Windows), "Caps Lock");
+        assert_eq!(format_key_for("capslock+a", Os::Windows), "Caps Lock + A");
+        assert_eq!(format_key_for("altright", Os::Windows), "右 Alt");
+        assert_eq!(format_key_for("mousex1", Os::Windows), "鼠标侧键 1");
+        assert_eq!(format_key_for("capslock", Os::MacOs), "Caps Lock");
+        assert_eq!(format_key_for("fn", Os::MacOs), "Fn");
+        assert!(parse_shortcut("altright", Os::MacOs).is_err());
+        assert_eq!(format_key_for("mousex1", Os::MacOs), "鼠标侧键 1");
         assert!(parse_shortcut("capslock+a", Os::MacOs).is_err());
         assert!(parse_shortcut("capslock", Os::MacOs).is_ok());
         assert!(parse_shortcut("fn", Os::MacOs).is_ok());

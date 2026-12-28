@@ -7,6 +7,7 @@ use super::{
     VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
     VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT,
     VK_TAB, VK_UP, is_macos_media_key_vk, is_macos_mouse_button_vk, is_macos_native_tap_vk,
+    validate_hold_support,
 };
 use nsh_core::platform::Os;
 use std::ffi::c_void;
@@ -19,6 +20,7 @@ use tokio::sync::mpsc;
 pub(super) enum TapEvent {
     CaptureKey { vk: u16, mods: u8 },
     ReleaseMouseCapture,
+    ReleaseFnCapture,
     DictationToggle {
         profile_id: Option<String>,
         target: Option<crate::delivery::Target>,
@@ -89,10 +91,12 @@ struct TapHandle {
 
 static TX: OnceLock<mpsc::UnboundedSender<TapEvent>> = OnceLock::new();
 static RX: OnceLock<Mutex<Option<mpsc::UnboundedReceiver<TapEvent>>>> = OnceLock::new();
+static DISPATCH_TX: OnceLock<std::sync::mpsc::Sender<DispatchJob>> = OnceLock::new();
 static DICTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 static ESCAPE_TRIGGERED: AtomicBool = AtomicBool::new(false);
 static MOUSE_CAPTURED_DOWN_VK: AtomicU16 = AtomicU16::new(0);
+static FN_CAPTURED_DOWN: AtomicBool = AtomicBool::new(false);
 static CAPS_LOCK_BINDINGS: Mutex<Vec<CapsLockBinding>> = Mutex::new(Vec::new());
 static CAPS_ASSISTANTS: Mutex<Vec<TapAssistantBinding>> = Mutex::new(Vec::new());
 static FN_GROUPS: Mutex<Vec<DictationGroup>> = Mutex::new(Vec::new());
@@ -390,18 +394,19 @@ unsafe extern "C" fn carbon_hotkey_handler(
         CarbonTarget::Dictation(group) => dispatch_dictation_group(pressed, &group),
         CarbonTarget::Assistant(binding) => {
             if pressed {
-                send_event(TapEvent::AssistantPress {
+                enqueue_dispatch(DispatchJob::AssistantPress {
                     slot: binding.slot,
                     press_hold: binding.press_hold_mode,
-                    target: crate::delivery::Target::foreground(),
                 });
             } else if binding.press_hold_mode {
-                send_event(TapEvent::AssistantRelease { slot: binding.slot });
+                enqueue_dispatch(DispatchJob::Direct(TapEvent::AssistantRelease {
+                    slot: binding.slot,
+                }));
             }
         }
         CarbonTarget::Subtitle => {
             if pressed {
-                send_event(TapEvent::SubtitleToggle);
+                enqueue_dispatch(DispatchJob::Direct(TapEvent::SubtitleToggle));
             }
         }
     }
@@ -514,23 +519,97 @@ fn send_event(ev: TapEvent) {
     }
 }
 
+enum DispatchJob {
+    DictationToggle {
+        profile_id: Option<String>,
+        capture_target: bool,
+    },
+    DictationPressStart {
+        profile_id: Option<String>,
+    },
+    AssistantPress {
+        slot: usize,
+        press_hold: bool,
+    },
+    Direct(TapEvent),
+}
+
+// EventTap 与 Carbon 回调必须尽快返回以避免 kCGEventTapDisabledByTimeout；
+// 将前台窗口冻结移到常驻单线程 FIFO worker 执行，既不阻塞系统回调又保持事件严格顺序。
+fn enqueue_dispatch(job: DispatchJob) {
+    let tx = DISPATCH_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DispatchJob>();
+        let _ = std::thread::Builder::new()
+            .name("sayit-mac-hotkey".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let event = match job {
+                        DispatchJob::DictationToggle {
+                            profile_id,
+                            capture_target,
+                        } => TapEvent::DictationToggle {
+                            profile_id,
+                            target: capture_target
+                                .then(crate::delivery::Target::foreground)
+                                .flatten(),
+                        },
+                        DispatchJob::DictationPressStart { profile_id } => {
+                            TapEvent::DictationPressStart {
+                                profile_id,
+                                target: crate::delivery::Target::foreground(),
+                            }
+                        }
+                        DispatchJob::AssistantPress { slot, press_hold } => {
+                            TapEvent::AssistantPress {
+                                slot,
+                                press_hold,
+                                target: crate::delivery::Target::foreground(),
+                            }
+                        }
+                        DispatchJob::Direct(ev) => ev,
+                    };
+                    send_event(event);
+                }
+            });
+        tx
+    });
+    let _ = tx.send(job);
+}
+
+fn log_tap_error(action: &str, err: String) {
+    crate::dlog!("[shortcuts/macos] {action} failed: {err}");
+}
+
 pub(super) fn set_dictation_active(active: bool) {
+    init_channel();
     DICTATION_ACTIVE.store(active, Ordering::SeqCst);
     if !active {
         ESCAPE_TRIGGERED.store(false, Ordering::SeqCst);
     }
-    let _ = refresh_tap();
+    if let Err(err) = refresh_tap() {
+        log_tap_error("set_dictation_active", err);
+    }
 }
 
 pub(super) fn set_capturing(capturing: bool) {
     init_channel();
     CAPTURING.store(capturing, Ordering::SeqCst);
-    // 录入鼠标侧键按下后不提前清空 MOUSE_CAPTURED_DOWN_VK，由松手事件吞掉后再刷新 tap，避免侧键抬起泄漏。
-    let _ = refresh_tap();
+    // 录入鼠标侧键或 Fn 按下后不提前清空状态，由松手事件吞掉后再刷新 tap，避免抬起事件泄漏给系统。
+    if let Err(err) = refresh_tap() {
+        log_tap_error("set_capturing", err);
+    }
 }
 
 pub(super) fn refresh_tap_after_mouse_release() {
-    let _ = refresh_tap();
+    if let Err(err) = refresh_tap() {
+        log_tap_error("refresh_tap_after_mouse_release", err);
+    }
+}
+
+pub(super) fn refresh_tap_after_fn_release() {
+    if let Err(err) = refresh_tap() {
+        log_tap_error("refresh_tap_after_fn_release", err);
+    }
 }
 
 pub(super) fn configure(
@@ -547,7 +626,17 @@ pub(super) fn configure(
     let mut carbon_dict_groups = Vec::<DictationGroup>::new();
     for b in dictation {
         if b.vk == VK_CAPITAL {
-            if !b.press_hold_mode && !caps.iter().any(|c: &CapsLockBinding| c.mods == b.mods) {
+            if let Err(err) = validate_hold_support(b.vk, b.press_hold_mode, Os::MacOs) {
+                let key_id = (ParsedShortcut {
+                    vk: b.vk,
+                    mods: b.mods,
+                })
+                .canonical(Os::MacOs)
+                .unwrap_or_else(|| "capslock".into());
+                errors.insert(key_id, err);
+                continue;
+            }
+            if !caps.iter().any(|c: &CapsLockBinding| c.mods == b.mods) {
                 caps.push(CapsLockBinding {
                     mods: b.mods,
                     profile_id: b.profile_id.clone(),
@@ -583,11 +672,22 @@ pub(super) fn configure(
             group.toggle_profile_id = Some(b.profile_id.clone());
         }
     }
-    let caps_assist: Vec<_> = assistants
-        .iter()
-        .copied()
-        .filter(|a| a.vk == VK_CAPITAL)
-        .collect();
+    let mut caps_assist = Vec::new();
+    for &a in assistants {
+        if a.vk == VK_CAPITAL {
+            if let Err(err) = validate_hold_support(a.vk, a.press_hold_mode, Os::MacOs) {
+                let key_id = (ParsedShortcut {
+                    vk: a.vk,
+                    mods: a.mods,
+                })
+                .canonical(Os::MacOs)
+                .unwrap_or_else(|| "capslock".into());
+                errors.insert(key_id, err);
+            } else {
+                caps_assist.push(a);
+            }
+        }
+    }
     let fn_assist: Vec<_> = assistants
         .iter()
         .copied()
@@ -697,20 +797,20 @@ pub(super) fn configure(
     match refresh_tap() {
         Ok(Some(caps_err)) => {
             if caps_error_keys.is_empty() {
-                errors.insert("capslock".into(), caps_err);
+                errors.entry("capslock".into()).or_insert(caps_err);
             } else {
                 for key in caps_error_keys {
-                    errors.insert(key, caps_err.clone());
+                    errors.entry(key).or_insert_with(|| caps_err.clone());
                 }
             }
         }
         Ok(None) => {}
         Err(err) => {
             if tap_error_keys.is_empty() {
-                errors.insert("capslock".into(), err);
+                errors.entry("capslock".into()).or_insert(err);
             } else {
                 for key in tap_error_keys {
-                    errors.insert(key, err.clone());
+                    errors.entry(key).or_insert_with(|| err.clone());
                 }
             }
         }
@@ -719,11 +819,15 @@ pub(super) fn configure(
 }
 
 pub(crate) fn refresh_tap_after_permission() {
-    let _ = refresh_tap();
+    if let Err(err) = refresh_tap() {
+        log_tap_error("refresh_tap_after_permission", err);
+    }
 }
 
 pub(super) fn stop() {
     clear_carbon_hotkeys();
+    FN_CAPTURED_DOWN.store(false, Ordering::SeqCst);
+    MOUSE_CAPTURED_DOWN_VK.store(0, Ordering::SeqCst);
     if let Some(handle) = KEYBOARD_TAP
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -765,7 +869,7 @@ fn refresh_tap() -> Result<Option<String>, String> {
             || sub_binding.is_some_and(|(vk, _)| pred(vk))
     };
     let want_caps = capturing || has_caps;
-    let monitor_fn = capturing || has_fn;
+    let monitor_fn = capturing || has_fn || FN_CAPTURED_DOWN.load(Ordering::SeqCst);
     let monitor_escape = DICTATION_ACTIVE.load(Ordering::SeqCst);
     let monitor_mouse = capturing
         || has_kind(is_macos_mouse_button_vk)
@@ -828,10 +932,10 @@ fn dispatch_dictation_group(pressed: bool, group: &DictationGroup) {
     if pressed {
         if group.press_hold_profile_id.is_none() {
             if let Some(profile_id) = group.toggle_profile_id.clone() {
-                let target = (!DICTATION_ACTIVE.load(Ordering::SeqCst))
-                    .then(crate::delivery::Target::foreground)
-                    .flatten();
-                send_event(TapEvent::DictationToggle { profile_id, target });
+                enqueue_dispatch(DispatchJob::DictationToggle {
+                    profile_id,
+                    capture_target: !DICTATION_ACTIVE.load(Ordering::SeqCst),
+                });
             }
             return;
         }
@@ -859,19 +963,25 @@ fn dispatch_dictation_group(pressed: bool, group: &DictationGroup) {
                 .store(true, Ordering::SeqCst);
             return;
         }
-        let target = crate::delivery::Target::foreground();
         if group.toggle_profile_id.is_none() {
             group.press_state.started.store(true, Ordering::SeqCst);
-            send_event(TapEvent::DictationPressStart { profile_id, target });
+            enqueue_dispatch(DispatchJob::DictationPressStart { profile_id });
             return;
         }
         let state = group.press_state.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(260));
+            let started_at = std::time::Instant::now();
+            let target = crate::delivery::Target::foreground();
+            if let Some(remaining) = Duration::from_millis(260).checked_sub(started_at.elapsed()) {
+                std::thread::sleep(remaining);
+            }
             if state.pressed.load(Ordering::SeqCst) && state.sequence.load(Ordering::SeqCst) == seq
             {
                 state.started.store(true, Ordering::SeqCst);
-                send_event(TapEvent::DictationPressStart { profile_id, target });
+                enqueue_dispatch(DispatchJob::Direct(TapEvent::DictationPressStart {
+                    profile_id,
+                    target,
+                }));
             }
         });
     } else {
@@ -887,11 +997,11 @@ fn dispatch_dictation_group(pressed: bool, group: &DictationGroup) {
             .swap(false, Ordering::SeqCst)
             || group.press_state.started.swap(false, Ordering::SeqCst)
         {
-            send_event(TapEvent::DictationPressEnd);
+            enqueue_dispatch(DispatchJob::Direct(TapEvent::DictationPressEnd));
         } else if let Some(profile_id) = group.toggle_profile_id.clone() {
-            send_event(TapEvent::DictationToggle {
+            enqueue_dispatch(DispatchJob::DictationToggle {
                 profile_id,
-                target: crate::delivery::Target::foreground(),
+                capture_target: !DICTATION_ACTIVE.load(Ordering::SeqCst),
             });
         }
     }
@@ -935,9 +1045,9 @@ unsafe extern "C" fn handle_caps_lock_event(
         .and_then(|list| list.iter().find(|b| b.mods == mods).cloned())
     {
         if trigger {
-            send_event(TapEvent::DictationToggle {
+            enqueue_dispatch(DispatchJob::DictationToggle {
                 profile_id: binding.profile_id,
-                target: crate::delivery::Target::foreground(),
+                capture_target: !DICTATION_ACTIVE.load(Ordering::SeqCst),
             });
         }
         return true;
@@ -948,17 +1058,16 @@ unsafe extern "C" fn handle_caps_lock_event(
         .and_then(|list| list.iter().find(|b| b.mods == mods).copied())
     {
         if trigger {
-            send_event(TapEvent::AssistantPress {
+            enqueue_dispatch(DispatchJob::AssistantPress {
                 slot: binding.slot,
                 press_hold: false,
-                target: crate::delivery::Target::foreground(),
             });
         }
         return true;
     }
     if TAP_SUBTITLE.lock().ok().and_then(|s| *s) == Some((VK_CAPITAL, mods)) {
         if trigger {
-            send_event(TapEvent::SubtitleToggle);
+            enqueue_dispatch(DispatchJob::Direct(TapEvent::SubtitleToggle));
         }
         return true;
     }
@@ -973,11 +1082,18 @@ unsafe extern "C" fn handle_fn_key_event(
     let mods = macos_modifiers(flags);
     if CAPTURING.load(Ordering::SeqCst) {
         if pressed {
+            FN_CAPTURED_DOWN.store(true, Ordering::SeqCst);
             send_event(TapEvent::CaptureKey {
                 vk: VK_MAC_FN,
                 mods,
             });
+        } else {
+            FN_CAPTURED_DOWN.store(false, Ordering::SeqCst);
         }
+        return true;
+    }
+    if !pressed && FN_CAPTURED_DOWN.swap(false, Ordering::SeqCst) {
+        send_event(TapEvent::ReleaseFnCapture);
         return true;
     }
     if !pressed {
@@ -995,7 +1111,9 @@ unsafe extern "C" fn handle_fn_key_event(
         let active_assist = FN_ACTIVE_ASSISTANT.lock().ok().and_then(|mut s| s.take());
         if let Some(binding) = active_assist {
             if binding.press_hold_mode {
-                send_event(TapEvent::AssistantRelease { slot: binding.slot });
+                enqueue_dispatch(DispatchJob::Direct(TapEvent::AssistantRelease {
+                    slot: binding.slot,
+                }));
             }
             return true;
         }
@@ -1004,6 +1122,7 @@ unsafe extern "C" fn handle_fn_key_event(
         }
         return false;
     }
+    FN_CAPTURED_DOWN.store(false, Ordering::SeqCst);
     if let Some(group) = FN_GROUPS
         .lock()
         .ok()
@@ -1023,16 +1142,15 @@ unsafe extern "C" fn handle_fn_key_event(
         if let Ok(mut active) = FN_ACTIVE_ASSISTANT.lock() {
             *active = Some(binding);
         }
-        send_event(TapEvent::AssistantPress {
+        enqueue_dispatch(DispatchJob::AssistantPress {
             slot: binding.slot,
             press_hold: binding.press_hold_mode,
-            target: crate::delivery::Target::foreground(),
         });
         return true;
     }
     if TAP_SUBTITLE.lock().ok().and_then(|s| *s) == Some((VK_MAC_FN, mods)) {
         if !FN_ACTIVE_SUBTITLE.swap(true, Ordering::SeqCst) {
-            send_event(TapEvent::SubtitleToggle);
+            enqueue_dispatch(DispatchJob::Direct(TapEvent::SubtitleToggle));
         }
         return true;
     }
@@ -1095,7 +1213,9 @@ unsafe extern "C" fn handle_mouse_side_event(
         });
         if let Some(binding) = active_assist {
             if binding.press_hold_mode {
-                send_event(TapEvent::AssistantRelease { slot: binding.slot });
+                enqueue_dispatch(DispatchJob::Direct(TapEvent::AssistantRelease {
+                    slot: binding.slot,
+                }));
             }
             return true;
         }
@@ -1141,10 +1261,9 @@ unsafe extern "C" fn handle_mouse_side_event(
             }
         });
         if !already_down {
-            send_event(TapEvent::AssistantPress {
+            enqueue_dispatch(DispatchJob::AssistantPress {
                 slot: binding.slot,
                 press_hold: binding.press_hold_mode,
-                target: crate::delivery::Target::foreground(),
             });
         }
         return true;
@@ -1159,7 +1278,7 @@ unsafe extern "C" fn handle_mouse_side_event(
             }
         });
         if !already_down {
-            send_event(TapEvent::SubtitleToggle);
+            enqueue_dispatch(DispatchJob::Direct(TapEvent::SubtitleToggle));
         }
         return true;
     }
@@ -1172,7 +1291,7 @@ unsafe extern "C" fn handle_escape_event(_context: *mut c_void, pressed: bool) -
             return false;
         }
         if !ESCAPE_TRIGGERED.swap(true, Ordering::SeqCst) {
-            send_event(TapEvent::DictationCancel);
+            enqueue_dispatch(DispatchJob::Direct(TapEvent::DictationCancel));
         }
         true
     } else {
@@ -1182,4 +1301,83 @@ unsafe extern "C" fn handle_escape_event(_context: *mut c_void, pressed: bool) -
 
 pub(super) fn canonical_tap_capture(vk: u16, mods: u8) -> Option<String> {
     (ParsedShortcut { vk, mods }).canonical(Os::MacOs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn fn_capture_swallows_trailing_release_after_exiting_capture() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        CAPTURING.store(true, Ordering::SeqCst);
+        FN_CAPTURED_DOWN.store(false, Ordering::SeqCst);
+        *FN_GROUPS.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        *FN_ASSISTANTS.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        *TAP_SUBTITLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        // 录制期间按下 Fn：记录 FN_CAPTURED_DOWN 并吞掉按下事件
+        let swallowed_down = unsafe { handle_fn_key_event(std::ptr::null_mut(), true, 0) };
+        assert!(swallowed_down);
+        assert!(FN_CAPTURED_DOWN.load(Ordering::SeqCst));
+
+        // 模拟捕获完成退出录制模式（不清空 FN_CAPTURED_DOWN）
+        CAPTURING.store(false, Ordering::SeqCst);
+        assert!(FN_CAPTURED_DOWN.load(Ordering::SeqCst));
+
+        // 随后对应的 Fn 松手事件仍被吞掉，防止透传触发系统地球仪或输入法切换
+        let swallowed_up = unsafe { handle_fn_key_event(std::ptr::null_mut(), false, 0) };
+        assert!(swallowed_up);
+        assert!(!FN_CAPTURED_DOWN.load(Ordering::SeqCst));
+
+        // 后续未绑定的普通 Fn 松手不再误吞
+        let unrelated_up = unsafe { handle_fn_key_event(std::ptr::null_mut(), false, 0) };
+        assert!(!unrelated_up);
+
+        // 若退出录制后因 tap 重建遗漏松手导致 FN_CAPTURED_DOWN 残留，下次按下 Fn 立即自愈清零
+        FN_CAPTURED_DOWN.store(true, Ordering::SeqCst);
+        let _ = unsafe { handle_fn_key_event(std::ptr::null_mut(), true, 0) };
+        assert!(!FN_CAPTURED_DOWN.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn configure_rejects_capslock_press_hold_instead_of_silently_ignoring() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        CAPTURING.store(false, Ordering::SeqCst);
+        DICTATION_ACTIVE.store(false, Ordering::SeqCst);
+        FN_CAPTURED_DOWN.store(false, Ordering::SeqCst);
+        MOUSE_CAPTURED_DOWN_VK.store(0, Ordering::SeqCst);
+
+        let dict_errs = configure(
+            &[TapDictationBinding {
+                vk: VK_CAPITAL,
+                mods: 0,
+                profile_id: None,
+                press_hold_mode: true,
+            }],
+            &[],
+            None,
+        );
+        assert_eq!(
+            dict_errs.get("capslock").map(String::as_str),
+            Some(super::super::CAPSLOCK_HOLD_UNSUPPORTED_ERR)
+        );
+
+        let assist_errs = configure(
+            &[],
+            &[TapAssistantBinding {
+                slot: 0,
+                vk: VK_CAPITAL,
+                mods: 0,
+                press_hold_mode: true,
+            }],
+            None,
+        );
+        assert_eq!(
+            assist_errs.get("capslock").map(String::as_str),
+            Some(super::super::CAPSLOCK_HOLD_UNSUPPORTED_ERR)
+        );
+    }
 }

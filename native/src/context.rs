@@ -2779,17 +2779,24 @@ pub(crate) fn pointer_crop_ocr_windows(hwnd: isize, cx: i32, cy: i32) -> Option<
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-#[cfg(windows)]
-pub(crate) fn window_thumbnail_hash_windows(hwnd: isize) -> Option<u64> {
-    let captured = screen_capture::capture_window_with_policy(hwnd, None, Some(320), true).ok()?;
-    let tiny = captured.image.resize_exact(16, 16, image::imageops::FilterType::Nearest).to_luma8();
+#[cfg(any(windows, target_os = "macos"))]
+fn thumbnail_hash(img: &image::DynamicImage) -> u64 {
+    let tiny = img
+        .resize_exact(16, 16, image::imageops::FilterType::Nearest)
+        .to_luma8();
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &b in tiny.as_raw() {
         // 量化到 4-bit 减少渲染微抖动误报，同时灵敏捕获滚动与内容切换。
         hash ^= u64::from(b >> 4);
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
-    Some(hash)
+    hash
+}
+
+#[cfg(windows)]
+pub(crate) fn window_thumbnail_hash_windows(hwnd: isize) -> Option<u64> {
+    let captured = screen_capture::capture_window_with_policy(hwnd, None, Some(320), true).ok()?;
+    Some(thumbnail_hash(&captured.image))
 }
 
 #[cfg(windows)]
@@ -2820,25 +2827,33 @@ pub(crate) fn pointer_crop_ocr_macos(wid: u32, cx: f64, cy: f64) -> Option<Strin
     {
         return None;
     }
-    let cap = crate::macos_native::capture_window(wid, 1280).ok()?;
-    let img = image::load_from_memory(&cap.png).ok()?;
-    let img_w = img.width().max(1);
-    let img_h = img.height().max(1);
-    let rx = (cx - bounds.x) / bounds.width;
-    let ry = (cy - bounds.y) / bounds.height;
-    let (px, py) = (
-        (rx * img_w as f64).round() as u32,
-        (ry * img_h as f64).round() as u32,
-    );
-    let crop_w = 360u32.min(img_w);
-    let crop_h = 120u32.min(img_h);
-    let x0 = px.saturating_sub(crop_w / 2).min(img_w.saturating_sub(crop_w));
-    let y0 = py.saturating_sub(crop_h / 2).min(img_h.saturating_sub(crop_h));
-    let cropped = img.crop_imm(x0, y0, crop_w, crop_h);
-    let blocks = crate::ocr::recognize(&cropped).ok()?;
+    const REGION_W: f64 = 360.0;
+    const REGION_H: f64 = 120.0;
+    let region_w = REGION_W.min(bounds.width);
+    let region_h = REGION_H.min(bounds.height);
+    if region_w < 2.0 || region_h < 2.0 {
+        return None;
+    }
+    let left = (cx - region_w / 2.0)
+        .clamp(bounds.x, (bounds.x + bounds.width - region_w).max(bounds.x));
+    let top = (cy - region_h / 2.0)
+        .clamp(bounds.y, (bounds.y + bounds.height - region_h).max(bounds.y));
+    let region =
+        crate::macos_native::capture_window_region(wid, left, top, region_w, region_h).ok()?;
+    let blocks = crate::ocr::recognize_png(&region.png).ok()?;
     let joined = blocks_to_window_text(blocks).unwrap_or_default();
     let trimmed = joined.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn window_thumbnail_hash_macos(wid: u32) -> Option<u64> {
+    if wid == 0 {
+        return None;
+    }
+    let cap = crate::macos_native::capture_window(wid, 320).ok()?;
+    let img = image::load_from_memory(&cap.png).ok()?;
+    Some(thumbnail_hash(&img))
 }
 
 #[cfg(target_os = "macos")]

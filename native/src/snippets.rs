@@ -689,7 +689,8 @@ fn read_clipboard_sync() -> String {
 
 #[cfg(target_os = "macos")]
 fn read_clipboard_sync() -> String {
-    std::process::Command::new("pbpaste")
+    crate::macos_native::wait_clipboard_restored();
+    std::process::Command::new("/usr/bin/pbpaste")
         .env("LC_CTYPE", "UTF-8")
         .output()
         .ok()

@@ -227,6 +227,10 @@ pub(crate) fn raise_visible_panels() {
     }
 }
 
+pub(crate) fn raise_visible_panels_async() {
+    DispatchQueue::main().exec_async(raise_visible_panels);
+}
+
 pub(crate) fn apply_immediate(id: WindowId, op: MainOp<Frame>) {
     assert!(
         MainThreadMarker::new().is_some(),

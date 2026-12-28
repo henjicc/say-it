@@ -13,6 +13,23 @@ pub(crate) fn start() {
     sayit_overlay_macos::start();
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn raise_visible_panels() {
+    sayit_overlay_macos::raise_visible_panels();
+}
+
+pub(crate) fn recent_nonactivating_interaction() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        sayit_overlay_macos::recent_nonactivating_interaction()
+            && !crate::macos_native::pointer_is_over_dock()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub(crate) fn cursor_anchor() -> Option<PlacementAnchor> {
     #[cfg(windows)]
     {

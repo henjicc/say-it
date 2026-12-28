@@ -238,12 +238,32 @@ fn recognize(rx: mpsc::Receiver<Event>, tx: tokio::sync::mpsc::UnboundedSender<T
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonitorState {
+    Idle,
+    Active,
+    Stop,
+}
+
+fn update_monitor_state(tx: &tokio::sync::watch::Sender<MonitorState>, next: MonitorState) {
+    let _ = tx.send_if_modified(|current| {
+        if *current == next {
+            false
+        } else {
+            *current = next;
+            true
+        }
+    });
+}
+
 pub fn bind(s: Studio) {
     if s.preview {
         return;
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let tx_mon = tx.clone();
+    let (mon_tx, mut mon_rx) = tokio::sync::watch::channel(MonitorState::Idle);
+    let mon_tx_effect = mon_tx.clone();
     let running = stored(false);
     effect(move || {
         let _ = s.recheck.get();
@@ -252,8 +272,14 @@ pub fn bind(s: Studio) {
         } else {
             s.prefs.with(|p| p.mouse_gesture)
         };
+        let desired_monitor = if next.active() {
+            MonitorState::Active
+        } else {
+            MonitorState::Idle
+        };
         if !next.active() && !running.get() {
             s.gesture_error.set(None);
+            update_monitor_state(&mon_tx_effect, MonitorState::Idle);
             return;
         }
         let error_on_rapid = next.rapid && !next.shake;
@@ -264,21 +290,46 @@ pub fn bind(s: Studio) {
                 platform::stop()
             }
             running.replace(false);
+            update_monitor_state(&mon_tx_effect, desired_monitor);
             return;
         }
         s.gesture_error.set(None);
         running.replace(next.active());
+        update_monitor_state(&mon_tx_effect, desired_monitor);
     });
     cleanup(move || {
+        update_monitor_state(&mon_tx, MonitorState::Stop);
         if running.get() {
             platform::stop()
         }
     });
     spawn(async move {
         loop {
-            timer(Duration::from_secs(1)).await;
             if s.exiting.get() {
                 break;
+            }
+            let state = *mon_rx.borrow_and_update();
+            match state {
+                MonitorState::Stop => break,
+                MonitorState::Idle => {
+                    if mon_rx.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                MonitorState::Active => {}
+            }
+            tokio::select! {
+                _ = timer(Duration::from_secs(1)) => {}
+                changed = mon_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if s.exiting.get() || *mon_rx.borrow() != MonitorState::Active {
+                continue;
             }
             if running.get() {
                 match platform::ensure_enabled() {
@@ -415,6 +466,7 @@ async fn handle(s: Studio, event: Trigger) {
     }
     if s.audio_busy_untracked() && !s.is_dev_smart_test_untracked() {
         // 其他音频任务（实时字幕/会议录音/同传/助手语音/音频调校等）占用期间，无论常驻球是否开启，都在光标旁弹出临时忙碌球提示。
+        crate::developer::native_preview::stop_all(s);
         crate::orb::show_busy_at(s, orb_pos);
         return;
     }
@@ -435,6 +487,7 @@ async fn handle(s: Studio, event: Trigger) {
     };
     if event.options.direct {
         if target.is_some() {
+            crate::developer::native_preview::stop_all(s);
             crate::orb::prepare_transient_direct(
                 s,
                 orb_pos,
@@ -449,6 +502,7 @@ async fn handle(s: Studio, event: Trigger) {
         }
         return;
     }
+    crate::developer::native_preview::stop_all(s);
     crate::orb::show_transient_armed(s, orb_pos, target, event.origin, event.options);
 }
 }
@@ -469,6 +523,41 @@ pub fn controls(s: Studio, pro: bool) -> View {
             };
             if on_rapid != want_rapid {
                 return view().into_element();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = s.recheck.get();
+                let missing_input = !crate::onboarding::mac_perm::input_monitoring_granted();
+                let missing_ax = !crate::onboarding::mac_perm::accessibility_granted();
+                if missing_input || missing_ax {
+                    let open_input = missing_input && (err.contains("输入监控") || !missing_ax);
+                    return view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .pb(px(6.))
+                        .child(
+                            line(format!("鼠标手势暂不可用：{err}"), 12., theme().err)
+                                .flex_1()
+                                .min_w(px(0.)),
+                        )
+                        .child(
+                            secondary("打开系统设置", move || {
+                                if open_input {
+                                    crate::onboarding::mac_perm::open_input_monitoring_settings();
+                                } else {
+                                    spawn(async move {
+                                        let _ = crate::onboarding::mac_perm::request_accessibility_async().await;
+                                    });
+                                }
+                            })
+                            .h(px(26.))
+                            .px(px(10.))
+                            .flex_none(),
+                        )
+                        .into_element();
+                }
             }
             line(format!("鼠标手势暂不可用：{err}"), 12., theme().err)
                 .pb(px(6.))

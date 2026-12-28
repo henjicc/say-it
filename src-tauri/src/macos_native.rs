@@ -99,6 +99,33 @@ pub(crate) struct MacAccessibilityContext {
     #[serde(default)]
     #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
     pub(crate) selection_truncated: bool,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) window_title: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_role: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_subrole: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_title: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_identifier: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_dom_identifier: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_bounds: Option<MacAccessibilityBounds>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) selection_location: Option<usize>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) selection_length: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -296,6 +323,7 @@ unsafe extern "C" {
         process_id: u32,
         max_chars: u32,
         include_visible_text: bool,
+        include_focus_metadata: bool,
         error: *mut *mut c_char,
     ) -> *mut c_char;
     fn sayit_macos_pointer_element_json(
@@ -385,6 +413,7 @@ unsafe extern "C" {
     fn sayit_macos_wait_clipboard_restored();
     fn sayit_macos_type_text(text: *const c_char, error: *mut *mut c_char) -> bool;
     fn sayit_macos_press_return(process_id: u32, error: *mut *mut c_char) -> bool;
+    fn sayit_macos_wait_modifiers_released(timeout_ms: u32) -> bool;
     fn sayit_macos_final_draft_observer_start(
         process_id: u32,
         max_chars: u32,
@@ -404,8 +433,8 @@ unsafe fn take_string(value: *mut c_char) -> Option<String> {
     if value.is_null() {
         return None;
     }
-    let result = CStr::from_ptr(value).to_string_lossy().into_owned();
-    sayit_macos_free_string(value);
+    let result = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
+    unsafe { sayit_macos_free_string(value) };
     Some(result)
 }
 
@@ -414,13 +443,13 @@ pub(crate) fn system_preferred_language() -> Option<String> {
 }
 
 unsafe fn native_result(value: *mut c_char, error: *mut c_char) -> Result<String, String> {
-    if let Some(value) = take_string(value) {
+    if let Some(value) = unsafe { take_string(value) } {
         if !error.is_null() {
-            let _ = take_string(error);
+            let _ = unsafe { take_string(error) };
         }
         Ok(value)
     } else {
-        Err(take_string(error).unwrap_or_else(|| "macOS 原生能力调用失败".into()))
+        Err(unsafe { take_string(error) }.unwrap_or_else(|| "macOS 原生能力调用失败".into()))
     }
 }
 
@@ -439,8 +468,9 @@ unsafe extern "C" fn final_draft_callback(
         4 => MacFinalDraftEventKind::Clicked,
         _ => return,
     };
-    let value = (!value.is_null()).then(|| CStr::from_ptr(value).to_string_lossy().into_owned());
-    let context = &*(context as *mut FinalDraftCallbackContext);
+    let value = (!value.is_null())
+        .then(|| unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned());
+    let context = unsafe { &*(context as *mut FinalDraftCallbackContext) };
     let _ = context.sender.send(MacFinalDraftEvent { kind, value });
 }
 
@@ -653,10 +683,11 @@ pub(crate) fn copy_selection_text(process_id: u32) -> Result<String, String> {
     unsafe { native_result(value, error) }
 }
 
-pub(crate) fn accessibility_context(
+fn accessibility_context_inner(
     process_id: u32,
     max_chars: usize,
     include_visible_text: bool,
+    include_focus_metadata: bool,
 ) -> Result<MacAccessibilityContext, String> {
     let mut error = ptr::null_mut();
     let value = unsafe {
@@ -664,11 +695,29 @@ pub(crate) fn accessibility_context(
             process_id,
             max_chars.min(u32::MAX as usize) as u32,
             include_visible_text,
+            include_focus_metadata,
             &mut error,
         )
     };
     let json = unsafe { native_result(value, error)? };
     parse_accessibility_context(&json)
+}
+
+pub(crate) fn accessibility_context(
+    process_id: u32,
+    max_chars: usize,
+    include_visible_text: bool,
+) -> Result<MacAccessibilityContext, String> {
+    accessibility_context_inner(process_id, max_chars, include_visible_text, false)
+}
+
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+pub(crate) fn accessibility_context_with_focus_metadata(
+    process_id: u32,
+    max_chars: usize,
+    include_visible_text: bool,
+) -> Result<MacAccessibilityContext, String> {
+    accessibility_context_inner(process_id, max_chars, include_visible_text, true)
 }
 
 pub(crate) fn pointer_element(
@@ -760,10 +809,69 @@ fn is_valid_tcc_bundle_id(bundle_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-/// 正式版采用免费 ad-hoc 签名，版本升级后 cdhash 变更会让 TCC 留下「开关仍开着但 AXIsProcessTrusted 为 false」的僵尸记录。
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+const STALE_TCC_SERVICES: [&str; 4] = [
+    "Accessibility",
+    "ScreenCapture",
+    "ListenEvent",
+    "Microphone",
+];
+
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+fn tcc_service_canon(service: &str) -> Option<&'static str> {
+    STALE_TCC_SERVICES
+        .into_iter()
+        .find(|&allowed| allowed == service)
+}
+
+fn tcc_service_granted(service: &'static str) -> bool {
+    match service {
+        "Accessibility" => unsafe { sayit_macos_accessibility_permission(false) },
+        "ScreenCapture" => context_ocr_permissions(false).screen_recording,
+        "ListenEvent" => input_monitoring_granted(),
+        "Microphone" => microphone_authorization() == MicrophoneAuthorization::Allowed,
+        _ => true,
+    }
+}
+
+fn run_tccutil_reset(service: &'static str, bundle_id: &str) -> Result<(), String> {
+    let mut child = Command::new("/usr/bin/tccutil")
+        .args(["reset", service, bundle_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("启动 tccutil 清理失效 {service} 权限记录失败：{error}"))?;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "tccutil 清理失效 {service} 权限记录返回失败状态：{status}"
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("tccutil 清理失效 {service} 权限记录超时"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                return Err(format!("等待 tccutil 清理 {service} 退出失败：{error}"));
+            }
+        }
+    }
+}
+
+/// 正式版采用免费 ad-hoc 签名，版本升级后 cdhash 变更会让 TCC 留下「开关仍开着但权限探测为 false」的僵尸记录。
 /// 仅在当前进程确实未获辅助功能授权且拿得到合法 Bundle ID 时清理本应用的旧记录，再由调用方重新注册新 cdhash。
 pub(crate) fn reset_stale_accessibility_tcc() {
-    if unsafe { sayit_macos_accessibility_permission(false) } {
+    if tcc_service_granted("Accessibility") {
         return;
     }
     let Some(bundle_id) = main_bundle_identifier() else {
@@ -772,38 +880,60 @@ pub(crate) fn reset_stale_accessibility_tcc() {
     if !is_valid_tcc_bundle_id(&bundle_id) {
         return;
     }
-    let mut child = match Command::new("/usr/bin/tccutil")
-        .args(["reset", "Accessibility", &bundle_id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            crate::dlog!("[macos-permission] 启动 tccutil 清理失效辅助功能记录失败：{error}");
-            return;
-        }
+    if let Err(error) = run_tccutil_reset("Accessibility", &bundle_id) {
+        crate::dlog!("[macos-permission] {error}");
+    }
+}
+
+/// 仅对白名单内且当前探测确未授权的单条 macOS TCC 权限执行 `tccutil reset`，绝不误清已授权项。
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+pub(crate) fn reset_stale_tcc_permission(service: &str) -> Result<(), String> {
+    let Some(canon) = tcc_service_canon(service) else {
+        return Err(format!("不支持重置的 macOS 权限服务：{service}"));
     };
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    crate::dlog!("[macos-permission] tccutil 清理失效辅助功能记录超时");
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+    if tcc_service_granted(canon) {
+        return Ok(());
+    }
+    let Some(bundle_id) = main_bundle_identifier() else {
+        return Err("当前进程未以 .app 应用包运行，缺少有效 Bundle ID".into());
+    };
+    if !is_valid_tcc_bundle_id(&bundle_id) {
+        return Err(format!("无效的 macOS Bundle ID：{bundle_id}"));
+    }
+    run_tccutil_reset(canon, &bundle_id)
+}
+
+/// 批量清理当前进程所有探测未授权的白名单 TCC 僵尸记录，仅返回实际执行了重置的服务名，绝不触碰已授权项。
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+pub(crate) fn reset_all_stale_tcc_permissions() -> Result<Vec<&'static str>, String> {
+    let stale: Vec<&'static str> = STALE_TCC_SERVICES
+        .into_iter()
+        .filter(|&service| !tcc_service_granted(service))
+        .collect();
+    if stale.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(bundle_id) = main_bundle_identifier() else {
+        return Err("当前进程未以 .app 应用包运行，缺少有效 Bundle ID".into());
+    };
+    if !is_valid_tcc_bundle_id(&bundle_id) {
+        return Err(format!("无效的 macOS Bundle ID：{bundle_id}"));
+    }
+    let mut reset = Vec::with_capacity(stale.len());
+    let mut errors = Vec::new();
+    for service in stale {
+        match run_tccutil_reset(service, &bundle_id) {
+            Ok(()) => reset.push(service),
             Err(error) => {
-                crate::dlog!("[macos-permission] 等待 tccutil 退出失败：{error}");
-                return;
+                crate::dlog!("[macos-permission] {error}");
+                errors.push(error);
             }
         }
     }
+    if !errors.is_empty() {
+        return Err(errors.join("；"));
+    }
+    Ok(reset)
 }
 
 pub(crate) fn system_font_families() -> Result<Vec<String>, String> {
@@ -1298,9 +1428,10 @@ pub(crate) unsafe fn start_system_audio(
     context: *mut c_void,
 ) -> Result<usize, String> {
     let mut error = ptr::null_mut();
-    let handle = sayit_macos_system_audio_start(callback, error_callback, context, &mut error);
+    let handle =
+        unsafe { sayit_macos_system_audio_start(callback, error_callback, context, &mut error) };
     if handle.is_null() {
-        Err(take_string(error).unwrap_or_else(|| "启动 macOS 系统音频采集失败".into()))
+        Err(unsafe { take_string(error) }.unwrap_or_else(|| "启动 macOS 系统音频采集失败".into()))
     } else {
         Ok(handle as usize)
     }
@@ -1412,6 +1543,12 @@ pub(crate) fn press_return(process_id: u32) -> Result<(), String> {
     } else {
         Err(unsafe { take_string(error) }.unwrap_or_else(|| "macOS 模拟回车失败".into()))
     }
+}
+
+/// 轮询等待 Shift / Control / Option / Command 修饰键松开或超时，防止合成按键与用户残余修饰键叠加。
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+pub(crate) fn wait_modifiers_released(timeout_ms: u32) -> bool {
+    unsafe { sayit_macos_wait_modifiers_released(timeout_ms) }
 }
 
 #[cfg(sayit_nsh_native)]
@@ -1577,6 +1714,22 @@ mod tests {
         assert!(secure.secure);
         assert_eq!(secure.selected_text, None);
         assert!(secure.visible_text.is_empty());
+
+        let fingerprint = parse_accessibility_context(
+            r#"{"windowTitle":"Tab A - Safari","focusedRole":"AXTextArea","focusedSubrole":"AXStandardText","focusedTitle":"输入框","focusedIdentifier":"editor","focusedDomIdentifier":"prompt-textarea","focusedBounds":{"x":10,"y":20,"width":300,"height":80},"selectionLocation":7,"selectionLength":0}"#,
+        )
+        .unwrap();
+        assert_eq!(fingerprint.window_title.as_deref(), Some("Tab A - Safari"));
+        assert_eq!(fingerprint.focused_role.as_deref(), Some("AXTextArea"));
+        assert_eq!(fingerprint.focused_subrole.as_deref(), Some("AXStandardText"));
+        assert_eq!(fingerprint.focused_title.as_deref(), Some("输入框"));
+        assert_eq!(fingerprint.focused_identifier.as_deref(), Some("editor"));
+        assert_eq!(
+            fingerprint.focused_dom_identifier.as_deref(),
+            Some("prompt-textarea")
+        );
+        assert_eq!(fingerprint.selection_location, Some(7));
+        assert_eq!(fingerprint.selection_length, Some(0));
     }
 
     #[test]
@@ -1602,6 +1755,17 @@ mod tests {
         assert!(!is_valid_tcc_bundle_id(".com.henjicc.sayit"));
         assert!(!is_valid_tcc_bundle_id("com.henjicc.sayit."));
         assert!(!is_valid_tcc_bundle_id("com.henjicc.sayit extra"));
+    }
+
+    #[test]
+    fn tcc_service_whitelist_allows_only_expected_services() {
+        for service in ["Accessibility", "ScreenCapture", "ListenEvent", "Microphone"] {
+            assert_eq!(tcc_service_canon(service), Some(service));
+        }
+        for rejected in ["", "All", "accessibility", "SystemPolicyAllFiles", "Camera"] {
+            assert_eq!(tcc_service_canon(rejected), None);
+            assert!(reset_stale_tcc_permission(rejected).is_err());
+        }
     }
 
     #[test]
