@@ -315,7 +315,184 @@ impl OnClosedHook {
     }
 }
 
+/// 根据 `(plugin_id, provider_id)` 生成确定性标准 RFC 4122 UUID 字符串，
+/// 供 macOS 14+ `WKWebsiteDataStore.dataStoreForIdentifier:` 为每个插件创建独立持久化数据存储。
+pub fn plugin_data_store_identifier(plugin_id: &str, provider_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"sayit-wk-data-store-v1\0");
+    hasher.update(plugin_id.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(provider_id.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+const DATA_STORE_REMOVE_RETRY_DELAYS_MS: [u64; 3] = [120, 250, 400];
+
+#[cfg(any(target_os = "macos", test))]
+static CLEARED_DATA_STORES: std::sync::OnceLock<Mutex<HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(any(target_os = "macos", test))]
+fn cleared_data_stores() -> &'static Mutex<HashSet<String>> {
+    CLEARED_DATA_STORES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mark_plugin_data_cleared(plugin_id: &str, provider_id: &str) {
+    let key = plugin_data_store_identifier(plugin_id, provider_id);
+    if let Ok(mut set) = cleared_data_stores().lock() {
+        set.insert(key);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn unmark_plugin_data_cleared(plugin_id: &str, provider_id: &str) {
+    let key = plugin_data_store_identifier(plugin_id, provider_id);
+    if let Ok(mut set) = cleared_data_stores().lock() {
+        set.remove(&key);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn was_plugin_data_cleared(plugin_id: &str, provider_id: &str) -> bool {
+    let key = plugin_data_store_identifier(plugin_id, provider_id);
+    cleared_data_stores()
+        .lock()
+        .ok()
+        .is_some_and(|set| set.contains(&key))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_transient_data_store_in_use_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("permission")
+        || lower.contains("denied")
+        || lower.contains("not permitted")
+        || err.contains("无权限")
+        || err.contains("拒绝访问")
+    {
+        return false;
+    }
+    lower.contains("in use")
+        || lower.contains("busy")
+        || lower.contains("being used")
+        || err.contains("正在使用")
+        || err.contains("使用中")
+        || err.contains("被占用")
+        || err.contains("仍在使用")
+        || lower.contains("wkerrordomain:1")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn retry_remove_data_store(
+    mut remove_once: impl FnMut() -> Result<(), String>,
+    mut sleep_fn: impl FnMut(Duration),
+) -> Result<(), String> {
+    let mut attempt = 0usize;
+    loop {
+        match remove_once() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if !is_transient_data_store_in_use_error(&err)
+                    || attempt >= DATA_STORE_REMOVE_RETRY_DELAYS_MS.len()
+                {
+                    return Err(err);
+                }
+                sleep_fn(Duration::from_millis(
+                    DATA_STORE_REMOVE_RETRY_DELAYS_MS[attempt],
+                ));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+fn resolve_clear_browsing_data_result(
+    plugin_id: &str,
+    clear_res: Result<(), String>,
+    store_res: Result<(), String>,
+    profile_res: Result<(), String>,
+) -> Result<(), String> {
+    match (clear_res, store_res, profile_res) {
+        (_, _, Err(profile_err)) => Err(profile_err),
+        (Ok(()), Err(store_err), Ok(())) => {
+            #[cfg(any(target_os = "macos", test))]
+            if is_transient_data_store_in_use_error(&store_err) {
+                crate::dlog!(
+                    "[browser-login] 插件 {plugin_id} 站点浏览数据已清空，但移除独立数据存储时仍被 WebKit 短暂占用，已记录并跳过：{store_err}"
+                );
+                return Ok(());
+            }
+            let _ = plugin_id;
+            Err(store_err)
+        }
+        (Err(_), Err(store_err), Ok(())) => Err(store_err),
+        (Err(clear_err), Ok(()), Ok(())) => {
+            #[cfg(target_os = "macos")]
+            {
+                Err(clear_err)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = clear_err;
+                Ok(())
+            }
+        }
+        (Ok(()), Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+/// 彻底删除指定插件专属的独立持久化浏览器数据存储（macOS 14+ `WKWebsiteDataStore`）。
+/// 调用前必须确保对应插件的 `WKWebView` 已关闭释放；对 WebKit 进程异步拆除引发的瞬时占用做短暂退避重试。
+pub fn remove_plugin_data_store(plugin_id: &str, provider_id: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let identifier = plugin_data_store_identifier(plugin_id, provider_id);
+        let res = retry_remove_data_store(
+            || macos_impl::remove_data_store(&identifier),
+            std::thread::sleep,
+        );
+        if res.is_ok() {
+            unmark_plugin_data_cleared(plugin_id, provider_id);
+        }
+        res
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (plugin_id, provider_id);
+        Ok(())
+    }
+}
+
 pub struct BrowserLoginSession {
+    plugin_id: String,
+    provider_id: String,
     browser: PluginBrowserSessionManifest,
     data_dir: PathBuf,
     backend: PlatformSession,
@@ -364,7 +541,11 @@ impl BrowserLoginSession {
             visible,
             on_closed: OnClosedHook::new(on_closed),
         })?;
+        #[cfg(target_os = "macos")]
+        unmark_plugin_data_cleared(plugin_id, provider_id);
         Ok(Self {
+            plugin_id: plugin_id.to_owned(),
+            provider_id: provider_id.to_owned(),
             browser,
             data_dir,
             backend,
@@ -386,24 +567,19 @@ impl BrowserLoginSession {
 
     pub fn clear_browsing_data(&self) -> Result<(), String> {
         let clear_res = self.backend.clear_browsing_data();
-        self.close();
-        let profile_res = clear_profile_data_after_close(&self.data_dir);
-        match (clear_res, profile_res) {
-            (_, Err(profile_err)) => Err(profile_err),
-            (Err(clear_err), Ok(())) => {
-                // 若 data_dir 已不存在且在 WebKit 侧（共享数据存储）清除失败，仍需暴露清除错误。
-                #[cfg(target_os = "macos")]
-                {
-                    Err(clear_err)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = clear_err;
-                    Ok(())
-                }
-            }
-            (Ok(()), Ok(())) => Ok(()),
+        #[cfg(target_os = "macos")]
+        if clear_res.is_ok() {
+            mark_plugin_data_cleared(&self.plugin_id, &self.provider_id);
         }
+        self.close();
+        let store_res = remove_plugin_data_store(&self.plugin_id, &self.provider_id);
+        let profile_res = clear_profile_data_after_close(&self.data_dir);
+        resolve_clear_browsing_data_result(
+            &self.plugin_id,
+            clear_res,
+            store_res,
+            profile_res,
+        )
     }
 
     pub fn close(&self) {
@@ -1835,7 +2011,9 @@ mod macos_impl {
 
     use serde_json::Value;
 
-    use super::{dedup_cookies, OnClosedHook, OpenParams, CLOSED_WINDOW_ERROR};
+    use super::{
+        dedup_cookies, plugin_data_store_identifier, OnClosedHook, OpenParams, CLOSED_WINDOW_ERROR,
+    };
 
     extern "C" {
         fn sayit_sdk_mac_free_string(value: *mut c_char);
@@ -1845,6 +2023,7 @@ mod macos_impl {
             allowed_hosts_json: *const c_char,
             user_agent: *const c_char,
             init_script: *const c_char,
+            data_store_uuid: *const c_char,
             visible: bool,
             on_closed: Option<unsafe extern "C" fn(*mut c_void)>,
             free_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -1872,6 +2051,24 @@ mod macos_impl {
             out_err: *mut *mut c_char,
         ) -> bool;
         fn sayit_sdk_mac_browser_login_close(handle: *mut c_void);
+        fn sayit_sdk_mac_browser_login_remove_data_store(
+            data_store_uuid: *const c_char,
+            out_err: *mut *mut c_char,
+        ) -> bool;
+    }
+
+    pub(super) fn remove_data_store(identifier: &str) -> Result<(), String> {
+        let uuid_c = to_cstring(identifier, "独立数据存储标识")?;
+        let mut out_err: *mut c_char = ptr::null_mut();
+        let ok = unsafe {
+            sayit_sdk_mac_browser_login_remove_data_store(uuid_c.as_ptr(), &mut out_err)
+        };
+        let err_msg = take_mac_string(out_err);
+        if ok {
+            Ok(())
+        } else {
+            Err(err_msg.unwrap_or_else(|| "删除 macOS 插件独立浏览数据存储失败".into()))
+        }
     }
 
     unsafe extern "C" fn mac_on_closed_trampoline(ctx: *mut c_void) {
@@ -1901,7 +2098,7 @@ mod macos_impl {
 
     impl PlatformSession {
         pub fn open(params: OpenParams) -> Result<Self, String> {
-            let _ = (&params.plugin_id, &params.provider_id, &params.data_dir);
+            let _ = &params.data_dir;
             let title_c = to_cstring(&params.title, "窗口标题")?;
             let login_url_c = to_cstring(&params.login_url, "登录地址")?;
             let allowed_hosts_json = serde_json::to_string(&params.allowed_hosts)
@@ -1919,6 +2116,8 @@ mod macos_impl {
                 .filter(|s| !s.is_empty())
                 .map(|s| to_cstring(s, "初始化脚本"))
                 .transpose()?;
+            let store_uuid = plugin_data_store_identifier(&params.plugin_id, &params.provider_id);
+            let store_uuid_c = to_cstring(&store_uuid, "独立数据存储标识")?;
 
             let (on_closed_cb, free_ctx_cb, on_closed_ctx) = if params.on_closed.has_callback() {
                 (
@@ -1938,6 +2137,7 @@ mod macos_impl {
                     allowed_hosts_c.as_ptr(),
                     user_agent_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     init_script_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                    store_uuid_c.as_ptr(),
                     params.visible,
                     on_closed_cb,
                     free_ctx_cb,
@@ -2180,6 +2380,79 @@ mod tests {
             "sayit-browser-login-{tag}-{}-{seq}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn plugin_data_store_identifier_is_deterministic_isolated_valid_rfc4122_uuid() {
+        let a1 = plugin_data_store_identifier("com.vendor.plugin-a", "provider-a");
+        let a2 = plugin_data_store_identifier(" com.vendor.plugin-a ", " provider-a ");
+        let b = plugin_data_store_identifier("com.vendor.plugin-b", "provider-a");
+        let c = plugin_data_store_identifier("com.vendor.plugin-a", "provider-b");
+        let sep1 = plugin_data_store_identifier("a:b", "c");
+        let sep2 = plugin_data_store_identifier("a", "b:c");
+
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b);
+        assert_ne!(a1, c);
+        assert_ne!(sep1, sep2);
+
+        let parsed = uuid::Uuid::parse_str(&a1).expect("有效 RFC 4122 UUID 字符串");
+        assert!(!parsed.is_nil());
+        assert_eq!(parsed.get_version_num(), 5);
+        assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+    }
+
+    #[test]
+    fn remove_data_store_retries_transient_in_use_and_fails_fast_on_permanent_error() {
+        let mut sleeps = Vec::new();
+        let mut calls = 0usize;
+        let ok = retry_remove_data_store(
+            || {
+                calls += 1;
+                if calls <= 2 {
+                    Err("删除 macOS 插件独立浏览数据存储失败（WKErrorDomain:1）：Data store is currently in use".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |d| sleeps.push(d.as_millis() as u64),
+        );
+        assert!(ok.is_ok());
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps, vec![120, 250]);
+
+        let mut exhausted_sleeps = Vec::new();
+        let err = retry_remove_data_store(
+            || Err("删除 macOS 插件独立浏览数据存储失败：存储正在使用中".into()),
+            |d| exhausted_sleeps.push(d.as_millis() as u64),
+        );
+        assert!(err.is_err());
+        assert_eq!(exhausted_sleeps, vec![120, 250, 400]);
+
+        let mut perm_sleeps = Vec::new();
+        let perm_err = retry_remove_data_store(
+            || Err("删除 macOS 插件独立浏览数据存储失败：permission denied".into()),
+            |d| perm_sleeps.push(d.as_millis() as u64),
+        );
+        assert!(perm_err.is_err());
+        assert!(perm_sleeps.is_empty());
+    }
+
+    #[test]
+    fn clear_browsing_data_tolerates_transient_store_busy_only_when_clear_data_succeeded() {
+        let busy = "删除 macOS 插件独立浏览数据存储失败（WKErrorDomain:1）：Data store is currently in use";
+        assert!(resolve_clear_browsing_data_result("demo", Ok(()), Err(busy.into()), Ok(())).is_ok());
+        assert!(resolve_clear_browsing_data_result("demo", Err("clear failed".into()), Err(busy.into()), Ok(())).is_err());
+        assert!(resolve_clear_browsing_data_result("demo", Ok(()), Err("permission denied".into()), Ok(())).is_err());
+
+        let pid = "com.example.transient-store-test";
+        let prov = "prov-a";
+        unmark_plugin_data_cleared(pid, prov);
+        assert!(!was_plugin_data_cleared(pid, prov));
+        mark_plugin_data_cleared(pid, prov);
+        assert!(was_plugin_data_cleared(pid, prov));
+        unmark_plugin_data_cleared(pid, prov);
+        assert!(!was_plugin_data_cleared(pid, prov));
     }
 
     #[test]

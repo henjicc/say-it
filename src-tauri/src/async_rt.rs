@@ -183,7 +183,9 @@ mod sdk_host_rt {
 }
 
 #[cfg(sayit_sdk_host)]
-pub use sdk_host_rt::{block_on, configure_runtime_handle, handle, spawn, spawn_blocking};
+pub use sdk_host_rt::{block_on, configure_runtime_handle, spawn, spawn_blocking};
+#[cfg(all(sayit_sdk_host, windows))]
+pub use sdk_host_rt::handle;
 
 #[cfg(all(test, sayit_sdk_host))]
 mod tests {

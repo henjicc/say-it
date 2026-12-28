@@ -2310,7 +2310,7 @@ fn browser_login_op(req: crate::nsh_wire::BrowserLoginRequest) -> Result<(), Str
             });
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(crate::app_context())
         .map_err(|e| format!("初始化插件登录窗口失败：{e}"))?;
     app.run(|_, _| {});
     Ok(())

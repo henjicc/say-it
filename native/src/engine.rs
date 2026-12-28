@@ -5510,13 +5510,10 @@ impl<'a> LocalModel<'a> {
     ) -> Result<Self, String> {
         let spec = resolve_spec_for_path(&model)?;
         let cell = residency::TEXT.get(&model, || Ok(Arc::new(tokio::sync::Mutex::new(None))))?;
-        let resident_owned = residency::TEXT
-            .loaded(&model)
-            .is_some_and(|c| Arc::ptr_eq(&c, &cell));
         let mut lease = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("已取消本地处理".into()),
-            lease = cell.lock_owned() => lease,
+            lease = cell.clone().lock_owned() => lease,
         };
         if lease
             .as_mut()
@@ -5534,17 +5531,20 @@ impl<'a> LocalModel<'a> {
             sayit_sdk_host::local_llm::prewarm(&spec_warm).await
         })
         .await?;
+        let resident_owned = residency::TEXT
+            .loaded(&model)
+            .is_some_and(|c| Arc::ptr_eq(&c, &cell));
         if resident_owned {
             sayit_sdk_host::local_llm::clear_resident_if_different(&spec.plugin_id);
             sayit_sdk_host::local_llm::set_resident_with_notifier(Some(spec.clone()), None);
+            *lease = Some(ModelProcess {
+                process: CanonicalLlmHandle {
+                    plugin_id: spec.plugin_id.clone(),
+                },
+                spec: spec.clone(),
+                resident_owned: true,
+            });
         }
-        *lease = Some(ModelProcess {
-            process: CanonicalLlmHandle {
-                plugin_id: spec.plugin_id.clone(),
-            },
-            spec: spec.clone(),
-            resident_owned,
-        });
         Ok(Self {
             _lease: lease,
             spec,

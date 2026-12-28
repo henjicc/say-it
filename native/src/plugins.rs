@@ -1109,7 +1109,10 @@ impl Manager {
                 id = key.clone();
                 "正在执行插件操作…"
             }
-            PackageOp::ClearAllBrowserData => "正在清理浏览器数据…",
+            PackageOp::ClearAllBrowserData => {
+                self.close_login_and_wait(None).await;
+                "正在清理浏览器数据…"
+            }
         };
         self.active.set(id);
         self.status.set(label);

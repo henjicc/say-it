@@ -45,7 +45,7 @@ fn snapshot() -> ResourceSnapshot {
     } else {
         None
     };
-    let pressure_level = crate::macos_native::memory_pressure_level().clamp(0, 2) as u8;
+    let pressure_level = crate::macos_native::memory_pressure_level().clamp(0, 2);
     ResourceSnapshot {
         memory_mb,
         memory_available_mb,
@@ -356,14 +356,22 @@ pub(crate) fn mode_changed(pack: Package, next: LocalModelMode, release: bool) {
     }
     if release {
         let id = pack.manifest().id.as_str();
-        match pack {
+        let released_now = match pack {
             Package::Text(_) => {
                 TEXT.select(None);
-                sayit_sdk_host::local_llm::release(Some(id));
+                let done = sayit_sdk_host::local_llm::request_release_when_idle(id);
+                if !done {
+                    POLISH_RECONCILE.store(true, Ordering::Release);
+                    FAST_RECHECK.store(true, Ordering::Release);
+                }
+                done
             }
-            _ => recognition::release_one(pack),
-        }
-        if let Ok(mut ready) = READY.lock() {
+            _ => {
+                recognition::release_one(pack);
+                true
+            }
+        };
+        if released_now && let Ok(mut ready) = READY.lock() {
             ready.retain(|entry| entry != id);
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -1341,7 +1349,11 @@ impl Plan {
                 }
                 match res {
                     Ok(()) => {
-                        loaded_ids.insert(id.clone());
+                        if extra.kind() != crate::packs::ExtraPackKind::Polish
+                            || sayit_sdk_host::local_llm::has_loaded_plugin(id)
+                        {
+                            loaded_ids.insert(id.clone());
+                        }
                         if let Ok(mut reasons) = FAIL_REASONS.lock() {
                             reasons.remove(id);
                         }
@@ -1736,12 +1748,18 @@ pub(crate) fn mode_changed_extra(plugin_id: &str, mode: LocalModelMode, release_
     if release_now {
         recognition::release_extra(plugin_id);
         clear_text_slot_for_plugin(plugin_id);
-        sayit_sdk_host::local_llm::release(Some(plugin_id));
-        if let Ok(mut ready) = READY.lock() {
-            ready.retain(|entry| entry != plugin_id);
+        let released_now = sayit_sdk_host::local_llm::request_release_when_idle(plugin_id);
+        if !released_now {
+            POLISH_RECONCILE.store(true, Ordering::Release);
+            FAST_RECHECK.store(true, Ordering::Release);
         }
-        if let Ok(mut guard) = EXTRA_STATUSES.lock() {
-            guard.remove(plugin_id);
+        if released_now {
+            if let Ok(mut ready) = READY.lock() {
+                ready.retain(|entry| entry != plugin_id);
+            }
+            if let Ok(mut guard) = EXTRA_STATUSES.lock() {
+                guard.remove(plugin_id);
+            }
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         if let Ok(mut queue) = EXTRA_RELEASE.lock() {

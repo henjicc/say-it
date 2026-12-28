@@ -109,10 +109,24 @@ fn duration_ms(path: &Path) -> Result<Option<u64>, String> {
         hint.with_extension(ext);
     }
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
-    let format = symphonia::default::get_probe()
-        .probe(&hint, stream, Default::default(), Default::default())
-        .map_err(|e| format!("无法识别音频文件格式：{e}"))?;
-    let track = format.default_track(TrackType::Audio).ok_or("未找到音轨")?;
+    let format = match symphonia::default::get_probe().probe(
+        &hint,
+        stream,
+        Default::default(),
+        Default::default(),
+    ) {
+        Ok(format) => format,
+        #[cfg(target_os = "macos")]
+        Err(_) => return Ok(None),
+        #[cfg(not(target_os = "macos"))]
+        Err(e) => return Err(format!("无法识别音频文件格式：{e}")),
+    };
+    let Some(track) = format.default_track(TrackType::Audio) else {
+        #[cfg(target_os = "macos")]
+        return Ok(None);
+        #[cfg(not(target_os = "macos"))]
+        return Err("未找到音轨".into());
+    };
     Ok(track
         .duration
         .zip(track.time_base)
@@ -380,6 +394,27 @@ mod tests {
         comparison.normalize();
         assert_eq!(comparison.slots.len(), 4);
         assert_eq!(comparison.models(), [SpeechModel::SenseVoice.key()]);
+    }
+
+    #[test]
+    fn duration_ms_defers_unprobed_containers_to_coreaudio_on_macos() {
+        let path = std::env::temp_dir().join(format!(
+            "sayit-compare-alac-{}.m4a",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&path, b"non-symphonia-m4a-payload").unwrap();
+        let res = duration_ms(&path);
+        let _ = std::fs::remove_file(&path);
+        #[cfg(target_os = "macos")]
+        assert_eq!(res, Ok(None));
+        #[cfg(not(target_os = "macos"))]
+        assert!(res.is_err());
+
+        let missing = std::env::temp_dir().join(format!(
+            "sayit-compare-missing-{}.m4a",
+            uuid::Uuid::new_v4().simple()
+        ));
+        assert!(duration_ms(&missing).is_err());
     }
 
     #[test]

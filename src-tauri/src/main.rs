@@ -262,6 +262,10 @@ fn exit_with_dev_launcher() {
         .expect("启动开发启动器监视线程失败");
 }
 
+pub(crate) fn app_context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
 fn main() {
     let worker = std::env::current_exe().ok().is_some_and(|path| {
         path.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("sayit-sdk"))
@@ -997,7 +1001,7 @@ fn main() {
             #[cfg(debug_assertions)]
             application::dev_local_model::dev_local_status
         ])
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("error while building tauri application");
     #[cfg(target_os = "macos")]
     {

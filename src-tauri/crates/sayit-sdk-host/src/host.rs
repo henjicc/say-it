@@ -59,6 +59,27 @@ pub fn current_ui_locale() -> &'static str {
     crate::i18n::current().as_str()
 }
 
+/// 非阻塞读取 Apple 系统本地语音识别可用性（仅读内存缓存，首次或过期时后台异步预热）。
+pub fn apple_speech_available() -> bool {
+    providers::apple_speech::runtime_available_cached()
+}
+
+/// 供关键业务路由读取 Apple 系统本地语音识别可用性：缓存已热则 O(1) 返回，冷缓存时同步探测一次避免空窗期误判。
+pub fn apple_speech_available_for_routing() -> bool {
+    providers::apple_speech::runtime_available_or_probe()
+}
+
+/// 主动在后台异步预热 Apple 系统本地语音识别状态缓存。
+pub fn prewarm_apple_speech_available() {
+    providers::apple_speech::prewarm_status_async();
+}
+
+/// 注册 Apple 系统本地语音识别状态就绪回调，供 UI 在后台异步预热完成或可用性变化时触发重绘。
+#[cfg(target_os = "macos")]
+pub fn set_apple_speech_ready_callback(cb: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    providers::apple_speech::set_ready_callback(cb);
+}
+
 /// 在释放时自动清零的敏感字符串包装。
 #[derive(Clone, Default)]
 pub struct SecretString(pub Zeroizing<String>);
@@ -721,8 +742,60 @@ pub fn packages_run_with_progress(
 ) -> Result<PackageResult, String> {
     sync_connectors_home();
     let is_clear_all = matches!(op, PackageOp::ClearAllBrowserData);
+    #[cfg(target_os = "macos")]
+    let macos_stores_to_remove: Vec<(String, String)> = match &op {
+        PackageOp::RunAction {
+            id,
+            provider,
+            action,
+            ..
+        } if action == "clearSession" => vec![(id.clone(), provider.clone())],
+        PackageOp::Remove { id, .. } => providers::plugin::validate_id("插件", id)
+            .ok()
+            .and_then(|_| providers::plugin_package::native::home().ok())
+            .and_then(|root| providers::plugin::read_manifest(&root.join("plugins").join(id)).ok())
+            .filter(|manifest| manifest.browser_session.is_some())
+            .map(|manifest| vec![(manifest.id, manifest.provider.id)])
+            .unwrap_or_default(),
+        PackageOp::ClearAllBrowserData => providers::plugin_package::native::home()
+            .ok()
+            .and_then(|root| std::fs::read_dir(root.join("plugins")).ok())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.path().is_dir())
+                    .filter_map(|entry| providers::plugin::read_manifest(&entry.path()).ok())
+                    .filter(|manifest| manifest.browser_session.is_some())
+                    .map(|manifest| (manifest.id, manifest.provider.id))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    #[cfg(target_os = "macos")]
+    let strict_store_remove = matches!(
+        &op,
+        PackageOp::RunAction { action, .. } if action == "clearSession"
+    );
     let result =
         providers::plugin_package::native::run_with_progress(op.into(), Some(on_progress))?;
+    #[cfg(target_os = "macos")]
+    for (plugin_id, provider_id) in macos_stores_to_remove {
+        if let Err(err) = crate::browser_login::remove_plugin_data_store(&plugin_id, &provider_id) {
+            if strict_store_remove {
+                if crate::browser_login::was_plugin_data_cleared(&plugin_id, &provider_id)
+                    && crate::browser_login::is_transient_data_store_in_use_error(&err)
+                {
+                    crate::dlog!(
+                        "[browser-login] 插件 {plugin_id} 站点数据已清空，但移除独立数据存储时仍被 WebKit 短暂占用，忽略并继续：{err}"
+                    );
+                    continue;
+                }
+                return Err(err);
+            }
+            crate::dlog!("[browser-login] 清理插件 {plugin_id} 独立数据存储失败：{err}");
+        }
+    }
     if is_clear_all {
         if let Ok(root) = providers::plugin_package::native::home() {
             clear_all_plugin_webviews(&root.join("plugin-webviews"))?;
@@ -2658,6 +2731,44 @@ fn run_realtime_js_session(
 }
 
 #[cfg(target_os = "macos")]
+fn handle_apple_speech_line(
+    raw: &str,
+    opened: &mut bool,
+    on_event: &mut dyn FnMut(RealtimeEvent),
+) -> Option<Result<(), String>> {
+    let Ok(ev) = serde_json::from_str::<Value>(raw) else {
+        return None;
+    };
+    match ev["kind"].as_str().unwrap_or_default() {
+        "opened" if !*opened => {
+            *opened = true;
+            on_event(RealtimeEvent::Ready);
+            None
+        }
+        "result" => {
+            let text = ev["text"].as_str().unwrap_or_default().to_owned();
+            if !text.is_empty() {
+                if ev["final"].as_bool().unwrap_or(false) {
+                    on_event(RealtimeEvent::Final(text));
+                } else {
+                    on_event(RealtimeEvent::Partial(text));
+                }
+            }
+            None
+        }
+        "finish" => Some(Ok(())),
+        "error" => {
+            let msg = ev["message"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Apple 系统本地识别失败");
+            Some(Err(msg.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn run_apple_speech_realtime(
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     finish_requested: Arc<AtomicBool>,
@@ -2669,8 +2780,18 @@ fn run_apple_speech_realtime(
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+    const OPEN_TIMEOUT: Duration = Duration::from_secs(12);
+    const FINISH_TIMEOUT: Duration = Duration::from_secs(10);
+
     type DynReader = Box<dyn AsyncRead + Unpin + Send>;
     type DynWriter = Box<dyn AsyncWrite + Unpin + Send>;
+
+    struct SocketCleanup(PathBuf);
+    impl Drop for SocketCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 
     let mut capability = providers::apple_speech::refresh_status();
     let check_err = if !capability.identity_valid {
@@ -2732,6 +2853,7 @@ fn run_apple_speech_realtime(
     let _ = startup_tx.send(Ok(()));
 
     let res = crate::async_rt::block_on(async move {
+        let mut socket_guard: Option<SocketCleanup> = None;
         let (mut writer, mut lines, mut child, mut stderr): (
             Option<DynWriter>,
             tokio::io::Lines<tokio::io::BufReader<DynReader>>,
@@ -2747,19 +2869,31 @@ fn run_apple_speech_realtime(
             let socket_path = socket_dir.join(format!("{short_id}.sock"));
             let listener = tokio::net::UnixListener::bind(&socket_path)
                 .map_err(|e| format!("创建 Apple 开发语音通道失败：{e}"))?;
+            socket_guard = Some(SocketCleanup(socket_path.clone()));
             let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
             let bundle = providers::apple_speech::development_bundle_path();
-            let output = tokio::process::Command::new("/usr/bin/open")
+            let open_child = tokio::process::Command::new("/usr/bin/open")
                 .args(["-n", "-g"])
                 .arg(&bundle)
                 .args(["--args", "--socket"])
                 .arg(&socket_path)
                 .args(["--sample-rate", "16000"])
-                .output()
-                .await
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
                 .map_err(|e| format!("启动 Apple 开发语音辅助进程失败：{e}"))?;
+            let output = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => {
+                    return Err("识别已取消".into());
+                }
+                res = open_child.wait_with_output() => {
+                    res.map_err(|e| format!("启动 Apple 开发语音辅助进程失败：{e}"))?
+                }
+            };
             if !output.status.success() {
-                let _ = std::fs::remove_file(&socket_path);
                 return Err(format!(
                     "启动 Apple 开发语音辅助进程失败：{}",
                     String::from_utf8_lossy(&output.stderr).trim()
@@ -2768,15 +2902,14 @@ fn run_apple_speech_realtime(
             let accepted = tokio::select! {
                 biased;
                 _ = cancelled.cancelled() => {
-                    let _ = std::fs::remove_file(&socket_path);
                     return Err("识别已取消".into());
                 }
                 res = tokio::time::timeout(Duration::from_secs(15), listener.accept()) => res,
             };
-            let _ = std::fs::remove_file(&socket_path);
             let (stream, _) = accepted
                 .map_err(|_| "等待 Apple 开发语音辅助进程连接超时".to_string())?
                 .map_err(|e| format!("Apple 开发语音辅助进程连接失败：{e}"))?;
+            socket_guard.take();
             if let Ok(cred) = stream.peer_cred() {
                 extern "C" {
                     fn geteuid() -> u32;
@@ -2819,8 +2952,14 @@ fn run_apple_speech_realtime(
             )
         };
 
+        enum StreamPhase {
+            WaitFinish,
+            Completed(Result<(), String>),
+        }
+
         let mut opened = false;
-        let res: Result<(), String> = loop {
+        let open_deadline = tokio::time::Instant::now() + OPEN_TIMEOUT;
+        let phase: StreamPhase = loop {
             if opened && writer.is_some() && finish_requested.load(Ordering::Acquire) {
                 let mut pending = Vec::new();
                 while let Ok(bytes) = rx.try_recv() {
@@ -2847,15 +2986,19 @@ fn run_apple_speech_realtime(
                     }
                 }
                 if let Some(err) = write_err {
-                    break Err(err);
+                    break StreamPhase::Completed(Err(err));
                 }
                 if let Some(mut w) = writer.take() {
                     let _ = w.shutdown().await;
                 }
+                break StreamPhase::WaitFinish;
             }
             tokio::select! {
                 biased;
-                _ = cancelled.cancelled() => break Err("识别已取消".into()),
+                _ = cancelled.cancelled() => break StreamPhase::Completed(Err("识别已取消".into())),
+                _ = tokio::time::sleep_until(open_deadline), if !opened => {
+                    break StreamPhase::Completed(Err("等待 Apple 系统本地识别就绪超时".into()));
+                }
                 _ = finish_notify.notified(), if opened && writer.is_some() => {
                     continue;
                 }
@@ -2868,7 +3011,7 @@ fn run_apple_speech_realtime(
                         }
                         if let Some(w) = writer.as_mut() {
                             if let Err(e) = w.write_all(&f32_bytes).await {
-                                break Err(format!("发送音频到 Apple 本地识别失败：{e}"));
+                                break StreamPhase::Completed(Err(format!("发送音频到 Apple 本地识别失败：{e}")));
                             }
                         }
                     }
@@ -2877,58 +3020,83 @@ fn run_apple_speech_realtime(
                         if let Some(mut w) = writer.take() {
                             let _ = w.shutdown().await;
                         }
+                        break StreamPhase::WaitFinish;
                     }
                 },
                 line = lines.next_line() => match line {
                     Ok(Some(raw)) => {
-                        let Ok(ev) = serde_json::from_str::<Value>(&raw) else {
-                            continue;
-                        };
-                        match ev["kind"].as_str().unwrap_or_default() {
-                            "opened" if !opened => {
-                                opened = true;
-                                on_event(RealtimeEvent::Ready);
-                            }
-                            "result" => {
-                                let text = ev["text"].as_str().unwrap_or_default().to_owned();
-                                if !text.is_empty() {
-                                    if ev["final"].as_bool().unwrap_or(false) {
-                                        on_event(RealtimeEvent::Final(text));
-                                    } else {
-                                        on_event(RealtimeEvent::Partial(text));
-                                    }
-                                }
-                            }
-                            "finish" => break Ok(()),
-                            "error" => {
-                                let msg = ev["message"]
-                                    .as_str()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or("Apple 系统本地识别失败");
-                                break Err(msg.to_owned());
-                            }
-                            _ => {}
+                        if let Some(outcome) = handle_apple_speech_line(&raw, &mut opened, &mut *on_event) {
+                            break StreamPhase::Completed(outcome);
                         }
                     }
                     Ok(None) => {
                         let mut err_buf = String::new();
                         if let Some(mut err_pipe) = stderr.take() {
-                            let _ = err_pipe.read_to_string(&mut err_buf).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(500),
+                                err_pipe.read_to_string(&mut err_buf),
+                            )
+                            .await;
                         }
                         let detail = err_buf.trim();
                         if !detail.is_empty() {
-                            break Err(format!("Apple 语音识别助手异常退出：{detail}"));
+                            break StreamPhase::Completed(Err(format!("Apple 语音识别助手异常退出：{detail}")));
                         }
-                        break Err("Apple 语音识别助手提前结束，未返回完成信号".into());
+                        break StreamPhase::Completed(Err("Apple 语音识别助手提前结束，未返回完成信号".into()));
                     }
-                    Err(e) => break Err(format!("读取 Apple 本地识别输出失败：{e}")),
+                    Err(e) => break StreamPhase::Completed(Err(format!("读取 Apple 本地识别输出失败：{e}"))),
                 }
             }
         };
+
+        let res: Result<(), String> = match phase {
+            StreamPhase::Completed(outcome) => outcome,
+            StreamPhase::WaitFinish => {
+                match tokio::time::timeout(FINISH_TIMEOUT, async {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = cancelled.cancelled() => return Err("识别已取消".to_owned()),
+                            line = lines.next_line() => match line {
+                                Ok(Some(raw)) => {
+                                    if let Some(outcome) = handle_apple_speech_line(&raw, &mut opened, &mut *on_event) {
+                                        return outcome;
+                                    }
+                                }
+                                Ok(None) => {
+                                    let mut err_buf = String::new();
+                                    if let Some(mut err_pipe) = stderr.take() {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(500),
+                                            err_pipe.read_to_string(&mut err_buf),
+                                        )
+                                        .await;
+                                    }
+                                    let detail = err_buf.trim();
+                                    if !detail.is_empty() {
+                                        return Err(format!("Apple 语音识别助手异常退出：{detail}"));
+                                    }
+                                    return Err("Apple 语音识别助手提前结束，未返回完成信号".into());
+                                }
+                                Err(e) => return Err(format!("读取 Apple 本地识别输出失败：{e}")),
+                            }
+                        }
+                    }
+                })
+                .await
+                {
+                    Ok(inner) => inner,
+                    Err(_) => Err("等待 Apple 系统本地识别收尾超时".into()),
+                }
+            }
+        };
+
+        drop(writer);
         if let Some(mut proc) = child.take() {
-            let _ = proc.kill().await;
-            let _ = proc.wait().await;
+            let _ = proc.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), proc.wait()).await;
         }
+        drop(socket_guard);
         res
     });
     match res {
@@ -4665,26 +4833,6 @@ pub fn updater_download(
         &flag,
         on_progress,
     ))
-}
-
-pub fn updater_install(
-    policy: &UpdatePolicy,
-    updates_dir: &Path,
-    filename: &str,
-    size_bytes: u64,
-    sha256: &str,
-) -> Result<(), String> {
-    validate_updates_dir(policy, updates_dir)?;
-    if !policy.install_supported() {
-        return Err(NSH_UPDATER_DISABLED_REASON.into());
-    }
-    updater::verify_and_launch_installer_for_product(
-        &policy.0,
-        updates_dir,
-        filename,
-        size_bytes,
-        sha256,
-    )
 }
 
 #[cfg(test)]

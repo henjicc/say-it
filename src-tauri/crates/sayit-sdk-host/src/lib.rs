@@ -51,6 +51,7 @@ pub fn install_hooks(hooks: HostHooks) {
         *slot = hooks;
     }
     providers::plugin_package::native::set_custom_home(custom_connectors_home);
+    providers::apple_speech::prewarm_status_async();
 }
 
 pub(crate) fn current_hooks() -> HostHooks {
@@ -412,6 +413,7 @@ pub(crate) mod application {
     pub(crate) mod assistant_tts;
     pub(crate) mod customization;
     pub(crate) mod official_models;
+    #[allow(dead_code)]
     pub(crate) mod updater;
 
     #[allow(dead_code)]

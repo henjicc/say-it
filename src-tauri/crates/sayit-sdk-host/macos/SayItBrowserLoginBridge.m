@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
 #import <dlfcn.h>
+#import <pthread.h>
 #import <stdbool.h>
 #import <stdint.h>
 #import <stdlib.h>
@@ -37,8 +38,15 @@ static char *SayItSdkCopyJSON(id value, char **error) {
     return SayItSdkCopyString(json);
 }
 
+static BOOL SayItSdkIsMainThread(void) {
+    return NSThread.isMainThread || pthread_main_np() != 0;
+}
+
 static void SayItSdkRunOnMainThread(dispatch_block_t block) {
-    if (NSThread.isMainThread) {
+    if (block == nil) {
+        return;
+    }
+    if (SayItSdkIsMainThread()) {
         block();
     } else {
         dispatch_sync(dispatch_get_main_queue(), block);
@@ -125,7 +133,7 @@ static BOOL SayItSdkWaitOnMainQueueAsync(
     void (^done)(void) = ^{
         [gate signalOnce];
     };
-    if ([NSThread isMainThread]) {
+    if (SayItSdkIsMainThread()) {
         work(done);
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSeconds];
         while (!gate.completed && [[NSDate date] compare:deadline] == NSOrderedAscending) {
@@ -299,6 +307,7 @@ static NSArray<NSString *> *SayItSdkParseStringArrayJSON(const char *jsonText, c
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) WKWebsiteDataStore *dataStore;
+@property (nonatomic, assign) BOOL isolatedDataStore;
 @property (nonatomic, copy) NSArray<NSString *> *allowedHosts;
 @property (nonatomic, strong) SayItSdkAsyncGate *readyGate;
 @property (atomic, assign) BOOL closed;
@@ -427,6 +436,7 @@ static NSArray<NSString *> *SayItSdkParseStringArrayJSON(const char *jsonText, c
     self.window.delegate = nil;
     self.webView = nil;
     self.window = nil;
+    self.dataStore = nil;
     [self.readyGate signalOnce];
     [self fireOnClosedAsyncAndReleaseContext];
 }
@@ -443,6 +453,7 @@ void *sayit_sdk_mac_browser_login_open(
     const char *allowed_hosts_json,
     const char *user_agent,
     const char *init_script,
+    const char *data_store_uuid,
     bool visible,
     SayItSdkMacOnClosedFn on_closed,
     SayItSdkMacFreeCtxFn free_ctx,
@@ -493,6 +504,18 @@ void *sayit_sdk_mac_browser_login_open(
         NSString *nsInitScript = (init_script != NULL && init_script[0] != '\0')
             ? [[NSString alloc] initWithUTF8String:init_script]
             : nil;
+        NSUUID *storeIdentifier = nil;
+        if (data_store_uuid != NULL && data_store_uuid[0] != '\0') {
+            NSString *nsStoreUuid = [[NSString alloc] initWithUTF8String:data_store_uuid];
+            storeIdentifier = (nsStoreUuid.length > 0)
+                ? [[NSUUID alloc] initWithUUIDString:nsStoreUuid]
+                : nil;
+            if (storeIdentifier == nil) {
+                releaseUnusedCtx();
+                SayItSdkSetError(out_err, @"插件独立数据存储标识符 UUID 非法");
+                return NULL;
+            }
+        }
 
         __block SayItSdkBrowserLoginController *controller = nil;
         __block NSString *openError = nil;
@@ -507,7 +530,18 @@ void *sayit_sdk_mac_browser_login_open(
                 return;
             }
             WKWebViewConfiguration *config = [[configClass alloc] init];
-            WKWebsiteDataStore *dataStore = [dataStoreClass defaultDataStore];
+            WKWebsiteDataStore *dataStore = nil;
+            BOOL isolated = NO;
+            if (@available(macOS 14.0, *)) {
+                if (storeIdentifier != nil
+                    && [dataStoreClass respondsToSelector:@selector(dataStoreForIdentifier:)]) {
+                    dataStore = [dataStoreClass dataStoreForIdentifier:storeIdentifier];
+                    isolated = (dataStore != nil);
+                }
+            }
+            if (dataStore == nil) {
+                dataStore = [dataStoreClass defaultDataStore];
+            }
             config.websiteDataStore = dataStore;
             if (nsInitScript.length > 0) {
                 WKUserScript *script = [[userScriptClass alloc]
@@ -538,6 +572,7 @@ void *sayit_sdk_mac_browser_login_open(
             created.window = window;
             created.webView = webView;
             created.dataStore = dataStore;
+            created.isolatedDataStore = isolated;
             created.allowedHosts = allowedHosts;
             created.onClosedFn = on_closed;
             created.freeCtxFn = free_ctx;
@@ -602,7 +637,7 @@ bool sayit_sdk_mac_browser_login_wait_ready(void *handle, uint64_t timeout_ms, c
         if (!controller.readyGate.completed) {
             uint64_t clampedMs = timeout_ms > 300000 ? 300000 : timeout_ms;
             NSTimeInterval seconds = (double)clampedMs / 1000.0;
-            if ([NSThread isMainThread]) {
+            if (SayItSdkIsMainThread()) {
                 NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:seconds];
                 while (!controller.readyGate.completed
                        && !controller.closed
@@ -793,6 +828,7 @@ bool sayit_sdk_mac_browser_login_clear_data(void *handle, char **out_err) {
                 done();
                 return;
             }
+            BOOL clearAllInStore = controller.isolatedDataStore || (controller.allowedHosts.count == 0);
             NSArray<NSString *> *allowedHosts = controller.allowedHosts ?: @[];
             dispatch_group_t group = dispatch_group_create();
 
@@ -800,7 +836,7 @@ bool sayit_sdk_mac_browser_login_clear_data(void *handle, char **out_err) {
             dispatch_group_enter(group);
             [store.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
                 for (NSHTTPCookie *cookie in cookies) {
-                    BOOL shouldDelete = (allowedHosts.count == 0)
+                    BOOL shouldDelete = clearAllInStore
                         || SayItSdkHostMatchesAllowed(cookie.domain ?: @"", allowedHosts);
                     if (!shouldDelete) {
                         continue;
@@ -814,7 +850,7 @@ bool sayit_sdk_mac_browser_login_clear_data(void *handle, char **out_err) {
             }];
 
             dispatch_group_enter(group);
-            if (allowedHosts.count > 0) {
+            if (!clearAllInStore) {
                 [store fetchDataRecordsOfTypes:allTypes
                              completionHandler:^(NSArray<WKWebsiteDataRecord *> *records) {
                     NSMutableArray<WKWebsiteDataRecord *> *matched = [NSMutableArray array];
@@ -890,7 +926,78 @@ void sayit_sdk_mac_browser_login_close(void *handle) {
             }
             controller.webView = nil;
             controller.window = nil;
+            controller.dataStore = nil;
             [controller releaseOnClosedContextOnly];
         });
+    }
+}
+
+bool sayit_sdk_mac_browser_login_remove_data_store(
+    const char *data_store_uuid,
+    char **out_err
+) {
+    @autoreleasepool {
+        if (out_err != NULL) {
+            *out_err = NULL;
+        }
+        if (data_store_uuid == NULL || data_store_uuid[0] == '\0') {
+            return true;
+        }
+        NSString *nsUuid = [[NSString alloc] initWithUTF8String:data_store_uuid];
+        NSUUID *storeIdentifier = (nsUuid.length > 0)
+            ? [[NSUUID alloc] initWithUUIDString:nsUuid]
+            : nil;
+        if (storeIdentifier == nil) {
+            SayItSdkSetError(out_err, @"插件独立数据存储标识符 UUID 非法");
+            return false;
+        }
+        if (@available(macOS 14.0, *)) {
+            __block BOOL removeOk = NO;
+            __block NSString *removeErrText = nil;
+            BOOL finished = SayItSdkWaitOnMainQueueAsync(10.0, ^(void (^done)(void)) {
+                Class dataStoreClass = SayItSdkWebKitClass(@"WKWebsiteDataStore");
+                if (dataStoreClass == nil
+                    || ![dataStoreClass respondsToSelector:@selector(removeDataStoreForIdentifier:completionHandler:)]) {
+                    removeOk = YES;
+                    done();
+                    return;
+                }
+                void (^performRemove)(void) = ^{
+                    [dataStoreClass removeDataStoreForIdentifier:storeIdentifier
+                                               completionHandler:^(NSError * _Nullable error) {
+                        if (error != nil) {
+                            removeErrText = [NSString stringWithFormat:@"删除 macOS 插件独立浏览数据存储失败（%@:%ld）：%@",
+                                error.domain ?: @"WebKit",
+                                (long)error.code,
+                                error.localizedDescription ?: @"未知错误"];
+                        } else {
+                            removeOk = YES;
+                        }
+                        done();
+                    }];
+                };
+                if ([dataStoreClass respondsToSelector:@selector(fetchAllDataStoreIdentifiers:)]) {
+                    [dataStoreClass fetchAllDataStoreIdentifiers:^(NSArray<NSUUID *> *identifiers) {
+                        if (![identifiers containsObject:storeIdentifier]) {
+                            removeOk = YES;
+                            done();
+                            return;
+                        }
+                        performRemove();
+                    }];
+                } else {
+                    performRemove();
+                }
+            });
+            if (!finished) {
+                SayItSdkSetError(out_err, @"删除 macOS 插件独立浏览数据存储超时");
+                return false;
+            }
+            if (!removeOk) {
+                SayItSdkSetError(out_err, removeErrText ?: @"删除 macOS 插件独立浏览数据存储失败");
+                return false;
+            }
+        }
+        return true;
     }
 }

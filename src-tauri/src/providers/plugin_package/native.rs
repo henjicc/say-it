@@ -327,7 +327,7 @@ fn connector_spec(
     registry: &plugin::PluginRegistry,
     id: &str,
 ) -> Result<Option<(String, plugin::PluginRuntimeSpec)>, String> {
-    let Some((provider, Some(mut spec))) = registry.runtime_for_provider_id_by_plugin(id)? else {
+    let Some((provider, Some(spec))) = registry.runtime_for_provider_id_by_plugin(id)? else {
         return Ok(None);
     };
     if spec.credential_provider_id.is_some() {
@@ -676,7 +676,7 @@ fn execute(
             #[cfg(target_os = "macos")]
             let browser_hosts = plugin::read_manifest(&plugins.join(&id))
                 .ok()
-                .and_then(|m| m.provider.browser_session)
+                .and_then(|m| m.browser_session)
                 .map(|b| browser_session_hosts(&b))
                 .unwrap_or_default();
             remove_plugin_dir(&plugins, &id, Some(&version))?;
@@ -727,7 +727,7 @@ fn execute(
                             continue;
                         }
                         if let Ok(manifest) = plugin::read_manifest(&path) {
-                            if let Some(browser) = manifest.provider.browser_session.as_ref() {
+                            if let Some(browser) = manifest.browser_session.as_ref() {
                                 for h in browser_session_hosts(browser) {
                                     if !all_hosts.contains(&h) {
                                         all_hosts.push(h);
@@ -1173,12 +1173,32 @@ fn install_native_model_pack(
             let _ = fs::remove_dir_all(old_dir);
         }
     }
-    if !is_beta_isolated_root(data_root) {
-        for old_formal in &formal_dirs {
-            if let Ok(meta) = fs::symlink_metadata(old_formal) {
-                if !is_link_or_junction(&meta) && meta.is_dir() && *old_formal != target {
-                    let _ = fs::remove_dir_all(old_formal);
-                }
+    // 清理同代受管目录 `model-packs/<slug>-*` 下的其余旧版本，避免重复堆积；
+    // 保留旧版 WebView 的 `models/<id>` 以保证回退零丢失（未变更权重已通过硬链接共享存储）。
+    let slug_prefix = format!("{slug}-");
+    if let Ok(entries) = fs::read_dir(&models_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || path == target {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix(&slug_prefix) else {
+                continue;
+            };
+            let matches_same_pack = fs::read(path.join("manifest.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|val| {
+                    val.get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|id| id == manifest.id)
+                })
+                .unwrap_or_else(|| rest.chars().next().is_some_and(|c| c.is_ascii_digit()));
+            if matches_same_pack {
+                let _ = fs::remove_dir_all(path);
             }
         }
     }
@@ -1961,7 +1981,7 @@ mod tests {
     }
 
     #[test]
-    fn model_pack_reuses_formal_models_weights_and_cleans_up_in_non_beta_only() {
+    fn model_pack_reuses_formal_models_weights_and_preserves_rollback_dirs() {
         let base = std::env::temp_dir().join(format!("nsh-formal-reuse-{}", Uuid::new_v4()));
         let weight_bytes = b"shared-formal-model-weight-payload";
         let weight_hash = {
@@ -1970,56 +1990,62 @@ mod tests {
             format!("{:x}", hasher.finalize())
         };
         let pack_id = "community.reuse-offline-punct";
-        let manifest_json = serde_json::json!({
-            "apiVersion": 5,
-            "id": pack_id,
-            "name": "Reuse Punct",
-            "version": "2.0.0",
-            "provider": {
-                "id": "local-reuse-punct",
-                "displayName": "Reuse Punct",
-                "capabilities": ["punctuation"],
-                "config": {},
-                "configFields": []
-            },
-            "source": { "namespace": pack_id },
-            "capabilities": [],
-            "models": [],
-            "runtime": { "kind": "model-pack" },
-            "modelPack": {
-                "engine": "sherpa-onnx-punctuation",
-                "files": [
-                    {
-                        "path": "model.onnx",
-                        "sha256": weight_hash,
-                        "sizeBytes": weight_bytes.len() as u64,
-                        "download": {
-                            "url": "https://modelscope.cn/models/example/resolve/master/model.onnx"
+        let write_archive = |version: &str, filename: &str| -> PathBuf {
+            let manifest_json = serde_json::json!({
+                "apiVersion": 5,
+                "id": pack_id,
+                "name": "Reuse Punct",
+                "version": version,
+                "provider": {
+                    "id": "local-reuse-punct",
+                    "displayName": "Reuse Punct",
+                    "capabilities": ["punctuation"],
+                    "config": {},
+                    "configFields": []
+                },
+                "source": { "namespace": pack_id },
+                "capabilities": [],
+                "models": [],
+                "runtime": { "kind": "model-pack" },
+                "modelPack": {
+                    "engine": "sherpa-onnx-punctuation",
+                    "files": [
+                        {
+                            "path": "model.onnx",
+                            "sha256": weight_hash,
+                            "sizeBytes": weight_bytes.len() as u64,
+                            "download": {
+                                "url": "https://modelscope.cn/models/example/resolve/master/model.onnx"
+                            }
                         }
+                    ],
+                    "params": {
+                        "model": "model.onnx"
                     }
-                ],
-                "params": {
-                    "model": "model.onnx"
                 }
-            }
-        });
-        let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
-        let archive = base.join("manifest-only.sayit");
-        fs::create_dir_all(&base).unwrap();
-        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        zip.start_file(
-            PACKAGE_DECLARATION_FILE,
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
-        zip.write_all(br#"{"formatVersion":1,"kind":"model-pack","entry":"manifest.json"}"#)
+            });
+            let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
+            let archive = base.join(filename);
+            fs::create_dir_all(&base).unwrap();
+            let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+            zip.start_file(
+                PACKAGE_DECLARATION_FILE,
+                zip::write::SimpleFileOptions::default(),
+            )
             .unwrap();
-        zip.start_file("manifest.json", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(&manifest_bytes).unwrap();
-        drop(zip.finish().unwrap());
+            zip.write_all(br#"{"formatVersion":1,"kind":"model-pack","entry":"manifest.json"}"#)
+                .unwrap();
+            zip.start_file("manifest.json", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&manifest_bytes).unwrap();
+            drop(zip.finish().unwrap());
+            archive
+        };
+        let archive_v20 = write_archive("2.0.0", "manifest-only-2.0.0.sayit");
+        let archive_v21 = write_archive("2.1.0", "manifest-only-2.1.0.sayit");
 
-        // 1. 非测试版：预先存在已校验 `<data_root>/models/<id>/model.onnx` 时，预览缺口为 0，安装复用并清理旧正式目录
+        // 1. 正式版原地安装：复用 `<data_root>/models/<id>/model.onnx`（缺口为 0），同时保留旧版目录支持回退；
+        //    再次更新到 2.1.0 时自动清理同代旧版本 `model-packs/<id>-2.0.0`，不删旧版 `models/<id>`。
         let prod_root = base.join("com.henjicc.sayit");
         let prod_formal_dir = prod_root.join("models").join(pack_id);
         fs::create_dir_all(&prod_formal_dir).unwrap();
@@ -2031,7 +2057,7 @@ mod tests {
             has_embedded_weights,
             missing_weight_bytes,
             ..
-        } = execute(&prod_root, Packages::Inspect(archive.clone()), None).unwrap()
+        } = execute(&prod_root, Packages::Inspect(archive_v20.clone()), None).unwrap()
         else {
             panic!("expected ModelPack preview");
         };
@@ -2043,7 +2069,7 @@ mod tests {
         } = execute(
             &prod_root,
             Packages::Install {
-                file: archive.clone(),
+                file: archive_v20.clone(),
                 digest,
                 trust,
                 expected_id: Some(pack_id.into()),
@@ -2055,19 +2081,52 @@ mod tests {
             panic!("expected ModelInstalled");
         };
         assert!(!missing_download);
-        assert_eq!(
-            fs::read(
-                prod_root
-                    .join("model-packs")
-                    .join(format!("{pack_id}-2.0.0"))
-                    .join("model.onnx")
-            )
-            .unwrap(),
-            weight_bytes
+        let v20_dir = prod_root.join("model-packs").join(format!("{pack_id}-2.0.0"));
+        assert_eq!(fs::read(v20_dir.join("model.onnx")).unwrap(), weight_bytes);
+        assert!(
+            prod_formal_dir.is_dir(),
+            "更新/安装模型包必须保留旧版 WebView models/<id> 目录以支持无损回退"
         );
-        assert!(!prod_formal_dir.exists());
 
-        // 2. 测试版隔离目录：不清理 `<beta_root>/models/<id>`
+        let PackageResult::ModelPack {
+            digest: d21,
+            trust: t21,
+            missing_weight_bytes: m21,
+            ..
+        } = execute(&prod_root, Packages::Inspect(archive_v21.clone()), None).unwrap()
+        else {
+            panic!("expected ModelPack v2.1 preview");
+        };
+        assert_eq!(m21, 0);
+        let PackageResult::ModelInstalled {
+            missing_download: md21,
+            ..
+        } = execute(
+            &prod_root,
+            Packages::Install {
+                file: archive_v21,
+                digest: d21,
+                trust: t21,
+                expected_id: Some(pack_id.into()),
+            },
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("expected ModelInstalled v2.1");
+        };
+        assert!(!md21);
+        assert!(!v20_dir.exists(), "更新后应清理同代旧版本 model-packs/<id>-2.0.0");
+        assert!(
+            prod_root
+                .join("model-packs")
+                .join(format!("{pack_id}-2.1.0"))
+                .join("model.onnx")
+                .is_file()
+        );
+        assert!(prod_formal_dir.is_dir());
+
+        // 2. 测试版隔离目录：同样复用权重且不清理 `<beta_root>/models/<id>`
         let beta_root = base.join("com.henjicc.sayit.nshbeta");
         let beta_connectors = beta_root.join("connectors");
         let beta_formal_dir = beta_root.join("models").join(pack_id);
@@ -2079,7 +2138,7 @@ mod tests {
             trust: beta_trust,
             missing_weight_bytes: beta_missing,
             ..
-        } = execute(&beta_connectors, Packages::Inspect(archive.clone()), None).unwrap()
+        } = execute(&beta_connectors, Packages::Inspect(archive_v20.clone()), None).unwrap()
         else {
             panic!("expected ModelPack preview");
         };
@@ -2090,7 +2149,7 @@ mod tests {
         } = execute(
             &beta_connectors,
             Packages::Install {
-                file: archive,
+                file: archive_v20,
                 digest: beta_digest,
                 trust: beta_trust,
                 expected_id: Some(pack_id.into()),

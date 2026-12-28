@@ -40,76 +40,19 @@ pub(crate) fn is_apple_speech_id(id: &str) -> bool {
     id == APPLE_SPEECH_MODEL_ID
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn apple_speech_runtime_available() -> bool {
-    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, bool)>>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some((at, ok)) = *guard
-        && at.elapsed() < Duration::from_secs(30)
-    {
-        return ok;
-    }
-    let bundled = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|d| d.join("sayit-apple-speech")))
-        .filter(|p| p.is_file());
-    #[cfg(debug_assertions)]
-    let (helper, dev_bundle) = match bundled {
-        Some(p) => (Some(p), false),
-        None => {
-            let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../src-tauri/binaries/SayItAppleSpeech.app/Contents/MacOS/sayit-apple-speech");
-            (dev.is_file().then_some(dev), true)
-        }
-    };
-    #[cfg(not(debug_assertions))]
-    let (helper, dev_bundle) = (bundled, false);
-
-    let ok = helper.is_some_and(|bin| {
-        let mut cmd = std::process::Command::new(bin);
-        if dev_bundle {
-            cmd.arg("--self-check");
-        } else {
-            cmd.args(["--probe", "--locale", ""]);
-        }
-        let Ok(out) = cmd.output() else {
-            return false;
-        };
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let parsed = stdout.lines().rev().find_map(|line| {
-            serde_json::from_str::<serde_json::Value>(line.trim()).ok()
-        });
-        let Some(v) = parsed else {
-            return false;
-        };
-        let identity_valid = v
-            .get("identityValid")
-            .or_else(|| v.get("identity_valid"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let backend_nonempty = v
-            .get("backend")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        identity_valid && (dev_bundle || backend_nonempty)
-    });
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), ok));
-    }
-    ok
+pub(crate) fn apple_speech_available() -> bool {
+    host::apple_speech_available()
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn apple_speech_runtime_available() -> bool {
-    false
+pub(crate) fn apple_speech_available_for_routing() -> bool {
+    host::apple_speech_available_for_routing()
 }
 
 pub(crate) fn models() -> impl Iterator<Item = &'static registry::ModelInfo> {
     registry::models().iter().filter(|m| {
         #[cfg(target_os = "macos")]
         if m.protocol == "builtin-macos-speech" {
-            return apple_speech_runtime_available();
+            return apple_speech_available();
         }
         matches!(m.category.as_str(), "file" | "realtime")
             && m.sdk_capability_source.is_some()
@@ -211,6 +154,13 @@ impl Choice {
             browser_session_account: None,
             browser_auto_sync: false,
         }
+    }
+    pub(crate) fn is_local_builtin_realtime(&self) -> bool {
+        self.extension.is_none()
+            && (self.provider == "apple-speech"
+                || is_apple_speech_id(&self.id)
+                || registry::model_info(&self.model)
+                    .is_some_and(|info| info.protocol == "builtin-macos-speech"))
     }
     pub(crate) fn ocr_approval_key(&self) -> String {
         match &self.extension {
@@ -387,7 +337,7 @@ impl Preferences {
         if m.protocol == "builtin-macos-speech" {
             // Apple 系统本地识别归属本机执行，仅离线/自定义模式且原生助手就绪时提供，纯云端不提供。
             return self.execution != ExecutionMode::Cloud
-                && apple_speech_runtime_available()
+                && apple_speech_available()
                 && self.visible_asr(m)
                 && scene_matches(&m.scenes, usage);
         }
@@ -558,8 +508,13 @@ impl Preferences {
     pub(crate) fn online_asr(&self, usage: Recognition) -> Result<Option<Choice>, &'static str> {
         if let Some(id) = self.selection.online_asr.get(&usage) {
             #[cfg(target_os = "macos")]
-            if let Some(m) = models().find(|m| {
-                m.id == *id && m.protocol == "builtin-macos-speech" && self.offers_asr(m, usage)
+            if let Some(m) = registry::models().iter().find(|m| {
+                m.id == *id
+                    && m.protocol == "builtin-macos-speech"
+                    && self.execution != ExecutionMode::Cloud
+                    && self.visible_asr(m)
+                    && scene_matches(&m.scenes, usage)
+                    && apple_speech_available_for_routing()
             }) {
                 return Ok(Some(Choice::builtin(
                     &m.id,
@@ -937,47 +892,6 @@ fn customization_result_from_host(res: host::CustomizationResult) -> wire::Custo
     }
 }
 
-fn load_customization_provider_config(
-    provider: &str,
-) -> serde_json::Map<String, serde_json::Value> {
-    let mut cfg = serde_json::Map::new();
-    let prefs = if let Some(dir) = crate::identity::cli_or_env_data_dir() {
-        crate::settings::inspect_storage_preferences(&dir.join("storage.json"))
-            .ok()
-            .flatten()
-    } else {
-        nsh_core::element::data_dir()
-            .map(|d| d.join("storage.json"))
-            .and_then(|p| crate::settings::inspect_storage_preferences(&p).ok().flatten())
-            .or_else(crate::settings::persisted_for_preview)
-    };
-    let Some(prefs) = prefs else {
-        return cfg;
-    };
-    if let Some(map) = prefs.provider_config.get(provider) {
-        for (k, v) in map {
-            cfg.insert(k.clone(), v.clone());
-        }
-    }
-    if let Some(cp) = prefs.custom_providers.iter().find(|c| c.id == provider) {
-        if !cp.kind.trim().is_empty() && !cfg.contains_key("kind") {
-            cfg.insert("kind".into(), serde_json::Value::String(cp.kind.clone()));
-        }
-        let adapter = cp.adapter();
-        if !adapter.is_empty() && !cfg.contains_key("adapter") {
-            cfg.insert(
-                "adapter".into(),
-                serde_json::Value::String(adapter.to_owned()),
-            );
-        }
-        let ep = cp.endpoint.trim();
-        if !ep.is_empty() && !cfg.contains_key("endpoint") {
-            cfg.insert("endpoint".into(), serde_json::Value::String(ep.to_owned()));
-        }
-    }
-    cfg
-}
-
 pub(crate) fn read_aloud(
     provider: wire::VoiceProvider,
     account: String,
@@ -1008,16 +922,6 @@ pub(crate) fn read_aloud(
         return Ok(());
     }
     with_cancel_token(cancel, |token| host::read_aloud(req, token))
-}
-
-pub(crate) fn customization_sync(
-    dir: Option<PathBuf>,
-    provider: &str,
-    op: wire::CustomizationOp,
-    cancel: &crate::cancellation::CancellationFlag,
-) -> Result<wire::CustomizationResult, String> {
-    let provider_config = load_customization_provider_config(provider);
-    customization_sync_with_config(dir, provider, provider_config, op, cancel)
 }
 
 pub(crate) fn customization_sync_with_config(
@@ -2462,6 +2366,7 @@ pub(super) struct Session {
     silence: Option<SilenceGate>,
     waiting_reported: bool,
     status_tx: Option<tokio::sync::mpsc::UnboundedSender<Event>>,
+    last_partial: Option<String>,
 }
 impl Process {
     pub(super) fn interpreter(
@@ -2589,7 +2494,8 @@ impl Session {
         if cancel.load(Ordering::Acquire) {
             return Err("已取消识别".into());
         }
-        let silence = (m.category != "file")
+        // 静音断流只用于云端省流省费，Apple Speech 等本机内置流式能力绝不断流。
+        let silence = (m.category != "file" && !m.is_local_builtin_realtime())
             .then(|| SilenceGate::for_job(job))
             .flatten();
         let input = if m.category == "file" {
@@ -2660,6 +2566,7 @@ impl Session {
             silence,
             waiting_reported: false,
             status_tx: (job.page == Page::Captions).then(|| job.tx.clone()),
+            last_partial: None,
         })
     }
 
@@ -2768,23 +2675,51 @@ impl Session {
         Ok(live)
     }
 
+    fn promote_pending_partial(
+        last_partial: &mut Option<String>,
+        out: &mut Output,
+        start: &mut u64,
+        elapsed: u64,
+    ) {
+        if let Some(text) = last_partial.take().filter(|s| !s.trim().is_empty()) {
+            let end = elapsed.max(*start + 1);
+            out.finals.push((
+                Cue {
+                    start: *start,
+                    end,
+                    text,
+                    speaker: None,
+                },
+                vec![],
+            ));
+            *start = end;
+        }
+        out.partial = None;
+    }
+
     fn close_live_gracefully(
         live: LiveStream,
         cancel: &Arc<crate::cancellation::CancellationFlag>,
         out: &mut Output,
         start: &mut u64,
+        last_partial: &mut Option<String>,
         elapsed: u64,
     ) {
         let _ = live.finish();
         let until = Instant::now() + Duration::from_secs(5);
         while let Ok(reply) = live.next(cancel, until) {
             if matches!(reply, Reply::Done) {
-                out.partial = None;
                 break;
             }
-            if consume(out, start, elapsed, reply).is_err() {
+            if consume_live(out, start, last_partial, elapsed, reply).is_err() {
                 break;
             }
+        }
+        if cancel.load(Ordering::Acquire) {
+            last_partial.take();
+            out.partial = None;
+        } else {
+            Self::promote_pending_partial(last_partial, out, start, elapsed);
         }
     }
 
@@ -2820,9 +2755,13 @@ impl Session {
                     loop {
                         match active.replies.try_recv() {
                             Ok(reply) => {
-                                if let Err(err) =
-                                    consume(&mut out, &mut self.start, elapsed, reply)
-                                {
+                                if let Err(err) = consume_live(
+                                    &mut out,
+                                    &mut self.start,
+                                    &mut self.last_partial,
+                                    elapsed,
+                                    reply,
+                                ) {
                                     stream_err = Some(err);
                                     break;
                                 }
@@ -2843,6 +2782,7 @@ impl Session {
                         *reconnect_attempts = 0;
                     }
                     if let Some(err) = stream_err {
+                        self.last_partial = None;
                         if *is_captions {
                             // 开启静音自动断开时，空闲断流回到「等待语音」；连续无有效识别报错达上限则抛出错误避免死循环静默吞错。
                             if let Some(gate) = self.silence.as_mut() {
@@ -2887,6 +2827,7 @@ impl Session {
                                 &self.cancel,
                                 &mut out,
                                 &mut self.start,
+                                &mut self.last_partial,
                                 elapsed,
                             );
                         }
@@ -2902,6 +2843,7 @@ impl Session {
                     if !pcm.is_empty()
                         && let Err(err) = active.audio(pcm)
                     {
+                        self.last_partial = None;
                         if *is_captions {
                             if let Some(gate) = self.silence.as_mut() {
                                 *reconnect_attempts += 1;
@@ -3070,14 +3012,43 @@ impl Session {
                 loop {
                     let reply = live.next(&self.cancel, until)?;
                     if matches!(reply, Reply::Done) {
-                        out.partial = None;
+                        Self::promote_pending_partial(
+                            &mut self.last_partial,
+                            &mut out,
+                            &mut self.start,
+                            elapsed,
+                        );
                         return Ok(out);
                     }
-                    consume(&mut out, &mut self.start, elapsed, reply)?;
+                    consume_live(
+                        &mut out,
+                        &mut self.start,
+                        &mut self.last_partial,
+                        elapsed,
+                        reply,
+                    )?;
                 }
             }
         }
     }
+}
+fn consume_live(
+    out: &mut Output,
+    start: &mut u64,
+    last_partial: &mut Option<String>,
+    elapsed: u64,
+    reply: Reply,
+) -> Result<(), String> {
+    match &reply {
+        Reply::Partial(text) if !text.trim().is_empty() => {
+            *last_partial = Some(text.clone());
+        }
+        Reply::Final(_) => {
+            *last_partial = None;
+        }
+        _ => {}
+    }
+    consume(out, start, elapsed, reply)
 }
 fn consume(out: &mut Output, start: &mut u64, elapsed: u64, reply: Reply) -> Result<(), String> {
     match reply {
@@ -4236,6 +4207,7 @@ mod tests {
             silence: None,
             waiting_reported: false,
             status_tx: None,
+            last_partial: None,
         };
         let stop = AtomicBool::new(true);
         let loud = vec![0.5f32; 1600];
@@ -4244,5 +4216,82 @@ mod tests {
             .expect("stopping live captions must not initiate a new connection");
         assert!(out.finals.is_empty());
         assert!(matches!(session.input, Input::Live { live: None, .. }));
+    }
+
+    #[test]
+    fn apple_speech_is_treated_as_local_builtin_realtime_without_silence_gate() {
+        let apple = Choice::builtin(
+            APPLE_SPEECH_MODEL_ID,
+            "Apple 系统本地识别",
+            "apple-speech",
+            "realtime",
+            false,
+        );
+        assert!(apple.is_local_builtin_realtime());
+
+        let cloud = Choice::builtin(
+            "fun-asr-realtime-2026-02-28",
+            "Fun-ASR 实时",
+            "bailian",
+            "realtime",
+            false,
+        );
+        assert!(!cloud.is_local_builtin_realtime());
+    }
+
+    #[test]
+    fn pending_partial_is_promoted_on_close_unless_already_finalized() {
+        let mut out = Output::default();
+        let mut start = 0u64;
+        let mut last_partial = None;
+
+        // 1. 收到非空 partial 后紧接空 partial 不应覆盖已记录尾句；收尾提升为 final 并清空。
+        consume_live(
+            &mut out,
+            &mut start,
+            &mut last_partial,
+            800,
+            Reply::Partial("最后半句话".into()),
+        )
+        .unwrap();
+        consume_live(
+            &mut out,
+            &mut start,
+            &mut last_partial,
+            900,
+            Reply::Partial("   ".into()),
+        )
+        .unwrap();
+        assert_eq!(last_partial.as_deref(), Some("最后半句话"));
+
+        Session::promote_pending_partial(&mut last_partial, &mut out, &mut start, 1000);
+        assert!(last_partial.is_none());
+        assert!(out.partial.is_none());
+        assert_eq!(out.finals.len(), 1);
+        assert_eq!(out.finals[0].0.text, "最后半句话");
+        assert_eq!(out.finals[0].0.end, 1000);
+
+        // 2. 已正常收到 Final 后，收尾不得重复提交同一句。
+        let mut out2 = Output::default();
+        consume_live(
+            &mut out2,
+            &mut start,
+            &mut last_partial,
+            1500,
+            Reply::Partial("完整句子".into()),
+        )
+        .unwrap();
+        consume_live(
+            &mut out2,
+            &mut start,
+            &mut last_partial,
+            1600,
+            Reply::Final("完整句子。".into()),
+        )
+        .unwrap();
+        assert!(last_partial.is_none());
+        Session::promote_pending_partial(&mut last_partial, &mut out2, &mut start, 1700);
+        assert_eq!(out2.finals.len(), 1);
+        assert_eq!(out2.finals[0].0.text, "完整句子。");
     }
 }

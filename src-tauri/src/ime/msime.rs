@@ -300,6 +300,7 @@ impl Composer {
 
     fn refresh(&mut self, store: &SessionHotwordStore) {
         let snapshot = self.engine.display_snapshot();
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut indices: Vec<_> = (0..snapshot.candidates.len()).collect();
         #[cfg(windows)]
         if let Some(ranking) = &mut self.ranking {
@@ -621,6 +622,7 @@ impl MsimeEngine {
     pub(crate) fn reconfigure(&self, next: ImeSettings) -> Result<(), String> {
         let mut guard = self.inner.lock().map_err(|_| "水杉引擎锁不可用")?;
         let inner = guard.as_mut().ok_or("水杉引擎已关闭")?;
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut options = options_for(&inner.dirs, inner.options.paths.clone(), &next);
         #[cfg(windows)]
         {
@@ -649,6 +651,7 @@ impl MsimeEngine {
         let composer = match inner.sessions.entry(state.session_id) {
             std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => {
+                #[cfg_attr(not(windows), allow(unused_mut))]
                 let mut next = match inner.warm.take() {
                     Some(c) => c,
                     None => match Composer::new(&inner.options) {
@@ -739,6 +742,7 @@ impl ImeEngine for MsimeEngine {
         shift_toggle_en: bool,
         context: &str,
     ) -> KeyResponseData {
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let context = if !context.is_empty() && (self.context_blocked)(&state.app_name) {
             ""
         } else {

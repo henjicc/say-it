@@ -7,7 +7,7 @@ pub(crate) use prompt::*;
 pub use prompt::{Intent, IntentInput, PolishInput, Polished};
 use super::plugin::LocalModelSpec;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -652,7 +652,21 @@ struct DictationPriorityGuard<'a> {
 
 impl Drop for DictationPriorityGuard<'_> {
     fn drop(&mut self) {
-        self.arbiter.active_dictation.fetch_sub(1, Ordering::AcqRel);
+        self.arbiter.active_dictation.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct RuntimeDictationGuard<'a> {
+    runtime: &'a Runtime,
+    guard: Option<DictationPriorityGuard<'a>>,
+}
+
+impl Drop for RuntimeDictationGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.take();
+        if self.runtime.arbiter.active_dictation.load(Ordering::SeqCst) == 0 {
+            self.runtime.reclaim_pending_after_idle();
+        }
     }
 }
 
@@ -681,6 +695,8 @@ struct Runtime {
     next_id: AtomicU64,
     last_used: Mutex<Instant>,
     resident: Mutex<Resident>,
+    /// 推理期间收到「取消常驻/立即释放」请求的模型 ID 集合，待活跃推理归零后立即自动回收。
+    pending_release: Mutex<HashSet<String>>,
     arbiter: PriorityArbiter,
     #[cfg_attr(not(windows), allow(dead_code))]
     ime_arbiter: PriorityArbiter,
@@ -811,22 +827,180 @@ struct Resident {
     load_error: Option<String>,
 }
 
+impl Runtime {
+    fn new() -> Self {
+        Self {
+            process: tokio::sync::Mutex::new(None),
+            ime_process: tokio::sync::Mutex::new(None),
+            memo: Mutex::new(None),
+            speculation: Mutex::new(Speculation::default()),
+            next_id: AtomicU64::new(1),
+            last_used: Mutex::new(Instant::now()),
+            resident: Mutex::default(),
+            pending_release: Mutex::default(),
+            arbiter: PriorityArbiter::default(),
+            ime_arbiter: PriorityArbiter::default(),
+            asr_gpu: Mutex::default(),
+            metrics: Mutex::default(),
+            vram_demoted: AtomicBool::new(false),
+        }
+    }
+
+    fn enter_dictation(&self, priority: TaskPriority) -> RuntimeDictationGuard<'_> {
+        RuntimeDictationGuard {
+            runtime: self,
+            guard: Some(self.arbiter.enter_dictation(priority)),
+        }
+    }
+
+    fn has_loaded_plugin(&self, plugin_id: &str) -> bool {
+        self.process.try_lock().is_ok_and(|mut slot| {
+            slot.as_mut().is_some_and(|process| {
+                process.plugin_id == plugin_id && matches!(process.child.try_wait(), Ok(None))
+            })
+        })
+    }
+
+    fn clear_pending_release(&self, plugin_id: Option<&str>) {
+        if let Ok(mut pending) = self.pending_release.lock() {
+            match plugin_id {
+                Some(id) => {
+                    pending.remove(id);
+                }
+                None => pending.clear(),
+            }
+        }
+    }
+
+    fn try_take_pending_process_if_idle(&self, target_id: Option<&str>) -> Option<Option<Process>> {
+        if self.arbiter.active_dictation.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        let mut slot = self.process.try_lock().ok()?;
+        if self.arbiter.active_dictation.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        let process = {
+            let mut pending = self.pending_release.lock().ok()?;
+            let should_take = slot
+                .as_ref()
+                .is_some_and(|process| pending.contains(&process.plugin_id));
+            if should_take {
+                pending.clear();
+                slot.take()
+            } else {
+                if let Some(id) = target_id {
+                    pending.remove(id);
+                }
+                let loaded_id = slot.as_ref().map(|process| process.plugin_id.as_str());
+                pending.retain(|id| loaded_id == Some(id.as_str()));
+                None
+            }
+        };
+        drop(slot);
+        if process.is_some() {
+            self.vram_demoted.store(false, Ordering::Release);
+        }
+        Some(process)
+    }
+
+    fn request_release_when_idle(&self, plugin_id: &str) -> bool {
+        if let Ok(mut resident) = self.resident.lock() {
+            if resident.plugin_id.as_deref() == Some(plugin_id) {
+                *resident = Resident::default();
+            }
+        }
+        if let Ok(mut speculation) = self.speculation.lock() {
+            if speculation
+                .latest
+                .as_ref()
+                .is_some_and(|(spec, _)| spec.plugin_id == plugin_id)
+            {
+                speculation.latest = None;
+            }
+        }
+        if let Ok(mut pending) = self.pending_release.lock() {
+            pending.insert(plugin_id.to_owned());
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        match self.try_take_pending_process_if_idle(Some(plugin_id)) {
+            Some(process) => {
+                terminate_process_sync(process);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn reclaim_pending_after_idle(&self) {
+        let has_pending = self
+            .pending_release
+            .lock()
+            .ok()
+            .is_some_and(|pending| !pending.is_empty());
+        if !has_pending {
+            return;
+        }
+        match self.try_take_pending_process_if_idle(None) {
+            Some(Some(mut process)) => {
+                let _ = process.child.start_kill();
+                crate::async_rt::spawn(async move {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(3), process.child.wait()).await;
+                });
+            }
+            Some(None) => {}
+            None => {
+                if self.arbiter.active_dictation.load(Ordering::SeqCst) == 0
+                    && std::ptr::eq(self, runtime())
+                {
+                    crate::async_rt::spawn(reclaim_pending_when_idle_async());
+                }
+            }
+        }
+    }
+}
+
+async fn reclaim_pending_when_idle_async() {
+    let rt = runtime();
+    let has_pending = rt
+        .pending_release
+        .lock()
+        .ok()
+        .is_some_and(|pending| !pending.is_empty());
+    if !has_pending || rt.arbiter.active_dictation.load(Ordering::SeqCst) > 0 {
+        return;
+    }
+    let mut slot = rt.process.lock().await;
+    if rt.arbiter.active_dictation.load(Ordering::SeqCst) > 0 {
+        return;
+    }
+    let process = if let Ok(mut pending) = rt.pending_release.lock() {
+        let should_take = slot
+            .as_ref()
+            .is_some_and(|process| pending.contains(&process.plugin_id));
+        if should_take {
+            pending.clear();
+            slot.take()
+        } else {
+            let loaded_id = slot.as_ref().map(|process| process.plugin_id.as_str());
+            pending.retain(|id| loaded_id == Some(id.as_str()));
+            None
+        }
+    } else {
+        None
+    };
+    drop(slot);
+    if let Some(mut process) = process {
+        rt.vram_demoted.store(false, Ordering::Release);
+        let _ = process.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(3), process.child.wait()).await;
+    }
+}
+
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| Runtime {
-        process: tokio::sync::Mutex::new(None),
-        ime_process: tokio::sync::Mutex::new(None),
-        memo: Mutex::new(None),
-        speculation: Mutex::new(Speculation::default()),
-        next_id: AtomicU64::new(1),
-        last_used: Mutex::new(Instant::now()),
-        resident: Mutex::default(),
-        arbiter: PriorityArbiter::default(),
-        ime_arbiter: PriorityArbiter::default(),
-        asr_gpu: Mutex::default(),
-        metrics: Mutex::default(),
-        vram_demoted: AtomicBool::new(false),
-    })
+    RUNTIME.get_or_init(Runtime::new)
 }
 
 fn model_path(spec: &LocalModelSpec) -> Result<PathBuf, String> {
@@ -1432,6 +1606,7 @@ async fn release_when_idle() {
         }
         // 丢掉句柄即结束进程，显存随之释放；同样在锁内清零标志并解除 Drop 守卫，保证与 ensure_loaded 原子交接。
         *process = None;
+        runtime().clear_pending_release(None);
         IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
         guard.disarm();
         return;
@@ -1594,9 +1769,7 @@ async fn run_task(
     source: &str,
     max_tokens: usize,
 ) -> Result<String, String> {
-    let _dictation_guard = runtime()
-        .arbiter
-        .enter_dictation(TaskPriority::DictationFinal);
+    let _dictation_guard = runtime().enter_dictation(TaskPriority::DictationFinal);
     if let Ok(mut speculation) = runtime().speculation.lock() {
         speculation.latest = None;
     }
@@ -1634,9 +1807,7 @@ async fn run_task(
 /// 整理一段听写原文。输入带意图时，结果里是模型判断的意图。
 /// 对超出本地模型舒适区长度的纯听写，自动按句界与话题分块并经 `<screen>` 滚动传入前文尾段，防止长文吞句。
 pub async fn polish(spec: &LocalModelSpec, input: &PolishInput) -> Result<Polished, String> {
-    let _dictation_guard = runtime()
-        .arbiter
-        .enter_dictation(TaskPriority::DictationFinal);
+    let _dictation_guard = runtime().enter_dictation(TaskPriority::DictationFinal);
     // 正式请求到了，排队等着的预先整理不用再跑；正在跑的那次，推理进程收到这条命令就会停下。
     if let Ok(mut speculation) = runtime().speculation.lock() {
         speculation.latest = None;
@@ -1735,6 +1906,7 @@ pub fn set_resident_with_notifier(
     let Some(spec) = spec else {
         return;
     };
+    runtime().clear_pending_release(Some(&spec.plugin_id));
     crate::async_rt::spawn(async move {
         let error = ensure_loaded(&spec).await.err();
         let still_wanted = if let Ok(mut resident) = runtime().resident.lock() {
@@ -1749,8 +1921,8 @@ pub fn set_resident_with_notifier(
             false
         };
         if !still_wanted {
-            // 后台加载期间已被取消常驻、让出或停用：立即释放刚加载的进程，防止残留占显存。
-            let _ = release_if_idle(&spec.plugin_id);
+            // 后台加载期间已被取消常驻、让出或停用：立即释放或待在途推理结束后回收，防止残留占显存。
+            let _ = request_release_when_idle(&spec.plugin_id);
         }
         if let Some(notify) = on_change {
             notify();
@@ -1821,11 +1993,7 @@ pub fn is_busy() -> bool {
 
 /// 检查指定插件的本地整理模型当前是否实际驻留在子进程中（包括自动待命与 LINGER 态）。
 pub fn has_loaded_plugin(plugin_id: &str) -> bool {
-    runtime().process.try_lock().is_ok_and(|mut slot| {
-        slot.as_mut().is_some_and(|process| {
-            process.plugin_id == plugin_id && matches!(process.child.try_wait(), Ok(None))
-        })
-    })
+    runtime().has_loaded_plugin(plugin_id)
 }
 
 /// 消费一次推理期触发的 WDDM 显存换出加急标志（非阻塞），避免持续打穿 30 秒探针节流。
@@ -1948,11 +2116,18 @@ pub fn release_if_idle(plugin_id: &str) -> bool {
         }
         Err(_) => return false,
     };
+    runtime().clear_pending_release(Some(plugin_id));
     if process.is_some() {
         runtime().vram_demoted.store(false, Ordering::Release);
     }
     terminate_process_sync(process);
     true
+}
+
+/// 取消常驻或用户点击「立即释放」时调用：当前无在途推理与加载时立即结束子进程；
+/// 若当前有推理或加载在进行，仅清除常驻意图并标记待回收，待活跃推理结束归零后自动回收，绝不强杀在途任务。
+pub fn request_release_when_idle(plugin_id: &str) -> bool {
+    runtime().request_release_when_idle(plugin_id)
 }
 
 /// 仅在当前无活跃听写/整理推理且未在加载中时释放非目标的本地润色子进程（不触碰独立输入法模型）。
@@ -1984,6 +2159,9 @@ pub fn release_polish_if_idle(keep_plugin_id: Option<&str>) -> bool {
         }
         Err(_) => return false,
     };
+    if let Ok(mut pending) = runtime().pending_release.lock() {
+        pending.retain(|id| keep_plugin_id == Some(id.as_str()));
+    }
     if process.is_some() {
         runtime().vram_demoted.store(false, Ordering::Release);
     }
@@ -1998,7 +2176,9 @@ pub async fn prewarm(spec: &LocalModelSpec) -> Result<(), String> {
     }
     #[cfg(not(sayit_sdk_host))]
     super::local_asr::opening::settled().await;
-    ensure_loaded(spec).await.map(drop)
+    ensure_loaded(spec).await?;
+    runtime().reclaim_pending_after_idle();
+    Ok(())
 }
 
 /// 边说边整理已经识别出的文字，松手时上一版结果可以直接当草稿，只需补算最后一段。
@@ -2029,9 +2209,7 @@ pub fn speculate(spec: LocalModelSpec, input: PolishInput) {
                 next
             });
             let Some((spec, input)) = next else { break };
-            let _dictation_guard = runtime()
-                .arbiter
-                .enter_dictation(TaskPriority::DictationSpeculative);
+            let _dictation_guard = runtime().enter_dictation(TaskPriority::DictationSpeculative);
             let loaded = ensure_loaded(&spec).await;
             if !loaded.as_ref().is_ok_and(|(_, on_gpu)| *on_gpu) {
                 if let Ok(mut speculation) = runtime().speculation.lock() {
@@ -2107,6 +2285,7 @@ pub fn release(plugin_id: Option<&str>) {
             *resident = Resident::default();
         }
     }
+    runtime().clear_pending_release(plugin_id);
     if plugin_id.is_none() {
         release_ime_model();
     }
@@ -2133,6 +2312,84 @@ pub fn release(plugin_id: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spawn_dummy_process(plugin_id: &str) -> Process {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        };
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn dummy child process");
+        let (commands, _rx) = mpsc::unbounded_channel();
+        Process {
+            child,
+            plugin_id: plugin_id.to_owned(),
+            model: PathBuf::from("dummy.gguf"),
+            on_gpu: true,
+            link: Link {
+                commands,
+                replies: Arc::default(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn request_release_when_idle_defers_during_inference_and_reclaims_on_guard_drop() {
+        let rt = Runtime::new();
+        let id = "official.llama-polish-4b";
+
+        // 1. 存在在途推理时，取消常驻并请求立即释放不得强杀子进程，仅清除常驻意图并登记待回收。
+        *rt.process.lock().await = Some(spawn_dummy_process(id));
+        rt.resident.lock().unwrap().plugin_id = Some(id.into());
+        let g1 = rt.enter_dictation(TaskPriority::DictationFinal);
+        let g2 = rt.enter_dictation(TaskPriority::DictationSpeculative);
+
+        assert!(!rt.request_release_when_idle(id));
+        assert!(rt.resident.lock().unwrap().plugin_id.is_none());
+        assert!(rt.has_loaded_plugin(id));
+        assert!(rt.pending_release.lock().unwrap().contains(id));
+
+        // 仍有其他活跃推理时继续保持存活。
+        drop(g1);
+        assert!(rt.has_loaded_plugin(id));
+
+        // 最后一个推理守卫释放后立即自动回收进程并清空待回收标记。
+        drop(g2);
+        assert!(!rt.has_loaded_plugin(id));
+        assert!(rt.process.lock().await.is_none());
+        assert!(rt.pending_release.lock().unwrap().is_empty());
+
+        // 2. 空闲时调用应立即同步释放进程。
+        *rt.process.lock().await = Some(spawn_dummy_process(id));
+        assert!(rt.request_release_when_idle(id));
+        assert!(rt.process.lock().await.is_none());
+        assert!(rt.pending_release.lock().unwrap().is_empty());
+
+        // 3. 在途推理期间重新恢复常驻（清掉 pending_release）后，推理结束不得误杀。
+        *rt.process.lock().await = Some(spawn_dummy_process(id));
+        let g3 = rt.enter_dictation(TaskPriority::DictationFinal);
+        assert!(!rt.request_release_when_idle(id));
+        rt.clear_pending_release(Some(id));
+        drop(g3);
+        assert!(rt.has_loaded_plugin(id));
+        assert!(rt.request_release_when_idle(id));
+        assert!(rt.process.lock().await.is_none());
+    }
 
     #[test]
     fn release_polish_if_idle_clears_mismatched_resident_and_keeps_target() {

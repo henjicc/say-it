@@ -509,7 +509,7 @@ fn default_private_root() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        return std::env::var_os("APPDATA")
+        return std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -518,7 +518,7 @@ fn default_private_root() -> Option<PathBuf> {
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
                     .filter(|p| p.is_absolute())
-                    .map(|home| home.join("AppData").join("Roaming"))
+                    .map(|home| home.join("AppData").join("Local"))
             })
             .map(|base| base.join(crate::identity::PRODUCT_ID));
     }
@@ -1506,7 +1506,7 @@ impl Preferences {
                 #[cfg(not(target_os = "macos"))]
                 self.ocr_model.clear();
                 self.selection.routes.clear();
-                let apple_ok = self.apple_speech_enabled();
+                let apple_ok = self.apple_speech_enabled_for_routing();
                 self.selection.online_asr.retain(|usage, id| {
                     apple_ok
                         && matches!(usage, Recognition::Dictation | Recognition::Captions)
@@ -1703,11 +1703,18 @@ impl Preferences {
     }
 
     pub(crate) fn apple_speech_enabled(&self) -> bool {
-        if !crate::engine::cloud::apple_speech_runtime_available() {
+        if !crate::engine::cloud::apple_speech_available() {
             return false;
         }
-        crate::engine::cloud::models()
-            .find(|m| m.id == crate::engine::cloud::APPLE_SPEECH_MODEL_ID)
+        crate::engine::cloud::registry::model_info(crate::engine::cloud::APPLE_SPEECH_MODEL_ID)
+            .is_none_or(|m| self.visible_asr(m))
+    }
+
+    pub(crate) fn apple_speech_enabled_for_routing(&self) -> bool {
+        if !crate::engine::cloud::apple_speech_available_for_routing() {
+            return false;
+        }
+        crate::engine::cloud::registry::model_info(crate::engine::cloud::APPLE_SPEECH_MODEL_ID)
             .is_none_or(|m| self.visible_asr(m))
     }
 
