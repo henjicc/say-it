@@ -1908,10 +1908,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             | Picker::Microphone
             | Picker::Interpret(Field::Input | Field::Output | Field::Monitor) => {
                 let dev_kind = DeviceListKind::from_picker(kind).expect("device picker");
-                let input = kind == Picker::Interpret(Field::Input);
-                let output = matches!(kind, Picker::Interpret(Field::Monitor | Field::Output));
                 #[cfg(windows)]
                 if s.preview {
+                    let input = kind == Picker::Interpret(Field::Input);
+                    let output = matches!(kind, Picker::Interpret(Field::Monitor | Field::Output));
                     let mut list = screenshot::devices()
                         .into_iter()
                         .map(engine::Device::Input)

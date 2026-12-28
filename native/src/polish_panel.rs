@@ -115,12 +115,11 @@ impl Manager {
                 } else {
                     format!("回收站 ({deleted})")
                 };
-                segments(
+                fitted_segments(
                     &[&format!("模板 ({n})"), &label],
                     move || self.trash.get() as usize,
                     move |i| self.trash.set(i == 1),
                 )
-                .w(px(if deleted == 0 { 148. } else { 176. }))
             }))
             .child(view().flex_1())
             .child(when(
@@ -154,7 +153,11 @@ impl Manager {
         let moving = move || self.dragging.get().is_some_and(|(from, _)| from == i);
         action(&label, move || self.select(i))
             .element_ref(&self.rows.get()[i])
-            .tooltip(tip("拖动左侧手柄或按 Alt + ↑ / ↓ 调整顺序"))
+            .tooltip(tip(if cfg!(target_os = "macos") {
+                "拖动左侧手柄或按 ⌥ + ↑ / ↓ 调整顺序"
+            } else {
+                "拖动左侧手柄或按 Alt + ↑ / ↓ 调整顺序"
+            }))
             .on_key_down(move |e: &KeyEvent| {
                 if !e.modifiers.alt {
                     return;
@@ -235,7 +238,7 @@ impl Manager {
             .when(active, |v| {
                 v.child(
                     view()
-                        .rounded(px(5.))
+                        .rounded(px(4.))
                         .px(px(6.))
                         .py(px(3.))
                         .bg(move || -> AdaptiveColor {
@@ -486,7 +489,11 @@ impl Manager {
                                 .items_start()
                                 .gap(px(2.))
                                 .bg(move || -> AdaptiveColor {
-                                    rgb(if is_sel() { t.soft } else { t.bg }).into()
+                                    if is_sel() {
+                                        rgb(t.soft).into()
+                                    } else {
+                                        t.canvas_bg().into()
+                                    }
                                 })
                                 .child(
                                     line(entry.template.label(), 13., t.fg)

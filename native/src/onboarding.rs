@@ -751,7 +751,7 @@ fn card() -> View {
         .border_1()
         .border_color(rgb(t.line))
         .bg(t.surface_bg())
-        .rounded(px(9.))
+        .rounded(px(8.))
         .p(px(16.))
 }
 
@@ -788,7 +788,7 @@ fn choice(
     cell(s)
         .p(px(18.))
         .gap(px(10.))
-        .rounded(px(9.))
+        .rounded(px(8.))
         .border_1()
         .border_color(move || rgb(if selected.get() { t.accent } else { t.line }))
         .bg(move || {
@@ -1185,7 +1185,7 @@ impl Guide {
                                                 .rounded(px(6.))
                                                 .border_1()
                                                 .border_color(rgb(t.line))
-                                                .bg(rgb(t.bg))
+                                                .bg(t.canvas_bg())
                                                 .px(px(9.))
                                                 .child(glyph(FOLDER_ICON, t.subtle, 14.))
                                                 .child(dynamic(move || {
@@ -2090,7 +2090,11 @@ impl Guide {
                     .items_center()
                     .child(
                         line(
-                            "本地模型默认采用智能按需：显存与内存充裕时自动待命以秒出字，玩游戏或其他软件需要资源时自动释放。",
+                            if rec.unified_memory {
+                                "本地模型默认采用智能按需：统一内存充裕时自动待命以秒出字，其他软件需要内存时自动释放。"
+                            } else {
+                                "本地模型默认采用智能按需：显存与内存充裕时自动待命以秒出字，玩游戏或其他软件需要资源时自动释放。"
+                            },
                             12.,
                             t.subtle,
                         )
@@ -2502,7 +2506,11 @@ impl Guide {
                             .items_center()
                             .child(
                                 line(
-                                    "本地模型默认采用智能按需：显存与内存充裕时自动待命以秒出字，玩游戏或其他软件需要资源时自动释放。",
+                                    if rec.unified_memory {
+                                        "本地模型默认采用智能按需：统一内存充裕时自动待命以秒出字，其他软件需要内存时自动释放。"
+                                    } else {
+                                        "本地模型默认采用智能按需：显存与内存充裕时自动待命以秒出字，玩游戏或其他软件需要资源时自动释放。"
+                                    },
                                     12.,
                                     t.subtle,
                                 )
@@ -3006,7 +3014,7 @@ impl Guide {
                                     .rounded(px(6.))
                                     .border_1()
                                     .border_color(rgb(t.accent))
-                                    .bg(rgb(t.bg))
+                                    .bg(t.canvas_bg())
                                     .px(px(8.))
                                     .child(line("继续追问…", 11., t.faint))
                                     .child(line("↑", 10., t.muted)),
@@ -3476,7 +3484,7 @@ impl Guide {
                                         })
                                         .h(px(28.))
                                         .px(px(10.))
-                                        .rounded(px(5.))
+                                        .rounded(px(6.))
                                         .border_1()
                                         .border_color(move || {
                                             rgb(if active.get() {
@@ -4681,7 +4689,9 @@ pub fn show(s: Studio) -> AnyElement {
                             let _ = mac_input_ok.try_set(now_in);
                             if (!prev_ax && now_ax) || (!prev_in && now_in) {
                                 crate::shortcuts::refresh_macos_after_permission();
-                                let _ = s.recheck.try_update(|n| *n = n.wrapping_add(1));
+                                if let Some(n) = s.recheck.try_get() {
+                                    let _ = s.recheck.try_set(n.wrapping_add(1));
+                                }
                             }
                         }
                     });
@@ -4786,7 +4796,7 @@ pub fn show(s: Studio) -> AnyElement {
                         .items_center()
                         .gap(px(10.))
                         .when(cfg!(target_os = "macos"), |hdr| {
-                            hdr.h(px(40.)).pl(px(86.)).pr(px(20.)).window_drag(true)
+                            hdr.h(px(42.)).pl(px(86.)).pr(px(20.)).window_drag(true)
                         })
                         .when(!cfg!(target_os = "macos"), |hdr| {
                             hdr.min_h(px(36.)).pt(px(6.)).px(px(24.))

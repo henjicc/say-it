@@ -235,7 +235,8 @@ fn build_macos_native_bridge() {
 /// sherpa-onnx-sys 与 transcribe-cpp（都是直接依赖且声明了 `links`，构建脚本先于本脚本运行）各自产出
 /// 共享运行库：前者复制到当前 profile 的输出目录，后者经 `DEP_TRANSCRIBE_CPP_RUNTIME_DIR` 给出所在目录
 /// （只有 Windows 以共享库加运行时后端模块的形态构建，macOS 静态链接，没有这个变量）。这里按 profile
-/// 隔离集中放到 `native/target/<profile>/runtime-libs/`，供打包与本地测试脚本分别读取。
+/// 隔离集中放到 `<profile_dir>/runtime-libs/`（与清单目录不同时同步一份到
+/// `native/target/<profile>/runtime-libs/`），供打包与本地测试脚本分别读取。
 fn distribute_runtime_libs() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let sherpa_names: &[&str] = match target_os.as_str() {
@@ -324,11 +325,18 @@ fn distribute_runtime_libs() {
         .iter()
         .map(|path| path.file_name().expect("运行库路径缺少文件名"))
         .collect();
-    // 按 profile 隔离写到 native/target/<profile>/runtime-libs，防止 debug 测试覆盖 release 产物。
-    let stage_dir = manifest_profile_dir.join("runtime-libs");
-    fs::create_dir_all(&stage_dir)
+    // 按 profile 隔离写到真实 profile 输出目录（兼容 CARGO_TARGET_DIR 与 --target）；
+    // 与清单 target/<profile> 不同时额外同步一份，保持打包与本地测试查找兼容。
+    sync_runtime_libs_dir(&profile_dir.join("runtime-libs"), &sources, &names);
+    if manifest_profile_dir != profile_dir {
+        sync_runtime_libs_dir(&manifest_profile_dir.join("runtime-libs"), &sources, &names);
+    }
+}
+
+fn sync_runtime_libs_dir(stage_dir: &Path, sources: &[PathBuf], names: &[&OsStr]) {
+    fs::create_dir_all(stage_dir)
         .unwrap_or_else(|error| panic!("无法创建 {}：{error}", stage_dir.display()));
-    for entry in fs::read_dir(&stage_dir)
+    for entry in fs::read_dir(stage_dir)
         .unwrap_or_else(|error| panic!("无法读取 {}：{error}", stage_dir.display()))
         .flatten()
     {
@@ -337,7 +345,7 @@ fn distribute_runtime_libs() {
                 .unwrap_or_else(|error| panic!("无法删除 {}：{error}", entry.path().display()));
         }
     }
-    for (source, name) in sources.iter().zip(&names) {
+    for (source, name) in sources.iter().zip(names) {
         if !source.is_file() {
             panic!("缺少运行库 {}，无法准备打包", source.display());
         }

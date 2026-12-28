@@ -16,46 +16,49 @@ const HINTS: [&str; 4] = [
 ];
 const DOWNLOAD: &str = "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5";
 
-fn describe(pack: Pack) -> (usize, &'static str) {
+fn pack_category(pack: Pack) -> usize {
     match pack {
-        Pack::Speech(SpeechModel::Cohere) => (
-            0,
-            "高精度 14 语种本地识别，自带标点、听写自动去口水词，支持逐字时间和文稿对齐，不支持热词。",
-        ),
-        Pack::Speech(SpeechModel::Qwen17) => (
-            0,
-            "自带标点，支持热词和上下文，仅提供分段时间，可按句对齐。",
-        ),
-        Pack::Speech(SpeechModel::CohereNano) => (
-            0,
-            "轻量 14 语种本地识别，纯处理器也流畅，自带标点、去口水词与逐字时间，支持字幕与文稿对齐。",
-        ),
-        Pack::Speech(SpeechModel::Qwen06) => (
-            0,
-            "1.7B 的轻量版，显存小也能跑，支持热词和上下文，仅提供分段时间，可按句对齐。",
-        ),
-        Pack::Speech(SpeechModel::FunAsr) => (
-            0,
-            "没有显卡时的首选，速度快，带逐字时间、能生成字幕，不带标点。",
-        ),
-        Pack::Speech(SpeechModel::SenseVoice) => (
-            0,
-            "多语种识别，还能听粤语、日语和韩语，带逐字时间、能生成字幕，不带标点。",
-        ),
-        Pack::Speech(SpeechModel::Paraformer) => (0, "边说边出字，适合实时字幕，准确率较低。"),
-        Pack::Text(Polish::Light) => (
-            1,
-            "轻量本地听写整理，去口误、补标点、自动分段并保留疑问句，速度极快。",
-        ),
-        Pack::Text(Polish::Balanced) => (
-            1,
-            "均衡高精度本地听写整理，去口误、同音纠错与长段重组更稳。",
-        ),
-        Pack::Text(Polish::Large) => (
-            1,
-            "旗舰级本地听写整理，复杂口误改口、语境纠错与长段忠实度最高。",
-        ),
-        Pack::Punctuation => (2, "给不带标点的识别结果自动补标点。"),
+        Pack::Speech(_) => 0,
+        Pack::Text(_) => 1,
+        Pack::Punctuation => 2,
+    }
+}
+
+fn describe(pack: Pack, unified_memory: bool) -> &'static str {
+    match pack {
+        Pack::Speech(SpeechModel::Cohere) => {
+            "高精度 14 语种本地识别，自带标点、听写自动去口水词，支持逐字时间和文稿对齐，不支持热词。"
+        }
+        Pack::Speech(SpeechModel::Qwen17) => {
+            "自带标点，支持热词和上下文，仅提供分段时间，可按句对齐。"
+        }
+        Pack::Speech(SpeechModel::CohereNano) => {
+            "轻量 14 语种本地识别，纯处理器也流畅，自带标点、去口水词与逐字时间，支持字幕与文稿对齐。"
+        }
+        Pack::Speech(SpeechModel::Qwen06) => {
+            if unified_memory {
+                "1.7B 的轻量版，内存小也能跑，支持热词和上下文，仅提供分段时间，可按句对齐。"
+            } else {
+                "1.7B 的轻量版，显存小也能跑，支持热词和上下文，仅提供分段时间，可按句对齐。"
+            }
+        }
+        Pack::Speech(SpeechModel::FunAsr) => {
+            "没有显卡时的首选，速度快，带逐字时间、能生成字幕，不带标点。"
+        }
+        Pack::Speech(SpeechModel::SenseVoice) => {
+            "多语种识别，还能听粤语、日语和韩语，带逐字时间、能生成字幕，不带标点。"
+        }
+        Pack::Speech(SpeechModel::Paraformer) => "边说边出字，适合实时字幕，准确率较低。",
+        Pack::Text(Polish::Light) => {
+            "轻量本地听写整理，去口误、补标点、自动分段并保留疑问句，速度极快。"
+        }
+        Pack::Text(Polish::Balanced) => {
+            "均衡高精度本地听写整理，去口误、同音纠错与长段重组更稳。"
+        }
+        Pack::Text(Polish::Large) => {
+            "旗舰级本地听写整理，复杂口误改口、语境纠错与长段忠实度最高。"
+        }
+        Pack::Punctuation => "给不带标点的识别结果自动补标点。",
     }
 }
 pub(crate) fn bytes(n: u64) -> String {
@@ -93,6 +96,7 @@ enum UnpinModal {
 fn mode_control(
     s: Studio,
     pack: Pack,
+    unified_memory: bool,
     unpin_modal: Signal<Option<UnpinModal>>,
 ) -> View {
     let selected = computed(move || s.prefs.with(|p| pack.mode(p)));
@@ -106,12 +110,19 @@ fn mode_control(
     };
     let pinned_hint = if pack == Pack::Punctuation {
         "始终常驻：标点模型一直留在内存中，不因其他程序吃紧而主动释放。"
+    } else if unified_memory {
+        "始终常驻：模型一直留在统一内存中，不因其他程序吃紧而主动释放。"
     } else {
         "始终常驻：模型一直留在显存/内存中，不因其他程序吃紧而主动释放。"
     };
+    let on_demand_hint = if unified_memory {
+        "智能按需：统一内存充裕时后台自动待命以秒出字；其他软件内存吃紧时自动释放让路，空闲后自动恢复。"
+    } else {
+        "智能按需：显存与内存充裕时后台自动待命以秒出字；玩游戏或其他软件吃紧时自动释放让路，空闲后自动恢复。"
+    };
     let hints = [
         "停用该模型，不出现在可用模型列表中",
-        "智能按需：显存与内存充裕时后台自动待命以秒出字；玩游戏或其他软件吃紧时自动释放让路，空闲后自动恢复。",
+        on_demand_hint,
         pinned_hint,
     ];
     let modes = model_modes(
@@ -153,7 +164,7 @@ fn format_gb(mb: u64) -> String {
     }
 }
 
-fn status_line(s: Studio, pack: Pack) -> View {
+fn status_line(s: Studio, pack: Pack, unified_memory: bool) -> View {
     use residency::Status::*;
     let mode = s.prefs.with(|p| pack.mode(p));
     let status = s.residency.with(|items| {
@@ -175,11 +186,21 @@ fn status_line(s: Studio, pack: Pack) -> View {
         ),
         (LocalModelMode::Pinned, None) => ("没有功能在用这个模型，暂不加载".into(), muted),
         (LocalModelMode::OnDemand, Some(Ready)) => (
-            "已自动待命，其他软件显存吃紧时会自动释放".into(),
+            if unified_memory {
+                "已自动待命，其他软件内存吃紧时会自动释放"
+            } else {
+                "已自动待命，其他软件显存吃紧时会自动释放"
+            }
+            .into(),
             muted,
         ),
         (LocalModelMode::OnDemand, Some(Yielded)) => (
-            "已为其他应用暂让显存，空闲后将自动恢复".into(),
+            if unified_memory {
+                "已为其他应用暂让内存，空闲后将自动恢复"
+            } else {
+                "已为其他应用暂让显存，空闲后将自动恢复"
+            }
+            .into(),
             warn_color(),
         ),
         _ => return view(),
@@ -299,16 +320,24 @@ fn item_with_modals(
                                     },
                                 )),
                         )
-                        .when(!compact, |v| v.child(line(describe(pack).1, 12., t.muted)))
+                        .when(!compact, |v| {
+                            v.child(line(describe(pack, plan.unified_memory), 12., t.muted))
+                        })
                         .when_some(plan.insufficient(pack), |v, gb| {
                             let text = if plan.unified_memory {
-                                if matches!(pack, Pack::Text(_)) {
-                                    format!(
-                                        "这台 Mac 的内存偏小，显卡最多可用 {}，建议至少 {gb} GB",
-                                        format_gb(plan.gpu_mb)
-                                    )
+                                if cfg!(target_os = "macos") {
+                                    if matches!(pack, Pack::Text(_)) {
+                                        format!(
+                                            "这台 Mac 的内存偏小，显卡最多可用 {}，建议至少 {gb} GB",
+                                            format_gb(plan.gpu_mb)
+                                        )
+                                    } else {
+                                        "这台 Mac 的内存偏小，能用，但可能比较慢".to_owned()
+                                    }
+                                } else if matches!(pack, Pack::Text(_)) {
+                                    format!("这台电脑的统一内存不够，建议至少 {gb} GB 统一内存")
                                 } else {
-                                    "这台 Mac 的内存偏小，能用，但可能比较慢".to_owned()
+                                    "这台电脑的统一内存偏小，能用，但可能比较慢".to_owned()
                                 }
                             } else if matches!(pack, Pack::Text(_)) {
                                 format!("这台电脑的显卡不够，建议至少 {gb} GB 显存")
@@ -383,7 +412,7 @@ fn item_with_modals(
                             .child(if missing {
                                 view().child(line("缺少整理引擎", 12., t.err))
                             } else {
-                                mode_control(s, pack, unpin_modal)
+                                mode_control(s, pack, plan.unified_memory, unpin_modal)
                             })
                             .child(
                                 crate::widgets::danger_icon_button(
@@ -428,7 +457,11 @@ fn item_with_modals(
                     }
                     if external_manifest {
                         return view().child(line(
-                            "正式版模型未完整安装，请在正式版更新",
+                            if crate::identity::IS_BETA {
+                                "正式版模型未完整安装，请在正式版更新"
+                            } else {
+                                "外部模型目录中的该模型未完整安装，请检查或重新下载"
+                            },
                             12.,
                             t.muted,
                         ));
@@ -457,7 +490,7 @@ fn item_with_modals(
         )
         .child(dynamic(move || {
             if status.get() == Model::Current {
-                status_line(s, pack)
+                status_line(s, pack, plan.unified_memory)
             } else {
                 view()
             }
@@ -553,6 +586,7 @@ fn extra_mode_control(
     s: Studio,
     id: String,
     name: String,
+    unified_memory: bool,
     unpin_modal: Signal<Option<UnpinModal>>,
 ) -> View {
     let id_read = stored(id.clone());
@@ -579,8 +613,16 @@ fn extra_mode_control(
     };
     let hints = [
         "停用该模型，不出现在可用模型列表中",
-        "智能按需：显存与内存充裕时后台自动待命以秒出字；玩游戏或其他软件吃紧时自动释放让路，空闲后自动恢复。",
-        "始终常驻：模型一直留在显存/内存中，不因其他程序吃紧而主动释放。",
+        if unified_memory {
+            "智能按需：统一内存充裕时后台自动待命以秒出字；其他软件内存吃紧时自动释放让路，空闲后自动恢复。"
+        } else {
+            "智能按需：显存与内存充裕时后台自动待命以秒出字；玩游戏或其他软件吃紧时自动释放让路，空闲后自动恢复。"
+        },
+        if unified_memory {
+            "始终常驻：模型一直留在统一内存中，不因其他程序吃紧而主动释放。"
+        } else {
+            "始终常驻：模型一直留在显存/内存中，不因其他程序吃紧而主动释放。"
+        },
     ];
     let modes = model_modes(
         hints,
@@ -611,6 +653,7 @@ fn extra_mode_control(
 fn extra_item(
     s: Studio,
     upd: crate::packs::OnlineModelUpdate,
+    unified_memory: bool,
     uninstall_modal: Signal<Option<UninstallModal>>,
     unpin_modal: Signal<Option<UnpinModal>>,
     uninstalling: Signal<bool>,
@@ -766,6 +809,7 @@ fn extra_item(
                                 s,
                                 id_act.clone(),
                                 extra_name.clone(),
+                                unified_memory,
                                 unpin_modal,
                             ))
                             .child(
@@ -837,9 +881,15 @@ fn extra_item(
                 Some(residency::Status::Loading) => {
                     view().child(line("正在预热加载模型…", 12., t.accent))
                 }
-                Some(residency::Status::Yielded) => {
-                    view().child(line("显存紧张，已暂让显存", 12., t.muted))
-                }
+                Some(residency::Status::Yielded) => view().child(line(
+                    if unified_memory {
+                        "内存紧张，已暂让内存"
+                    } else {
+                        "显存紧张，已暂让显存"
+                    },
+                    12.,
+                    t.muted,
+                )),
                 Some(residency::Status::Failed) => {
                     let reason = residency::failure_reason_id(&id_status)
                         .unwrap_or_else(|| "模型加载失败".into());
@@ -911,6 +961,7 @@ fn extra_item(
 
 fn model_modals_overlay(
     s: Studio,
+    plan_sig: Signal<residency::Recommendation>,
     uninstall_modal: Signal<Option<UninstallModal>>,
     unpin_modal: Signal<Option<UnpinModal>>,
     uninstalling: Signal<bool>,
@@ -939,11 +990,18 @@ fn model_modals_overlay(
                     uninstall_modal.set(None);
                 }
             };
+            let unified_memory = plan_sig.get_untracked().unified_memory;
             let (prompt, on_confirm): (String, std::rc::Rc<dyn Fn()>) = match target {
                 UninstallModal::Builtin(pack, name) => (
-                    format!(
-                        "确认卸载“{name}”吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。"
-                    ),
+                    if unified_memory {
+                        format!(
+                            "确认卸载“{name}”吗？卸载后会立即释放统一内存并删除本地模型文件，下次使用需重新下载。"
+                        )
+                    } else {
+                        format!(
+                            "确认卸载“{name}”吗？卸载后会立即释放内存/显存并删除本地模型文件，下次使用需重新下载。"
+                        )
+                    },
                     std::rc::Rc::new(move || {
                         if uninstalling.get_untracked() {
                             return;
@@ -1235,9 +1293,16 @@ fn model_modals_overlay(
             };
             let off = next == LocalModelMode::Off;
             let title = if off { "停用并取消常驻" } else { "取消常驻" };
-            let prompt = format!(
-                "要立即释放“{name}”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。"
-            );
+            let unified_memory = plan_sig.get_untracked().unified_memory;
+            let prompt = if unified_memory {
+                format!(
+                    "要立即释放“{name}”占用的统一内存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。"
+                )
+            } else {
+                format!(
+                    "要立即释放“{name}”占用的内存和显存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。"
+                )
+            };
             let a1 = apply_fn.clone();
             let a2 = apply_fn;
             let prev_focus = capture_focus_origin();
@@ -1436,7 +1501,7 @@ pub fn list(s: Studio, pro: bool) -> View {
             }
         });
     }
-    let modals = model_modals_overlay(s, uninstall_modal, unpin_modal, uninstalling);
+    let modals = model_modals_overlay(s, plan_sig, uninstall_modal, unpin_modal, uninstalling);
     if !pro {
         let initial_plan = plan_sig.get_untracked();
         return view()
@@ -1451,7 +1516,7 @@ pub fn list(s: Studio, pro: bool) -> View {
                 let mut rec_body = view().child(group("为这台电脑推荐").pt(px(0.)));
                 for pack in plan.picks.into_iter().flatten() {
                     rec_body = rec_body
-                        .child(line(TYPES[describe(pack).0], 12., t.muted).mt(px(4.)))
+                        .child(line(TYPES[pack_category(pack)], 12., t.muted).mt(px(4.)))
                         .child(item_with_modals(
                             s,
                             pack,
@@ -1531,7 +1596,7 @@ pub fn list(s: Studio, pro: bool) -> View {
                                         .children(
                                             Pack::ALL
                                                 .into_iter()
-                                                .filter(|p| describe(*p).0 == i)
+                                                .filter(|p| pack_category(*p) == i)
                                                 .map(|p| {
                                                     item_with_modals(
                                                         s,
@@ -1545,7 +1610,14 @@ pub fn list(s: Studio, pro: bool) -> View {
                                                 }),
                                         )
                                         .children(extras.into_iter().map(|u| {
-                                            extra_item(s, u, uninstall_modal, unpin_modal, uninstalling)
+                                            extra_item(
+                                                s,
+                                                u,
+                                                plan.unified_memory,
+                                                uninstall_modal,
+                                                unpin_modal,
+                                                uninstalling,
+                                            )
                                         })),
                                     0.,
                                 )
@@ -1569,7 +1641,7 @@ pub fn list(s: Studio, pro: bool) -> View {
     let initial = s
         .downloads
         .first_active()
-        .map_or(initial, |p| describe(p.pack).0);
+        .map_or(initial, |p| pack_category(p.pack));
     let kind = signal(initial);
     let filter = signal(0usize);
     let previous_filter = stored(None);
@@ -1592,24 +1664,21 @@ pub fn list(s: Studio, pro: bool) -> View {
                 kind.set(0);
             }
             let tabs: &[&str] = if show_other { &TYPES } else { &TYPES[..3] };
-            view()
-                .w(px(if show_other { 296. } else { 246. }))
-                .max_w(relative(1.))
-                .child(segments(
-                    tabs,
-                    move || kind.get().min(tabs.len() - 1),
-                    move |id| kind.set(id),
-                ))
+            fitted_segments(
+                tabs,
+                move || kind.get().min(tabs.len() - 1),
+                move |id| kind.set(id),
+            )
         }))
         .child(dynamic(move || line(HINTS[kind.get()], 12., t.muted)))
         .child(when(
             move || kind.get() == 0,
             move || {
-                view().w(px(350.)).max_w(relative(1.)).child(segments(
+                fitted_segments(
                     &["全部", "能生成字幕", "支持热词", "纯处理器可用"],
                     move || filter.get(),
                     move |id| filter.set(id),
-                ))
+                )
             },
         ))
         .child(dynamic(move || {
@@ -1623,7 +1692,7 @@ pub fn list(s: Studio, pro: bool) -> View {
             let items = Pack::ALL
                 .into_iter()
                 .filter(|&p| {
-                    describe(p).0 == category
+                    pack_category(p) == category
                         && (category != 0
                             || match selected.1 {
                                 1 => p.manifest().word_timing(),
@@ -1689,11 +1758,16 @@ pub fn list(s: Studio, pro: bool) -> View {
                                 uninstalling,
                             )
                         }))
-                        .children(
-                            group_extras
-                                .into_iter()
-                                .map(|u| extra_item(s, u, uninstall_modal, unpin_modal, uninstalling)),
-                        )
+                        .children(group_extras.into_iter().map(|u| {
+                            extra_item(
+                                s,
+                                u,
+                                plan.unified_memory,
+                                uninstall_modal,
+                                unpin_modal,
+                                uninstalling,
+                            )
+                        }))
                 }
             }
             // 首屏随检查器一起显示，只有切换筛选条件时才单独淡入。

@@ -1621,12 +1621,11 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                     labels.push(format!("同声传译 {li_n}"));
                                 }
                                 let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                                let width = (refs.len() as f32 * 68. + 12.).min(360.);
-                                view().w(px(width)).max_w(relative(1.)).child(segments(
+                                fitted_segments(
                                     &refs,
                                     move || category.get(),
                                     move |i| category.set(i),
-                                ))
+                                )
                             })
                         },
                     ))
@@ -1651,8 +1650,7 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                             vec![format!("未显示 {hidden_n}"), format!("全部 {all_n}")]
                         };
                         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                        segments(&refs, move || filter.get(), move |i| filter.set(i))
-                            .w(px(if both { 276. } else { 164. }))
+                        fitted_segments(&refs, move || filter.get(), move |i| filter.set(i))
                     }))
                 })
                 .child(
@@ -2848,13 +2846,11 @@ pub fn llm_picker_dialog(s: Studio) -> View {
                                             )),
                                     ),
                             )
-                            .child(
-                                view().w(px(154.)).child(segments(
-                                    &[&format!("未显示 {hidden_n}"), &format!("全部 {total_n}")],
-                                    move || filter.get(),
-                                    move |i| filter.set(i),
-                                )),
-                            ),
+                            .child(fitted_segments(
+                                &[&format!("未显示 {hidden_n}"), &format!("全部 {total_n}")],
+                                move || filter.get(),
+                                move |i| filter.set(i),
+                            )),
                     )
                     .when(!trimmed.is_empty() && !exact_exists, |v| {
                         let add_click = add_manual.clone();

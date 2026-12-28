@@ -5918,5 +5918,293 @@
   "反馈与诊断": [
     "回饋與診斷",
     "Feedback & Diagnostics"
+  ],
+  "更新缓存目录非法，已拒绝安装": [
+    "更新快取目錄非法，已拒絕安裝",
+    "Invalid update cache folder; installation rejected"
+  ],
+  "未找到已校验的安装包": [
+    "未找到已驗證的安裝套件",
+    "Verified installer package not found"
+  ],
+  "安装包文件已丢失，请重新下载": [
+    "安裝套件檔案已遺失，請重新下載",
+    "Installer file is missing. Please download again."
+  ],
+  "安装包路径异常，已拒绝启动": [
+    "安裝套件路徑異常，已拒絕啟動",
+    "Invalid installer path; launch rejected"
+  ],
+  "安装包校验哈希格式无效，已拒绝启动": [
+    "安裝套件驗證雜湊格式無效，已拒絕啟動",
+    "Invalid installer checksum format; launch rejected"
+  ],
+  "安装包完整性校验未通过，请重新下载": [
+    "安裝套件完整性驗證未通過，請重新下載",
+    "Installer integrity verification failed. Please download again."
+  ],
+  "当前平台暂不支持自动唤起安装": [
+    "目前平台暫不支援自動喚起安裝",
+    "Automatic installer launch is not supported on this platform"
+  ],
+  "数据目录已切换并立即生效。": [
+    "資料目錄已切換並立即生效。",
+    "Data directory switched and applied immediately."
+  ],
+  "模型包、历史记录、插件包、提示音、录音、日志与 MCP 配置保存在该文件夹中；本地偏好设置与加密凭据留在默认私有目录。": [
+    "模型套件、歷史紀錄、外掛套件、提示音、錄音、日誌與 MCP 設定儲存在該資料夾中；本機偏好設定與加密憑證留在預設私有目錄。",
+    "Model packs, history, plugins, cues, recordings, logs, and MCP config are stored here; local preferences and encrypted credentials stay in the default private folder."
+  ],
+  "开启后在数据目录中写入 MCP 开关配置与客户端连接片段，供外部 AI 通过本地 stdio 读取听写记录并提交「个性设定」建议。": [
+    "開啟後在資料目錄中寫入 MCP 開關設定與用戶端連線片段，供外部 AI 透過本機 stdio 讀取聽寫紀錄並提交「個人設定」建議。",
+    "When enabled, writes MCP config and client connection snippets to the data folder so external AI tools can read dictation history via local stdio and propose personalization updates."
+  ],
+  "已打开安装包，请将「说吧!」拖入「应用程序」替换后重启": [
+    "已開啟安裝套件，請將「說吧!」拖入「應用程式」取代後重新啟動",
+    "Installer opened. Drag SayIt into Applications to replace it, then relaunch."
+  ],
+  "选择正式版或测试版更新通道，安装包在下载与安装前均会完成签名与 SHA-256 校验。": [
+    "選擇正式版或測試版更新通道，安裝套件在下載與安裝前均會完成簽章與 SHA-256 驗證。",
+    "Choose the stable or beta update channel. Installers pass signature and SHA-256 verification before install."
+  ],
+  "打开独立置顶的当前软件上下文调试窗，实时抓拍前台软件的 AX / OCR 识别结果。": [
+    "開啟獨立置頂的目前軟體上下文除錯視窗，即時抓拍前景軟體的 AX / OCR 辨識結果。",
+    "Open an always-on-top context debugger window to inspect live AX / OCR captures of the active app."
+  ],
+  "实时抓拍前台软件的 AX / OCR 识别结果": [
+    "即時抓拍前景軟體的 AX / OCR 辨識結果",
+    "Capture live AX / OCR context from the active app"
+  ],
+  "清空设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据不受影响。不可撤销，请谨慎操作。": [
+    "清空設定、歷史紀錄、已安裝外掛和本機模型等全部本機資料，恢復到剛安裝時的狀態；已儲存的 API 金鑰/憑證不受影響。不可復原，請謹慎操作。",
+    "Clear all local data—settings, history, installed plugins, and local models—to restore a fresh state. Saved API keys/credentials are kept. This cannot be undone."
+  ],
+  "将清空设置、历史记录、已安装插件和本地模型等全部本地数据，恢复到刚安装时的状态；已保存的 API 密钥/凭据不受影响。此操作不可撤销。": [
+    "將清空設定、歷史紀錄、已安裝外掛和本機模型等全部本機資料，恢復到剛安裝時的狀態；已儲存的 API 金鑰/憑證不受影響。此操作不可復原。",
+    "This clears all local data—settings, history, installed plugins, and local models—to restore a fresh state. Saved API keys/credentials are kept. This action cannot be undone."
+  ],
+  "本地数据已重置": [
+    "本機資料已重設",
+    "Local data reset"
+  ],
+  "当前版本暂不支持此插件的登录方式": [
+    "目前版本暫不支援此外掛的登入方式",
+    "This plugin's sign-in method is not supported in this version"
+  ],
+  "偏好不可保存，未删除自定义供应商与凭据": [
+    "偏好無法儲存，未刪除自訂供應商與憑證",
+    "Preferences cannot be saved; custom provider and credentials were not deleted"
+  ],
+  "已删除该供应商": [
+    "已刪除該供應商",
+    "Provider deleted"
+  ],
+  "已清理当前目录副本（外部模型目录仍有此模型）": [
+    "已清理目前目錄副本（外部模型目錄仍有此模型）",
+    "Removed copy in current folder (model still exists in external model directory)"
+  ],
+  "云端": [
+    "雲端",
+    "Cloud"
+  ],
+  "当前系统没有可用的默认播放设备": [
+    "目前系統沒有可用的預設播放裝置",
+    "No default audio playback device available"
+  ],
+  "软件音频播放线程初始化失败": [
+    "軟體音訊播放執行緒初始化失敗",
+    "Failed to initialize audio playback thread"
+  ],
+  "无法播放音频：没有可播放的音频": [
+    "無法播放音訊：沒有可播放的音訊",
+    "Unable to play audio: no playable audio"
+  ],
+  "无法播放音频：解码线程异常退出": [
+    "無法播放音訊：解碼執行緒異常結束",
+    "Unable to play audio: decoder thread exited unexpectedly"
+  ],
+  "音频播放初始化线程异常退出": [
+    "音訊播放初始化執行緒異常結束",
+    "Audio playback initialization thread exited unexpectedly"
+  ],
+  "选择应用": [
+    "選擇應用",
+    "Choose App"
+  ],
+  "也可输入进程名或应用名（如 Terminal 或 Safari）": [
+    "也可輸入程序名或應用名（如 Terminal 或 Safari）",
+    "Or enter a process or app name (e.g. Terminal or Safari)"
+  ],
+  "例如：1Password": [
+    "例如：1Password",
+    "e.g. 1Password"
+  ],
+  "拖动左侧手柄或按 ⌥ + ↑ / ↓ 调整顺序": [
+    "拖曳左側手把或按 ⌥ + ↑ / ↓ 調整順序",
+    "Drag the left handle or press ⌥ + ↑ / ↓ to reorder"
+  ],
+  "输入一句模拟语音（如：呃，我的邮箱啊。）": [
+    "輸入一句模擬語音（如：呃，我的信箱啊。）",
+    "Type sample speech (e.g. \"um, my email address\")"
+  ],
+  "可与桌面字幕同步呈现": [
+    "可與桌面字幕同步呈現",
+    "syncs with desktop subtitles"
+  ],
+  "译后声音会按下方路由实时输出到 OBS 独立音轨或指定播放设备，可与桌面字幕同步呈现，结束后可直接导出音频与对齐字幕。": [
+    "譯後聲音會按下方路由即時輸出到 OBS 獨立音軌或指定播放裝置，可與桌面字幕同步呈現，結束後可直接匯出音訊與對齊字幕。",
+    "Translated audio routes live to OBS or a selected playback device alongside desktop subtitles, with audio and aligned subtitle export afterward."
+  ],
+  "按住 ⌘ 并滚动鼠标滚轮可缩放时间轴。": [
+    "按住 ⌘ 並捲動滑鼠滾輪可縮放時間軸。",
+    "Hold ⌘ and scroll to zoom the timeline."
+  ],
+  "按住 ⌥ 并滚动鼠标滚轮可缩放波形。": [
+    "按住 ⌥ 並捲動滑鼠滾輪可縮放波形。",
+    "Hold ⌥ and scroll to zoom the waveform."
+  ],
+  "静默启动到菜单栏": [
+    "靜默啟動到選單列",
+    "Start silently in menu bar"
+  ],
+  "直接驻留菜单栏": [
+    "直接常駐選單列",
+    "Stay in menu bar"
+  ],
+  "仅开机自启时生效：启动后不弹出窗口，直接驻留菜单栏。": [
+    "僅開機自啟時生效：啟動後不彈出視窗，直接常駐選單列。",
+    "Applies on login launch only: starts silently in the menu bar without opening a window."
+  ],
+  "开发构建不会写入系统登录项，请使用正式安装包测试开机自启。": [
+    "開發建置不會寫入系統登入項目，請使用正式安裝套件測試開機自啟。",
+    "Development builds do not register login items. Test launch at login with a release build."
+  ],
+  "定位 macOS 用户目录失败": [
+    "定位 macOS 使用者目錄失敗",
+    "Failed to locate macOS home directory"
+  ],
+  "外部模型目录中的该模型未完整安装，请检查或重新下载": [
+    "外部模型目錄中的該模型未完整安裝，請檢查或重新下載",
+    "This model in the external model directory is incomplete. Please inspect or re-download it."
+  ],
+  "1.7B 的轻量版，内存小也能跑，支持热词和上下文，仅提供分段时间，可按句对齐。": [
+    "1.7B 的輕量版，記憶體小也能跑，支援熱詞和上下文，僅提供分段時間，可按句對齊。",
+    "Lightweight 1.7B variant that runs well with less memory. Supports hotwords and context; provides segment timestamps for sentence alignment."
+  ],
+  "始终常驻：模型一直留在统一内存中，不因其他程序吃紧而主动释放。": [
+    "始終常駐：模型一直留在統一記憶體中，不因其他程式吃緊而主動釋放。",
+    "Always Resident: keeps the model in unified memory without releasing when other apps need memory."
+  ],
+  "智能按需：统一内存充裕时后台自动待命以秒出字；其他软件内存吃紧时自动释放让路，空闲后自动恢复。": [
+    "智慧按需：統一記憶體充裕時背景自動待命以秒出字；其他軟體記憶體吃緊時自動釋放讓路，閒置後自動恢復。",
+    "Smart On-Demand: stays warm in unified memory for instant response; yields automatically when other apps need memory and resumes when idle."
+  ],
+  "已自动待命，其他软件内存吃紧时会自动释放": [
+    "已自動待命，其他軟體記憶體吃緊時會自動釋放",
+    "Warm in background; yields automatically when other apps need memory"
+  ],
+  "已为其他应用暂让内存，空闲后将自动恢复": [
+    "已為其他應用暫讓記憶體，閒置後將自動恢復",
+    "Yielded memory to other apps; will resume when idle"
+  ],
+  "内存紧张，已暂让内存": [
+    "記憶體緊張，已暫讓記憶體",
+    "Low memory; yielded temporarily"
+  ],
+  "这台电脑的统一内存偏小，能用，但可能比较慢": [
+    "這台電腦的統一記憶體偏小，能用，但可能比較慢",
+    "Limited unified memory on this device; usable, but may be slower"
+  ],
+  "说出修改要求，松开结束": [
+    "說出修改要求，放開結束",
+    "Say your edit request, release to finish"
+  ],
+  "说出问题，松开结束": [
+    "說出問題，放開結束",
+    "Ask your question, release to finish"
+  ],
+  "请在 OBS（Spout2）中调整字幕位置": [
+    "請在 OBS（Spout2）中調整字幕位置",
+    "Adjust subtitle position in OBS (Spout2)"
+  ],
+  "当前通过 Spout2 输出到 OBS，请在 OBS 画布中调整字幕的位置。": [
+    "目前透過 Spout2 輸出到 OBS，請在 OBS 畫布中調整字幕的位置。",
+    "Currently outputting to OBS via Spout2. Adjust subtitle position on the OBS canvas."
+  ],
+  "当前使用 Spout2 输出，字幕位置请在 OBS 画布中调整，其他样式会自动同步。": [
+    "目前使用 Spout2 輸出，字幕位置請在 OBS 畫布中調整，其他樣式會自動同步。",
+    "Using Spout2 output. Adjust subtitle position on the OBS canvas; other styles sync automatically."
+  ],
+  "缺少「输入监控」权限，Caps Lock 全局快捷键暂无法触发": [
+    "缺少「輸入監控」權限，Caps Lock 全域快捷鍵暫無法觸發",
+    "Input Monitoring permission is missing; Caps Lock global shortcut cannot trigger"
+  ],
+  "打开中…": [
+    "開啟中…",
+    "Opening…"
+  ],
+  "退出以方便替换": [
+    "結束以方便替換",
+    "Quit to Replace App"
+  ],
+  "升级为原生应用后，macOS 需重新确认失效权限；如使用看屏、Caps Lock 或麦克风，重置后请按需重新允许": [
+    "升級為原生應用後，macOS 需重新確認失效權限；如使用看螢幕、Caps Lock 或麥克風，重設後請按需重新允許",
+    "After upgrading to the native app, macOS requires re-confirming stale permissions; re-allow Screen Recording, Caps Lock, or Microphone as needed after reset"
+  ],
+  "已启用鼠标手势，授权辅助功能或输入监控任一项即可生效。": [
+    "已啟用滑鼠手勢，授權輔助使用或輸入監控任一項即可生效。",
+    "Mouse gestures are enabled; granting either Accessibility or Input Monitoring enables them."
+  ],
+  "重置失效权限": [
+    "重設失效權限",
+    "Reset Stale Permissions"
+  ],
+  "重置中…": [
+    "重設中…",
+    "Resetting…"
+  ],
+  "仅清理当前未生效的旧签名系统权限记录，不会影响已正常生效的权限。": [
+    "僅清理目前未生效的舊簽章系統權限紀錄，不會影響已正常生效的權限。",
+    "Only clears inactive permission records from previous signatures without affecting working permissions."
+  ],
+  "未检测到需要重置的失效权限记录，请点击下方「打开系统设置」授权。": [
+    "未偵測到需要重設的失效權限紀錄，請點擊下方「開啟系統設定」授權。",
+    "No stale permission records detected. Click \"Open System Settings\" below to grant access."
+  ],
+  "已重置失效的旧签名权限记录，请点击下方对应项的「打开系统设置」重新允许。": [
+    "已重設失效的舊簽章權限紀錄，請點擊下方對應項目的「開啟系統設定」重新允許。",
+    "Cleared stale signature permission records. Click \"Open System Settings\" below to re-allow access."
+  ],
+  "当前进程未以 .app 应用包运行，缺少有效 Bundle ID": [
+    "目前程序未以 .app 應用程式套件執行，缺少有效 Bundle ID",
+    "App is not running from a .app bundle; valid Bundle ID is missing"
+  ],
+  "本地模型默认采用智能按需：统一内存充裕时自动待命以秒出字，其他软件需要内存时自动释放。": [
+    "本機模型預設採用智慧按需：統一記憶體充裕時自動待命以秒出字，其他軟體需要記憶體時自動釋放。",
+    "Local models default to Smart On-Demand: stay ready for instant output when unified memory is ample, and release automatically when other apps need memory."
+  ],
+  "智能处理中可以把鼠标移到胶囊上、点一下，看悬停和点击的反馈。": [
+    "智慧處理中可以把滑鼠移到膠囊上、點一下，看懸停和點擊的回饋。",
+    "During smart processing, hover over or click the capsule to inspect hover and click feedback."
+  ],
+  "当前平台不支持指向测试": [
+    "目前平台不支援指向測試",
+    "Pointer probing is not supported on this platform"
+  ],
+  "指向测试需要「辅助功能」权限，请先在系统设置中授权": [
+    "指向測試需要「輔助使用」權限，請先在系統設定中授權",
+    "Pointer probing requires Accessibility permission. Please grant it in System Settings first."
+  ],
+  "指向测试状态锁失败": [
+    "指向測試狀態鎖失敗",
+    "Failed to lock pointer probe state"
+  ],
+  "指向测试正在进行": [
+    "指向測試正在進行",
+    "Pointer probe is already running"
+  ],
+  "macOS 暂不支持 Caps Lock 按住说话，请切换为按一下模式": [
+    "macOS 暫不支援 Caps Lock 按住說話，請切換為按一下模式",
+    "macOS does not support hold-to-talk with Caps Lock. Please switch to press-to-toggle mode."
   ]
 }

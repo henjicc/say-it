@@ -192,7 +192,7 @@ impl Lab {
     fn chart(self, i: usize) -> View {
         let t = theme();
         view().gap(px(4.)).child(line(["原始波形","处理后波形（响度 + 均衡）"][i],12.,t.subtle))
-         .child(view().w_full().h(px(90.)).relative().overflow_hidden().rounded(px(8.)).border_1().border_color(rgb(t.line)).bg(rgb(t.bg))
+         .child(view().w_full().h(px(90.)).relative().overflow_hidden().rounded(px(8.)).border_1().border_color(rgb(t.line)).bg(t.canvas_bg())
           .child(view().absolute().left(px(0.)).right(px(0.)).top(relative(0.5)).h(px(1.)).bg(rgb(t.line)))
           .child(dynamic(move||{
              let _=self.revision.get();

@@ -59,9 +59,15 @@ fn ignored(s: Studio) -> View {
                         .child(dropdown(s, Picker::Ignored(apps, error))),
                 )
                 .child(
-                    tool("选择程序", scenes::FOLDER, move || {
-                        scenes::browse_app(s, error, move |name| add(s, error, name))
-                    })
+                    tool(
+                        if cfg!(target_os = "macos") {
+                            "选择应用"
+                        } else {
+                            "选择程序"
+                        },
+                        scenes::FOLDER,
+                        move || scenes::browse_app(s, error, move |name| add(s, error, name)),
+                    )
                     .border_1()
                     .border_color(rgb(t.line))
                     .shadow_none(),
@@ -85,7 +91,11 @@ fn ignored(s: Studio) -> View {
                     view().flex_1().min_w(px(0.)).child(
                         editor(
                             "手动输入忽略软件名",
-                            "也可输入进程名或应用名（如 WindowsTerminal.exe）",
+                            if cfg!(target_os = "macos") {
+                                "也可输入进程名或应用名（如 Terminal 或 Safari）"
+                            } else {
+                                "也可输入进程名或应用名（如 WindowsTerminal.exe）"
+                            },
                             28.,
                             move || draft.get(),
                             move |v| draft.set(v.into()),

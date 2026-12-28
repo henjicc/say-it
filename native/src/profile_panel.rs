@@ -783,19 +783,16 @@ fn dual_column_model_select(
                                         ),
                                 )
                                 .when(show_mode_filter, |v| {
-                                    v.child(
-                                        segments(
-                                            &["全部", "实时", "非实时"],
-                                            move || mode_filter.get(),
-                                            move |i| {
-                                                cursor.set(None);
-                                                mode_filter.set(i);
-                                                right_scroll
-                                                    .scroll_to(point(px(0.), px(0.)), false);
-                                            },
-                                        )
-                                        .w(px(184.)),
-                                    )
+                                    v.child(fitted_segments(
+                                        &["全部", "实时", "非实时"],
+                                        move || mode_filter.get(),
+                                        move |i| {
+                                            cursor.set(None);
+                                            mode_filter.set(i);
+                                            right_scroll
+                                                .scroll_to(point(px(0.), px(0.)), false);
+                                        },
+                                    ))
                                 }),
                         )
                         .child(
@@ -1463,7 +1460,7 @@ fn tri_tabs(
     value: impl Fn() -> Option<bool> + Copy + 'static,
     on_change: impl Fn(Option<bool>) + Copy + 'static,
 ) -> View {
-    segments(
+    fitted_segments(
         &["跟随全局", "开启", "关闭"],
         move || match value() {
             None => 0,
@@ -1478,7 +1475,7 @@ fn tri_tabs(
             })
         },
     )
-    .w(px(208.))
+    .max_w(relative(0.74))
 }
 
 fn section_toggle(
@@ -2240,7 +2237,11 @@ fn profile_item(
                                                     ))
                                                     .child(
                                                         tool(
-                                                            "选择程序",
+                                                            if cfg!(target_os = "macos") {
+                                                                "选择应用"
+                                                            } else {
+                                                                "选择程序"
+                                                            },
                                                             crate::scenes::FOLDER,
                                                             move || {
                                                                 crate::scenes::browse_app(
@@ -2320,7 +2321,7 @@ fn profile_item(
                                                             .rounded(px(4.))
                                                             .border_1()
                                                             .border_color(rgb(t.edge))
-                                                            .bg(rgb(t.bg))
+                                                            .bg(t.surface_bg())
                                                             .pl(px(8.))
                                                             .pr(px(4.))
                                                             .py(px(2.))
@@ -2369,7 +2370,7 @@ fn profile_item(
                                                                             )
                                                                         })
                                                                 });
-                                                                segments_with(
+                                                                fitted_segments_with(
                                                                     &["单击", "长按"],
                                                                     move || {
                                                                         usize::from(
@@ -2407,7 +2408,6 @@ fn profile_item(
                                                                         })
                                                                     },
                                                                 )
-                                                                .w(px(108.))
                                                             },
                                                         ))
                                                         .child(crate::shortcuts::profile_recorder(
@@ -3111,7 +3111,7 @@ fn profile_item(
                                             view()
                                                 .child(row(
                                                     "整理程度",
-                                                    segments(
+                                                    fitted_segments(
                                                         &["跟随全局", "轻", "中", "高"],
                                                         move || {
                                                             match read_profile()
@@ -3138,7 +3138,7 @@ fn profile_item(
                                                             );
                                                         },
                                                     )
-                                                    .w(px(208.)),
+                                                    .max_w(relative(0.74)),
                                                 ))
                                                 .child(
                                                     view()
@@ -3408,7 +3408,7 @@ fn profile_item(
                                     ))
                                     .child(row(
                                         "文字输入方式",
-                                        segments(
+                                        fitted_segments(
                                             &["跟随全局", "粘贴", "逐字"],
                                             move || {
                                                 match read_profile()
@@ -3429,7 +3429,7 @@ fn profile_item(
                                                 });
                                             },
                                         )
-                                        .w(px(208.)),
+                                        .max_w(relative(0.74)),
                                     ))
                             },
                         )),

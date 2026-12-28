@@ -9,6 +9,8 @@ const SCRIPT_TEST_OVERRIDES = {
   "scripts/run-native-tests.mjs": "scripts/package-native.test.mjs",
   "scripts/package-native-windows.mjs": "scripts/package-native.test.mjs",
   "scripts/package-native-macos.mjs": "scripts/package-native.test.mjs",
+  "scripts/validate-macos-bundle.mjs": "scripts/package-native.test.mjs",
+  "scripts/build-llm-engine.mjs": "scripts/package-native.test.mjs",
 };
 
 function normalizePath(filePath) {
@@ -117,13 +119,128 @@ export function nativeRustModuleFilterForFile(rel, platform = process.platform) 
   };
 }
 
-function isNativeSharedDependency(rel, platform) {
+// sayit-sdk-host 经 `#[path = "..."]` 挂载的 src-tauri/src 模块清单（含嵌套 `#[path]`）。
+const SDK_HOST_SHARED_FILES = new Set([
+  "src-tauri/src/async_rt.rs",
+  "src-tauri/src/cancellation.rs",
+  "src-tauri/src/i18n.rs",
+  "src-tauri/src/nsh_wire.rs",
+  "src-tauri/src/stack_diagnostics.rs",
+  "src-tauri/src/temporary_audio.rs",
+  "src-tauri/src/ocr/types.rs",
+  "src-tauri/src/active_app_context/blocked.rs",
+  "src-tauri/src/active_app_context/redact.rs",
+  "src-tauri/src/application/assistant_tts.rs",
+  "src-tauri/src/application/customization.rs",
+  "src-tauri/src/application/model_version.rs",
+  "src-tauri/src/application/official_models.rs",
+  "src-tauri/src/application/updater.rs",
+]);
+
+const SDK_HOST_IME_WINDOWS_ONLY = new Set([
+  "src-tauri/src/ime/installer_windows.rs",
+  "src-tauri/src/ime/ipc_windows.rs",
+  "src-tauri/src/ime/neural.rs",
+]);
+
+export function isSdkHostDependency(rel, platform = process.platform) {
+  if (rel.startsWith("src-tauri/crates/sayit-sdk-host/")) {
+    return true;
+  }
+  if (SDK_HOST_SHARED_FILES.has(rel) || rel.startsWith("src-tauri/src/cancellation/")) {
+    return true;
+  }
+  if (rel.startsWith("src-tauri/src/providers/")) {
+    // providers/mod.rs 在 cfg(sayit_sdk_host) 下用内联桩替代 local_asr，不编译 local_asr/*。
+    return !rel.startsWith("src-tauri/src/providers/local_asr/");
+  }
+  if (rel.startsWith("src-tauri/src/ime/")) {
+    if (platform === "darwin" && SDK_HOST_IME_WINDOWS_ONLY.has(rel)) {
+      return false;
+    }
+    if (platform === "win32" && rel === "src-tauri/src/ime/unsupported.rs") {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+// native/src/ 经 `#[path = "..."]`、`include!(...)` 或 Cargo 依赖共享挂载的 src-tauri 模块清单。
+const NATIVE_SHARED_PREFIXES = [
+  "src-tauri/crates/sayit-sdk-host/",
+  "src-tauri/crates/overlay-core/",
+  "src-tauri/src/cancellation/",
+  "src-tauri/src/obs_overlay/",
+  "src-tauri/src/text_align/",
+];
+
+const NATIVE_SHARED_FILES = new Set([
+  "src-tauri/src/active_app_context/blocked.rs",
+  "src-tauri/src/active_app_context/cursor_overlay.rs",
+  "src-tauri/src/active_app_context/ocr_layout.rs",
+  "src-tauri/src/active_app_context/pointing.rs",
+  "src-tauri/src/active_app_context/redact.rs",
+  "src-tauri/src/active_app_context/references.rs",
+  "src-tauri/src/application/dictation/spoken_translation.rs",
+  "src-tauri/src/application/learning/correction.rs",
+  "src-tauri/src/application/learning/summary.rs",
+  "src-tauri/src/application/local_rules_engine.rs",
+  "src-tauri/src/application/local_rules_schema.rs",
+  "src-tauri/src/application/model_hardware.rs",
+  "src-tauri/src/application/model_residency_policy.rs",
+  "src-tauri/src/application/model_version.rs",
+  "src-tauri/src/application/online_intent.rs",
+  "src-tauri/src/application/scene_apps.rs",
+  "src-tauri/src/application/smart_prompt.rs",
+  "src-tauri/src/application/subtitle_optimize/prompt.rs",
+  "src-tauri/src/audio_dsp/processor.rs",
+  "src-tauri/src/audio_prep/decode.rs",
+  "src-tauri/src/audio_prep/resampler.rs",
+  "src-tauri/src/cancellation.rs",
+  "src-tauri/src/desktop/audio_player.rs",
+  "src-tauri/src/desktop/cue_player/audio.rs",
+  "src-tauri/src/desktop/mouse_gesture/recognition.rs",
+  "src-tauri/src/desktop/system_mute.rs",
+  "src-tauri/src/ime/pinyin_table.rs",
+  "src-tauri/src/nsh_wire.rs",
+  "src-tauri/src/providers/credential_vault.rs",
+  "src-tauri/src/providers/custom_llm.rs",
+  "src-tauri/src/providers/local_asr/itn.rs",
+  "src-tauri/src/providers/local_asr/online.rs",
+  "src-tauri/src/providers/local_asr/transcribe.rs",
+  "src-tauri/src/providers/local_asr/words.rs",
+  "src-tauri/src/providers/local_llm/prompt.rs",
+  "src-tauri/src/providers/registry.rs",
+  "src-tauri/src/temporary_audio.rs",
+]);
+
+const NATIVE_WINDOWS_SHARED_FILES = new Set([
+  "src-tauri/src/active_app_context/pointer_probe.rs",
+  "src-tauri/src/active_app_context/process_name.rs",
+  "src-tauri/src/active_app_context/screen_capture.rs",
+  "src-tauri/src/active_app_context/uia_point.rs",
+  "src-tauri/src/desktop/mouse_gesture/windows.rs",
+  "src-tauri/src/desktop/native_win/d2d.rs",
+  "src-tauri/src/desktop/native_win/gpu.rs",
+  "src-tauri/src/desktop/native_win/graphics.rs",
+  "src-tauri/src/desktop/native_win/host.rs",
+  "src-tauri/src/desktop/native_win/platform.rs",
+  "src-tauri/src/desktop/native_win/spout.rs",
+  "src-tauri/src/desktop/native_win/surface.rs",
+  "src-tauri/src/windows_native.rs",
+]);
+
+export function isNativeSharedDependency(rel, platform = process.platform) {
   if (
-    rel === "src-tauri/src/desktop/system_mute.rs" ||
-    rel.startsWith("src-tauri/crates/sayit-sdk-host/") ||
-    rel.startsWith("src-tauri/crates/overlay-core/")
+    isSdkHostDependency(rel, platform) ||
+    NATIVE_SHARED_FILES.has(rel) ||
+    NATIVE_SHARED_PREFIXES.some((prefix) => rel.startsWith(prefix))
   ) {
     return true;
+  }
+  if (NATIVE_WINDOWS_SHARED_FILES.has(rel)) {
+    return platform === "win32";
   }
   if (rel.startsWith("src-tauri/src/ocr/")) {
     if (platform === "win32" && isMacOnlyRust(rel)) return false;
@@ -252,7 +369,7 @@ export function planChecks(rawFiles, { platform = process.platform, rootDir = pr
       });
     }
   }
-  if (meaningful.some((rel) => rel.startsWith("src-tauri/crates/sayit-sdk-host/"))) {
+  if (meaningful.some((rel) => isSdkHostDependency(rel, platform))) {
     steps.push({
       label: "sayit-sdk-host 单测",
       command: "npm",

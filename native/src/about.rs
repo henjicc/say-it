@@ -372,9 +372,19 @@ pub fn observe_environment(s: Studio) {
         });
     });
 }
-fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
+pub(crate) fn needs_macos_input_monitoring(p: &application::Preferences) -> bool {
+    let is_caps = crate::shortcuts::is_capslock_shortcut;
+    p.shortcuts.0.iter().any(|b| is_caps(&b.key))
+        || p.profiles
+            .iter()
+            .any(|pr| pr.enabled && is_caps(&pr.shortcut_key))
+        || p.assistant_keys.iter().any(|k| is_caps(k))
+        || is_caps(&p.caption_key)
+}
+
+fn checks(s: Studio) -> Vec<Check> {
     let _ = s.downloads.extra_installed.get();
-    let (model, device, extra_asr_state) = s.prefs.with(|p| {
+    let (model, device, extra_asr_state, orb_trigger) = s.prefs.with(|p| {
         let extra = p
             .selection
             .extra_local_asr
@@ -398,6 +408,7 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
             p.speech_model(Recognition::Dictation),
             p.mic.clone(),
             extra,
+            p.orb.enabled || p.mouse_gesture.active(),
         )
     });
     let models = s.available();
@@ -518,15 +529,10 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
         let ax_ok = crate::onboarding::mac_perm::accessibility_granted();
         let screen_ok = crate::onboarding::mac_perm::screen_recording_granted();
         let im_ok = crate::onboarding::mac_perm::input_monitoring_granted();
-        let uses_caps = s.prefs.with(|p| {
-            let is_caps = crate::shortcuts::is_capslock_shortcut;
-            p.shortcuts.0.iter().any(|b| is_caps(&b.key))
-                || p.profiles
-                    .iter()
-                    .any(|pr| pr.enabled && is_caps(&pr.shortcut_key))
-                || p.assistant_keys.iter().any(|k| is_caps(k))
-                || is_caps(&p.caption_key)
-        });
+        let needs_im = s.prefs.with(needs_macos_input_monitoring);
+        let gesture_active = s.prefs.with(|p| p.mouse_gesture.active());
+        let gesture_err = s.gesture_error.get().map(|(_, err)| err);
+        let gesture_needs_im = gesture_active && !im_ok && (!ax_ok || gesture_err.is_some());
         let translocated = crate::macos_native::running_from_translocated_or_volume();
         items.push(Check {
             title: "辅助功能权限",
@@ -554,14 +560,18 @@ fn checks(s: Studio, orb_trigger: bool) -> Vec<Check> {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
             ),
         });
-        if im_ok || uses_caps {
+        if im_ok || needs_im || gesture_needs_im {
             items.push(Check {
                 title: "输入监控权限",
                 ok: im_ok,
                 detail: if im_ok {
                     "已授权，可正常监听 Caps Lock 等系统按键。".into()
-                } else {
+                } else if needs_im {
                     "已绑定 Caps Lock，需要授权输入监控权限才能生效。".into()
+                } else if let Some(err) = gesture_err {
+                    format!("鼠标手势暂不可用：{err}")
+                } else {
+                    "已启用鼠标手势，授权辅助功能或输入监控任一项即可生效。".into()
                 },
                 settings_url: (!im_ok).then_some(
                     "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
@@ -585,8 +595,7 @@ pub fn readiness(s: Studio) -> View {
     if s.mic_status.get().is_none() {
         return view();
     }
-    let trigger = s.prefs.with(|p| p.orb.enabled || p.mouse_gesture.active());
-    let pending = checks(s, trigger).iter().filter(|item| !item.ok).count();
+    let pending = checks(s).iter().filter(|item| !item.ok).count();
     let installed = s.installed.get();
     let model_issue = if pro && pending == 0 {
         s.prefs
@@ -691,9 +700,13 @@ pub fn environment(s: Studio) -> View {
     }
     let current = computed(move || {
         let _ = perm_tick.get();
-        checks(s, false)
+        checks(s)
     });
     let checking = move || s.checking.get();
+    #[cfg(target_os = "macos")]
+    let resetting = signal(false);
+    #[cfg(target_os = "macos")]
+    let reset_note = signal(Option::<(bool, String)>::None);
     view()
         .child(
             view()
@@ -713,12 +726,95 @@ pub fn environment(s: Studio) -> View {
                     )
                 }))
                 .child(
-                    secondary("重新检查", move || {
-                        s.recheck.update(|v| *v += 1);
-                    })
-                    .disabled(checking),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(cfg!(target_os = "macos"), |v| {
+                            #[cfg(target_os = "macos")]
+                            {
+                                v.child(dynamic(move || {
+                                    let _ = perm_tick.get();
+                                    let needs_im = s.prefs.with(needs_macos_input_monitoring);
+                                    let gesture_im_err = s.prefs.with(|p| p.mouse_gesture.active())
+                                        && s.gesture_error.with(Option::is_some);
+                                    let any_missing = !crate::onboarding::mac_perm::accessibility_granted()
+                                        || !crate::onboarding::mac_perm::screen_recording_granted()
+                                        || ((needs_im || gesture_im_err)
+                                            && !crate::onboarding::mac_perm::input_monitoring_granted())
+                                        || crate::onboarding::microphone_permission_denied();
+                                    if !any_missing {
+                                        return view().into_element();
+                                    }
+                                    let busy = resetting.get();
+                                    secondary(if busy { "重置中…" } else { "重置失效权限" }, move || {
+                                        if resetting.get_untracked() {
+                                            return;
+                                        }
+                                        resetting.set(true);
+                                        reset_note.set(None);
+                                        spawn(async move {
+                                            let res = nsh_core::element::blocking(
+                                                crate::macos_native::reset_all_stale_tcc_permissions,
+                                            )
+                                            .await
+                                            .map_err(|e| format!("重置权限失败：{e}"))
+                                            .and_then(|r| r);
+                                            let _ = resetting.try_set(false);
+                                            match res {
+                                                Ok(reset_list) => {
+                                                    let msg = if reset_list.is_empty() {
+                                                        "未检测到需要重置的失效权限记录，请点击下方「打开系统设置」授权。".to_owned()
+                                                    } else {
+                                                        "已重置失效的旧签名权限记录，请点击下方对应项的「打开系统设置」重新允许。".to_owned()
+                                                    };
+                                                    let _ = reset_note.try_set(Some((false, msg)));
+                                                    if let Some(n) = perm_tick.try_get() {
+                                                        let _ = perm_tick.try_set(n.wrapping_add(1));
+                                                    }
+                                                    if let Some(n) = s.recheck.try_get() {
+                                                        let _ = s.recheck.try_set(n.wrapping_add(1));
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    let _ = reset_note.try_set(Some((true, err)));
+                                                }
+                                            }
+                                        });
+                                    })
+                                    .disabled(move || resetting.get())
+                                    .tooltip(tip("仅清理当前未生效的旧签名系统权限记录，不会影响已正常生效的权限。"))
+                                    .into_element()
+                                }))
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                v
+                            }
+                        })
+                        .child(
+                            secondary("重新检查", move || {
+                                s.recheck.update(|v| *v += 1);
+                            })
+                            .disabled(checking),
+                        ),
                 ),
         )
+        .when(cfg!(target_os = "macos"), |v| {
+            #[cfg(target_os = "macos")]
+            {
+                v.child(dynamic(move || match reset_note.get() {
+                    Some((is_err, msg)) => line(msg, 12., if is_err { t.err } else { t.subtle })
+                        .pb(px(10.))
+                        .into_element(),
+                    None => view().into_element(),
+                }))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                v
+            }
+        })
         .child(dynamic(move || {
             view().children(current.get().into_iter().map(move |item| {
                 let (color, path, state) = if item.ok {
@@ -800,7 +896,7 @@ pub fn guide(s: Studio, pro: bool) -> View {
             if s.mic_status.get().is_none() {
                 return view().child(line("正在检查环境…", 13., t.muted));
             }
-            let list = checks(s, false);
+            let list = checks(s);
             let ready = list.iter().all(|item| item.ok);
             let color = if ready { t.success } else { t.warn };
             let detail = if ready {
@@ -833,4 +929,50 @@ pub fn guide(s: Studio, pro: bool) -> View {
                 s.modal.set(Some(crate::onboarding::DIALOG))
             }),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_macos_input_monitoring;
+    use crate::application::{Binding, Preferences, Shortcuts};
+
+    #[test]
+    fn input_monitoring_detection_only_requires_capslock_bindings() {
+        let mut p = Preferences::default();
+        p.shortcuts = Shortcuts(vec![Binding {
+            key: "alt+space".into(),
+            hold: false,
+        }]);
+        p.assistant_keys = ["alt+t".into(), "alt+e".into(), "alt+q".into()];
+        p.caption_key.clear();
+        p.mouse_gesture.shake = false;
+        p.mouse_gesture.rapid = false;
+        assert!(!needs_macos_input_monitoring(&p));
+
+        p.mouse_gesture.shake = true;
+        p.mouse_gesture.rapid = true;
+        assert!(!needs_macos_input_monitoring(&p));
+        p.mouse_gesture.shake = false;
+        p.mouse_gesture.rapid = false;
+
+        p.shortcuts.0[0].key = "fn".into();
+        assert!(!needs_macos_input_monitoring(&p));
+
+        p.shortcuts.0[0].key = "mousex1".into();
+        assert!(!needs_macos_input_monitoring(&p));
+
+        p.shortcuts.0[0].key = "mediaplaypause".into();
+        assert!(!needs_macos_input_monitoring(&p));
+
+        p.shortcuts.0[0].key = "cmd+capslock".into();
+        assert!(needs_macos_input_monitoring(&p));
+
+        p.shortcuts.0[0].key = "alt+space".into();
+        p.caption_key = "capslock".into();
+        assert!(needs_macos_input_monitoring(&p));
+
+        p.caption_key.clear();
+        p.assistant_keys[0] = "caps_lock".into();
+        assert!(needs_macos_input_monitoring(&p));
+    }
 }

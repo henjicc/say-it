@@ -183,7 +183,7 @@ pub fn guide_draft(
                     move || draft_redact.get(),
                     move || draft_redact.update(|v| *v = !*v),
                 )))
-            .child(view().flex_row().flex_wrap().gap(px(6.)).items_center().border_1().border_color(rgb(t.line)).rounded(px(6.)).bg(rgb(t.bg)).px(px(12.)).py(px(8.))
+            .child(view().flex_row().flex_wrap().gap(px(6.)).items_center().border_1().border_color(rgb(t.line)).rounded(px(6.)).bg(t.canvas_bg()).px(px(12.)).py(px(8.))
                 .child(line("脱敏效果",11.,t.faint)).child(line("请把密钥",12.,t.muted))
                 .child(example("[已脱敏密钥]","sk-demo-0000xxxx")).child(line("发给",12.,t.muted)).child(example("138****0000","13800001234"))),
             -4.,true,180.)))

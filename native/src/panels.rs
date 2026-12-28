@@ -34,7 +34,6 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
             "智能处理测试",
             "模型测速",
             "原生窗口测试",
-            #[cfg(windows)]
             "指向测试",
             #[cfg(debug_assertions)]
             "本地模型对比",
@@ -146,7 +145,6 @@ pub fn sections(page: Page) -> Vec<(usize, &'static str, &'static str)> {
             "M9 3h6M10 3v7L4 20h16l-6-10V3M8 14h8",
             "M2 17a10 10 0 1 1 20 0M12 14l5-6",
             "M3 5h18v14H3zM3 10h18M6 7h1m2 0h1",
-            #[cfg(windows)]
             POINTER,
             #[cfg(debug_assertions)]
             "M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
@@ -203,7 +201,6 @@ pub(crate) fn pref_hint(
 
 fn select_control(
     s: Studio,
-    name: &str,
     options: &[&str],
     key: fn(&mut Preferences) -> &mut usize,
 ) -> View {
@@ -215,7 +212,6 @@ fn select_control(
             s.prefs.update(|p| *key(p) = i)
         },
     )
-    .when(name == "外观色调", |v| v.w(px(205.)))
     .max_w(relative(0.74))
 }
 
@@ -225,7 +221,7 @@ fn select(
     options: &[&str],
     key: fn(&mut Preferences) -> &mut usize,
 ) -> View {
-    row(name, select_control(s, name, options, key))
+    row(name, select_control(s, options, key))
 }
 
 fn setting(
@@ -402,7 +398,7 @@ pub(crate) fn execution_segments(s: Studio) -> View {
     use ExecutionMode::*;
     let mode = computed(move || s.prefs.with(|p| p.execution));
     let blocked = move || s.mode_switch_locked();
-    segments(
+    fitted_segments(
         &["自定义", "纯本地", "纯云端"],
         move || mode.get() as usize,
         move |i| {
@@ -426,7 +422,6 @@ fn execution_mode(s: Studio) -> View {
             "运行模式",
             "分别记住自定义、纯本地、纯云端的模型组合，切回自定义自动还原原搭配。",
             view()
-                .w(px(194.))
                 .max_w(relative(0.74))
                 .disabled(blocked)
                 .child(options),
@@ -1408,7 +1403,7 @@ fn translation(s: Studio, pro: bool) -> View {
                 v.child(row_hint(
                     "显示方式",
                     "双语：同时显示原文和译文；仅译文：只显示翻译结果。",
-                    segments(
+                    fitted_segments(
                         &["双语", "仅译文"],
                         move || s.prefs.with(|p| usize::from(p.style.translation_only)),
                         move |i| {
@@ -1416,19 +1411,19 @@ fn translation(s: Studio, pro: bool) -> View {
                             s.prefs.update(|p| p.style.translation_only = i == 1)
                         },
                     )
-                    .w(px(130.)),
+                    .max_w(relative(0.74)),
                 ))
                 .child(when(
                     move || !s.prefs.with(|p| p.style.translation_only),
                     move || {
                         row(
                             "双语顺序",
-                            segments(
+                            fitted_segments(
                                 &["原文在上", "译文在上"],
                                 move || s.prefs.with(|p| usize::from(!p.style.source_first)),
                                 move |i| s.prefs.update(|p| p.style.source_first = i == 0),
                             )
-                            .w(px(158.)),
+                            .max_w(relative(0.74)),
                         )
                     },
                 ))
@@ -1649,15 +1644,7 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                                 .h(px(46.))
                                 .mb(px(6.))
                         })
-                        .child(glyph(
-                            if s.layout.get_untracked() != Layout::Pro {
-                                IMPORT
-                            } else {
-                                UPLOAD
-                            },
-                            t.muted,
-                            if edit { 16. } else { 18. },
-                        )),
+                        .child(glyph(IMPORT, t.muted, if edit { 16. } else { 18. })),
                 )
                 .child(line(title, 13., t.fg).font_weight(FontWeight::MEDIUM))
                 .when(s.layout.get_untracked() != Layout::Pro, |v| {
@@ -1906,22 +1893,22 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     .child(row_hint(
                         "输入方式",
                         "剪贴板粘贴适合长中文；个别软件不支持粘贴时改用逐字输入。",
-                        segments(
+                        fitted_segments(
                             &["粘贴", "逐字输入"],
                             move || s.prefs.with(|p| usize::from(!p.paste)),
                             move |i| s.prefs.update(|p| p.paste = i == 0),
                         )
-                        .w(px(142.)),
+                        .max_w(relative(0.74)),
                     ))
                     .child(row_hint(
                         "预览位置",
                         "唤起语音输入时，预览框停留在当前显示器底部居中，还是出现在鼠标指针附近。",
-                        segments(
+                        fitted_segments(
                             &["屏幕底部", "鼠标附近"],
                             move || s.prefs.with(|p| usize::from(p.indicator_cursor)),
                             move |i| s.prefs.update(|p| p.indicator_cursor = i == 1),
                         )
-                        .w(px(160.)),
+                        .max_w(relative(0.74)),
                     ))
                     .child(toggle_hint(
                         "显示音轨波形",
@@ -2539,7 +2526,6 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 "跟随系统自动切换，或固定使用浅色/深色界面。",
                 select_control(
                     s,
-                    if pro { "整体色调" } else { "外观色调" },
                     if pro {
                         &["跟随系统", "亮色调", "暗色调"]
                     } else {
@@ -2598,12 +2584,12 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                 .child(row_hint(
                     "背景色",
                     "使用柔和背景，或自选背景颜色。",
-                    segments(
+                    fitted_segments(
                         &["柔和背景", "自定义"],
                         move || s.prefs.with(|p| (!p.colors.soft) as usize),
                         move |i| s.prefs.update(|p| p.colors.soft = i == 0),
                     )
-                    .w(px(152.)),
+                    .max_w(relative(0.74)),
                 ))
                 .child(when(
                     move || !s.prefs.with(|p| p.colors.soft),
@@ -3104,7 +3090,8 @@ fn style(s: Studio) -> View {
         )
     };
     let placement = move || {
-        let locked = computed(move || pro && s.prefs.with(|p| p.broadcast.mode != 0));
+        let broadcast_mode = computed(move || s.prefs.with(|p| p.broadcast.mode));
+        let locked = computed(move || broadcast_mode.get() != 0);
         let guard = move |v: View| {
             view().relative().child(v).child(when(
                 move || locked.get(),
@@ -3112,11 +3099,27 @@ fn style(s: Studio) -> View {
                     view()
                         .absolute()
                         .inset(px(0.))
-                        .focusable(true)
-                        .role(AccessibilityRole::Button)
-                        .label(crate::i18n::t("请在 OBS 中调整字幕位置").into_owned())
-                        .tooltip(tip("当前输出到 OBS，请在 OBS 画布中调整字幕的位置。"))
-                        .on_press(move || s.modal.set(Some((Page::Captions, 6))))
+                        .child(dynamic(move || {
+                            let (label, tip_text) = if broadcast_mode.get() == 2 {
+                                (
+                                    "请在 OBS（Spout2）中调整字幕位置",
+                                    "当前通过 Spout2 输出到 OBS，请在 OBS 画布中调整字幕的位置。",
+                                )
+                            } else {
+                                (
+                                    "请在 OBS 中调整字幕位置",
+                                    "当前输出到 OBS，请在 OBS 画布中调整字幕的位置。",
+                                )
+                            };
+                            view()
+                                .w_full()
+                                .h_full()
+                                .focusable(true)
+                                .role(AccessibilityRole::Button)
+                                .label(crate::i18n::t(label).into_owned())
+                                .tooltip(tip(tip_text))
+                                .on_press(move || s.modal.set(Some((Page::Captions, 6))))
+                        }))
                 },
             ))
         };
@@ -3127,7 +3130,7 @@ fn style(s: Studio) -> View {
             } else {
                 row(
                     "位置",
-                    segments(
+                    fitted_segments(
                         &["底部", "顶部"],
                         move || s.prefs.with(|p| usize::from(p.style.position == 2)),
                         move |i| {
@@ -3136,7 +3139,7 @@ fn style(s: Studio) -> View {
                             }
                         },
                     )
-                    .w(px(110.))
+                    .max_w(relative(0.74))
                     .disabled(move || locked.get()),
                 )
             }
@@ -3147,12 +3150,14 @@ fn style(s: Studio) -> View {
             .child(when(
                 move || locked.get(),
                 move || {
-                    line(
-                        "字幕位置请在 OBS 中调整，其他样式会自动同步。",
-                        12.,
-                        theme().muted,
-                    )
-                    .mb(px(8.))
+                    dynamic(move || {
+                        let hint = if broadcast_mode.get() == 2 {
+                            "当前使用 Spout2 输出，字幕位置请在 OBS 画布中调整，其他样式会自动同步。"
+                        } else {
+                            "字幕位置请在 OBS 中调整，其他样式会自动同步。"
+                        };
+                        line(hint, 12., theme().muted).mb(px(8.))
+                    })
                 },
             ))
             .child(guard(
@@ -3575,7 +3580,7 @@ fn presets(s: Studio) -> View {
                     .w(px(28.))
                     .h(px(24.))
                     .px(px(0.))
-                    .rounded(px(5.))
+                    .rounded(px(6.))
                     .bg(rgb(back))
                     .hover(move |v| v.bg(rgb(back)).opacity(0.84))
                     .border_1()
@@ -3806,7 +3811,7 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
                 anchor.focus()
             };
             let panel = view()
-                .rounded(px(9.))
+                .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(t.edge))
                 .bg(t.overlay_bg())

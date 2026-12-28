@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { injectMacosLiquidGlassIcon } from "./build-macos-icon.mjs";
 import { spawnCargo } from "./cargo-exec.mjs";
 import { withMacBuildEnv } from "./macos-build-env.mjs";
+import { signLocalAppBundle } from "./macos-dev-signing.mjs";
 import { repairIncompleteSherpaCache } from "./rust-cache-guard.mjs";
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -123,6 +124,7 @@ export function parseMacPackageArgs(argv = []) {
   let stageOnly = false;
   let skipBuild = false;
   let requireActool = false;
+  let devSign = false;
   let outputDir = null;
   let appDir = null;
 
@@ -134,6 +136,8 @@ export function parseMacPackageArgs(argv = []) {
       skipBuild = true;
     } else if (arg === "--require-actool") {
       requireActool = true;
+    } else if (arg === "--dev-sign") {
+      devSign = true;
     } else if (arg === "--output-dir") {
       outputDir = argv[++i] ?? null;
       if (!outputDir) throw new Error("--output-dir 缺少目录参数");
@@ -151,7 +155,51 @@ export function parseMacPackageArgs(argv = []) {
     }
   }
 
-  return { stageOnly, skipBuild, requireActool, outputDir, appDir };
+  return { stageOnly, skipBuild, requireActool, devSign, outputDir, appDir };
+}
+
+/** 决定 macOS 应用包签名模式：CI 与默认打包保持免费 ad-hoc，仅本机显式传 `--dev-sign` 才复用开发证书。 */
+export function resolveMacSigningMode({ devSign = false, ci = Boolean(process.env.CI) } = {}) {
+  if (devSign && ci) {
+    throw new Error("CI 构建禁止使用 --dev-sign，macOS 发布包必须保持免费 ad-hoc 签名。");
+  }
+  return devSign ? "dev" : "adhoc";
+}
+
+/** 从 `otool -l` 输出中提取全部 `LC_RPATH` 路径（保留全部原始出现次数，确保重复构建机 rpath 逐条清理）。 */
+export function parseMachORpaths(otoolLoadOutput) {
+  const rpaths = [];
+  const lines = String(otoolLoadOutput ?? "").split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].trim() !== "cmd LC_RPATH") continue;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const trimmed = lines[j].trim();
+      if (trimmed.startsWith("Load command ") || trimmed.startsWith("cmd ")) break;
+      const match = /^path\s+(.+?)\s+\(offset\s+\d+\)$/.exec(trimmed);
+      if (match) {
+        const rpath = match[1].trim();
+        if (rpath) {
+          rpaths.push(rpath);
+        }
+        break;
+      }
+    }
+  }
+  return rpaths;
+}
+
+/** 判断 Mach-O 的 `LC_RPATH` 是否允许保留（包内相对路径或 macOS 系统库目录）。 */
+export function isAllowedMachORpath(rpath) {
+  const value = String(rpath ?? "").trim();
+  return (
+    value === "@executable_path" ||
+    value.startsWith("@executable_path/") ||
+    value === "@loader_path" ||
+    value.startsWith("@loader_path/") ||
+    value === "/usr/lib" ||
+    value.startsWith("/usr/lib/") ||
+    value.startsWith("/System/Library/")
+  );
 }
 
 /** 从 `src-tauri/Info.plist` 提取权限声明文案，缺失项回退内置正式文案。 */
@@ -504,9 +552,23 @@ function normalizeMachORpaths(appPath) {
     ]),
   ).sort();
 
-  const ensureFrameworksRpath = (binaryPath) => {
-    const loadCommands = runChecked("/usr/bin/otool", ["-l", binaryPath], `读取 ${path.basename(binaryPath)} rpath`);
-    if (!loadCommands.includes("@executable_path/../Frameworks")) {
+  const normalizeRpaths = (binaryPath, { ensureFrameworks = false } = {}) => {
+    const loadCommands = runChecked(
+      "/usr/bin/otool",
+      ["-l", binaryPath],
+      `读取 ${path.basename(binaryPath)} rpath`,
+    );
+    const rpaths = parseMachORpaths(loadCommands);
+    for (const rpath of rpaths) {
+      if (!isAllowedMachORpath(rpath)) {
+        runChecked(
+          "/usr/bin/install_name_tool",
+          ["-delete_rpath", rpath, binaryPath],
+          `清理 ${path.basename(binaryPath)} 构建机 rpath (${rpath})`,
+        );
+      }
+    }
+    if (ensureFrameworks && !rpaths.includes("@executable_path/../Frameworks")) {
       runChecked(
         "/usr/bin/install_name_tool",
         ["-add_rpath", "@executable_path/../Frameworks", binaryPath],
@@ -545,9 +607,7 @@ function normalizeMachORpaths(appPath) {
     if (!entry.isFile()) continue;
     const binaryPath = path.join(macOsDir, entry.name);
     const usesFramework = rewriteRefs(binaryPath);
-    if (binaryPath === mainBinary || usesFramework) {
-      ensureFrameworksRpath(binaryPath);
-    }
+    normalizeRpaths(binaryPath, { ensureFrameworks: binaryPath === mainBinary || usesFramework });
   }
 
   for (const libName of dylibNames) {
@@ -566,6 +626,7 @@ function normalizeMachORpaths(appPath) {
       );
     }
     rewriteRefs(libPath);
+    normalizeRpaths(libPath);
   }
 }
 
@@ -632,6 +693,29 @@ function verifyMacAppBundle(appPath) {
       throw new Error(`主程序动态库引用缺少 ${expectedRef}：\n${otoolOut}`);
     }
   }
+
+  const macOsDir = path.join(appPath, "Contents/MacOS");
+  const frameworksDir = path.join(appPath, "Contents/Frameworks");
+  const machOPaths = [
+    ...readdirSync(macOsDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => path.join(macOsDir, entry.name)),
+    ...readdirSync(frameworksDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".dylib"))
+      .map((entry) => path.join(frameworksDir, entry.name)),
+  ];
+  for (const binaryPath of machOPaths) {
+    const loadCommands = runChecked(
+      "/usr/bin/otool",
+      ["-l", binaryPath],
+      `校验 ${path.basename(binaryPath)} rpath`,
+    );
+    for (const rpath of parseMachORpaths(loadCommands)) {
+      if (!isAllowedMachORpath(rpath)) {
+        throw new Error(`Mach-O 包含未清理的外部 rpath：${binaryPath} -> ${rpath}`);
+      }
+    }
+  }
 }
 
 function main() {
@@ -643,6 +727,10 @@ function main() {
   }
 
   const options = parseMacPackageArgs(process.argv.slice(2));
+  const signingMode = resolveMacSigningMode({
+    devSign: options.devSign,
+    ci: Boolean(process.env.CI),
+  });
   const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
   const tauriConf = JSON.parse(readFileSync(path.join(REPO_ROOT, "src-tauri/tauri.conf.json"), "utf8"));
   const macConf = JSON.parse(
@@ -678,8 +766,8 @@ function main() {
 
   const runtimeLibDirs = Array.from(
     new Set([
-      path.join(REPO_ROOT, "native/target/release/runtime-libs"),
       path.join(built.nativeTargetDir, "release/runtime-libs"),
+      path.join(REPO_ROOT, "native/target/release/runtime-libs"),
       path.join(built.nativeTargetDir, "release"),
       path.join(REPO_ROOT, "native/target/release"),
     ]),
@@ -741,7 +829,11 @@ function main() {
     resign: false,
     ci: Boolean(process.env.CI),
   });
-  adHocSignAppBundle(appPath, bundleIdentifier);
+  if (signingMode === "dev") {
+    signLocalAppBundle(appPath, { repoRoot: REPO_ROOT });
+  } else {
+    adHocSignAppBundle(appPath, bundleIdentifier);
+  }
   verifyMacAppBundle(appPath);
 
   if (options.stageOnly) {

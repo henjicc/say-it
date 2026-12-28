@@ -586,6 +586,13 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("v{v} installer verified and ready. Click to install."),
         ));
     }
+    if let Some(v) = strip_surround(s, "新版本 v", " 安装包已校验就绪，点击打开安装包") {
+        return Some(pick(
+            locale,
+            format!("新版本 v{v} 安裝套件已驗證就緒，點擊開啟安裝套件"),
+            format!("v{v} installer verified and ready. Click to open installer."),
+        ));
+    }
     if let Some((v, pct)) = split_pattern(s, "正在下载 v", "（", "%）") {
         return Some(pick(
             locale,
@@ -1411,10 +1418,12 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ));
     }
     if let Some(k) = s.strip_prefix("按一下 ") {
-        return Some(pick(locale, format!("按一下 {k}"), format!("Press {k}")));
+        let kt = sub(k);
+        return Some(pick(locale, format!("按一下 {kt}"), format!("Press {kt}")));
     }
     if let Some(k) = s.strip_prefix("按住 ") {
-        return Some(pick(locale, format!("按住 {k}"), format!("Hold {k}")));
+        let kt = sub(k);
+        return Some(pick(locale, format!("按住 {kt}"), format!("Hold {kt}")));
     }
     if let Some(n) = strip_surround(s, "已获取 ", " 条热词") {
         return Some(pick(
@@ -1577,6 +1586,18 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             locale,
             format!("要立即釋放「{nt}」佔用的記憶體和顯示記憶體嗎？模型檔案會保留，下次使用時重新載入。正在使用的辨識模型會在任務結束後釋放。"),
             format!("Release RAM/VRAM used by \"{nt}\" now? Model files remain on disk and reload on next use. Active ASR models release after the task ends."),
+        ));
+    }
+    if let Some(name) = strip_surround(
+        s,
+        "要立即释放“",
+        "”占用的统一内存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。",
+    ) {
+        let nt = sub_name(name);
+        return Some(pick(
+            locale,
+            format!("要立即釋放「{nt}」佔用的統一記憶體嗎？模型檔案會保留，下次使用時重新載入。正在使用的辨識模型會在任務結束後釋放。"),
+            format!("Release unified memory used by \"{nt}\" now? Model files remain on disk and reload on next use. Active ASR models release after the task ends."),
         ));
     }
     if let Some(rest) = s.strip_prefix("合计约占 ") {
@@ -1799,6 +1820,42 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Not found ({ms_v} ms)"),
         ));
     }
+    if let Some(before_ms) = s.strip_suffix(" ms）")
+        && let Some((head, ms_v)) = before_ms.rsplit_once('，')
+        && is_number_token(ms_v)
+        && let Some((val, src)) = head.rsplit_once('（')
+        && matches!(src, "按坐标取行" | "控件名称" | "截图识别" | "")
+    {
+        let src_t = if src.is_empty() {
+            String::new()
+        } else {
+            sub(src)
+        };
+        return Some(pick(
+            locale,
+            if src_t.is_empty() {
+                format!("{val}（{ms_v} ms）")
+            } else {
+                format!("{val}（{src_t}，{ms_v} ms）")
+            },
+            if src_t.is_empty() {
+                format!("{val} ({ms_v} ms)")
+            } else {
+                format!("{val} ({src_t}, {ms_v} ms)")
+            },
+        ));
+    }
+    if let Some((n, rest)) = split_pattern(s, "第 ", " 次 · ", "")
+        && let Some((sec, app)) = rest.split_once(" 秒 · ")
+        && is_number_token(n)
+        && is_number_token(sec)
+    {
+        return Some(pick(
+            locale,
+            format!("第 {n} 次 · {sec} 秒 · {app}"),
+            format!("#{n} · {sec}s · {app}"),
+        ));
+    }
     if let Some((n, sec)) = split_pattern(s, "第 ", " 次 · ", " 秒") {
         return Some(pick(
             locale,
@@ -1819,6 +1876,16 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             locale,
             format!("第 {idx} 個字 ｜ {line_txt}"),
             format!("Char #{idx} | {line_txt}"),
+        ));
+    }
+    if let Some((w, h)) = split_pattern(s, "控件 ", "×", "")
+        && is_number_token(w)
+        && is_number_token(h)
+    {
+        return Some(pick(
+            locale,
+            format!("控制項 {w}×{h}"),
+            format!("Control {w}×{h}"),
         ));
     }
     if let Some((label, pct)) = split_pattern(s, "", "（覆盖 ", "%）") {
@@ -2952,6 +3019,18 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Update asset product ({pid}) does not match native beta ({expected}); rejected"),
         ));
     }
+    if let Some((pid, expected)) = split_pattern(
+        s,
+        "更新资产归属产品（",
+        "）与当前应用（",
+        "）不一致，已拒绝",
+    ) {
+        return Some(pick(
+            locale,
+            format!("更新資產歸屬產品（{pid}）與目前應用（{expected}）不一致，已拒絕"),
+            format!("Update asset product ({pid}) does not match current app ({expected}); rejected"),
+        ));
+    }
     if let Some((ch, expected)) = split_pattern(
         s,
         "更新通道「",
@@ -2964,6 +3043,13 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Update channel \"{ch}\" does not belong to native beta channel ({expected}); rejected"),
         ));
     }
+    if let Some(ch) = strip_surround(s, "更新通道「", "」无效，已拒绝") {
+        return Some(pick(
+            locale,
+            format!("更新通道「{ch}」無效，已拒絕"),
+            format!("Update channel \"{ch}\" is invalid; rejected"),
+        ));
+    }
     if let Some(fname) = strip_surround(
         s,
         "安装包「",
@@ -2973,6 +3059,24 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             locale,
             format!("安裝套件「{fname}」不是原生測試版專屬資產（可能屬於正式版），已拒絕操作"),
             format!("Installer \"{fname}\" is not a native beta asset (may belong to stable); operation rejected"),
+        ));
+    }
+    if let Some(fname) = strip_surround(
+        s,
+        "安装包「",
+        "」与正式版资产命名规则不匹配，已拒绝操作",
+    ) {
+        return Some(pick(
+            locale,
+            format!("安裝套件「{fname}」與正式版資產命名規則不符，已拒絕操作"),
+            format!("Installer \"{fname}\" does not match stable release naming rules; operation rejected"),
+        ));
+    }
+    if let Some(code) = strip_surround(s, "打开安装包失败（退出码 ", "）") {
+        return Some(pick(
+            locale,
+            format!("開啟安裝套件失敗（結束碼 {code}）"),
+            format!("Failed to open installer (exit code {code})"),
         ));
     }
     if let Some((dir, err)) = split_pattern(s, "读取目录 ", " 失败：", "") {
@@ -3042,6 +3146,15 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             format!("Beta data directory switched and applied; conflicting files in the default folder were safely backed up to {backup}"),
         ));
     }
+    if let Some(backup) = s.strip_prefix(
+        "数据目录已切换并立即生效；默认目录中原有的同名旧文件已安全备份至 ",
+    ) {
+        return Some(pick(
+            locale,
+            format!("資料目錄已切換並立即生效；預設目錄中原有的同名舊檔案已安全備份至 {backup}"),
+            format!("Data directory switched and applied; conflicting files in the default folder were safely backed up to {backup}"),
+        ));
+    }
     if let Some(name) = strip_surround(
         s,
         "确认卸载“",
@@ -3052,6 +3165,18 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             locale,
             format!("確認卸載「{nt}」嗎？卸載後會立即釋放記憶體/顯示卡記憶體並刪除本機模型檔案，下次使用需重新下載。"),
             format!("Uninstall \"{nt}\"? This frees RAM/VRAM and deletes local files; re-download is required for future use."),
+        ));
+    }
+    if let Some(name) = strip_surround(
+        s,
+        "确认卸载“",
+        "”吗？卸载后会立即释放统一内存并删除本地模型文件，下次使用需重新下载。",
+    ) {
+        let nt = sub_name(name);
+        return Some(pick(
+            locale,
+            format!("確認卸載「{nt}」嗎？卸載後會立即釋放統一記憶體並刪除本機模型檔案，下次使用需重新下載。"),
+            format!("Uninstall \"{nt}\"? This frees unified memory and deletes local files; re-download is required for future use."),
         ));
     }
     if let Some(name) = strip_surround(
@@ -3242,6 +3367,48 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
     }
 
     // 常见前缀错误 / 状态消息（"<中文前缀>：<详情>"）
+    if s.contains("tccutil ") && s.contains('；') {
+        let parts: Vec<String> = s.split('；').map(sub).collect();
+        let joined = parts.join(if locale == Locale::En { "; " } else { "；" });
+        if joined != s {
+            return Some(joined);
+        }
+    }
+    if let Some((svc, err)) =
+        split_pattern(s, "启动 tccutil 清理失效 ", " 权限记录失败：", "")
+    {
+        let et = sub(err);
+        return Some(pick(
+            locale,
+            format!("啟動 tccutil 清理失效 {svc} 權限紀錄失敗：{et}"),
+            format!("Failed to launch tccutil to reset stale {svc} permission: {et}"),
+        ));
+    }
+    if let Some((svc, status)) =
+        split_pattern(s, "tccutil 清理失效 ", " 权限记录返回失败状态：", "")
+    {
+        return Some(pick(
+            locale,
+            format!("tccutil 清理失效 {svc} 權限紀錄傳回失敗狀態：{status}"),
+            format!("tccutil failed to reset stale {svc} permission ({status})"),
+        ));
+    }
+    if let Some(svc) = strip_surround(s, "tccutil 清理失效 ", " 权限记录超时") {
+        return Some(pick(
+            locale,
+            format!("tccutil 清理失效 {svc} 權限紀錄逾時"),
+            format!("tccutil timed out resetting stale {svc} permission"),
+        ));
+    }
+    if let Some((svc, err)) = split_pattern(s, "等待 tccutil 清理 ", " 退出失败：", "") {
+        let et = sub(err);
+        return Some(pick(
+            locale,
+            format!("等待 tccutil 清理 {svc} 結束失敗：{et}"),
+            format!("Failed waiting for tccutil to reset {svc}: {et}"),
+        ));
+    }
+
     const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
         ("macOS 系统音频采集已停止：", "macOS 系統音訊擷取已停止：", "macOS system audio capture stopped: "),
         ("实时翻译配置无效：", "即時翻譯設定無效：", "Invalid live translation config: "),
@@ -3353,11 +3520,23 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
         ("测试版数据目录写入校验失败：", "測試版資料目錄寫入驗證失敗：", "Beta data directory write check failed: "),
         ("安装包文件名非法：", "安裝套件檔案名稱非法：", "Invalid installer filename: "),
         ("安装包扩展名与当前平台不匹配：", "安裝套件副檔名與目前平台不相符：", "Installer extension does not match current platform: "),
+        ("读取安装包文件失败：", "讀取安裝套件檔案失敗：", "Failed to read installer file: "),
+        ("校验安装包失败：", "驗證安裝套件失敗：", "Failed to verify installer: "),
+        ("启动安装程序失败：", "啟動安裝程式失敗：", "Failed to launch installer: "),
+        ("打开安装包失败：", "開啟安裝套件失敗：", "Failed to open installer: "),
+        ("创建软件播放音频流失败：", "建立軟體播放音訊串流失敗：", "Failed to create audio playback stream: "),
+        ("读取播放设备音频配置失败：", "讀取播放裝置音訊設定失敗：", "Failed to read playback device audio config: "),
+        ("播放设备使用暂不支持的采样格式：", "播放裝置使用暫不支援的取樣格式：", "Playback device uses an unsupported sample format: "),
+        ("无法启动软件音频播放线程：", "無法啟動軟體音訊播放執行緒：", "Failed to start audio playback thread: "),
         ("本地字幕服务已中断：", "本機字幕服務已中斷：", "Local subtitle server interrupted: "),
         ("快捷键抓拍注册失败：", "快捷鍵抓拍註冊失敗：", "Failed to register capture hotkey: "),
         ("启动服务进程失败：", "啟動服務程序失敗：", "Failed to start service process: "),
         ("大语言模型请求失败：", "大型語言模型請求失敗：", "LLM request failed: "),
         ("无法打开系统设置：", "無法開啟系統設定：", "Unable to open System Settings: "),
+        ("重置权限失败：", "重設權限失敗：", "Failed to reset permissions: "),
+        ("无法启动指向测试：", "無法啟動指向測試：", "Failed to start pointer probe: "),
+        ("无效的 macOS Bundle ID：", "無效的 macOS Bundle ID：", "Invalid macOS Bundle ID: "),
+        ("不支持重置的 macOS 权限服务：", "不支援重設的 macOS 權限服務：", "Unsupported macOS permission service for reset: "),
         ("模型调用失败：", "模型呼叫失敗：", "Model request failed: "),
         ("网络请求失败：", "網路請求失敗：", "Network request failed: "),
         ("插件执行失败：", "外掛執行失敗：", "Plugin execution failed: "),
@@ -3904,6 +4083,69 @@ mod tests {
         assert_eq!(
             t_for(Locale::En, "无法打开数据目录：权限不足"),
             "Failed to open data folder: Permission denied"
+        );
+        assert_eq!(
+            t_for(Locale::En, "第 1 次 · 2.5 秒 · Safari"),
+            "#1 · 2.5s · Safari"
+        );
+        assert_eq!(
+            t_for(Locale::En, "提交（按坐标取行，14 ms）"),
+            "提交 (Line by coords, 14 ms)"
+        );
+        assert_eq!(
+            t_for(Locale::ZhHant, "提交（按坐标取行，14 ms）"),
+            "提交（依座標取行，14 ms）"
+        );
+        assert_eq!(t_for(Locale::En, "控件 240×32"), "Control 240×32");
+        assert_eq!(t_for(Locale::ZhHant, "控件 240×32"), "控制項 240×32");
+        assert_eq!(
+            t_for(Locale::En, "无法启动指向测试：权限不足"),
+            "Failed to start pointer probe: Permission denied"
+        );
+        assert_eq!(t_for(Locale::En, "按住 快捷键"), "Hold Shortcuts");
+        assert_eq!(t_for(Locale::ZhHant, "按住 快捷键"), "按住 快捷鍵");
+        assert_eq!(t_for(Locale::En, "按一下 快捷键"), "Press Shortcuts");
+        assert_eq!(
+            t_for(Locale::En, "指向测试状态锁失败"),
+            "Failed to lock pointer probe state"
+        );
+        assert_eq!(
+            t_for(Locale::En, "指向测试正在进行"),
+            "Pointer probe is already running"
+        );
+        assert_eq!(
+            t_for(Locale::En, "当前进程未以 .app 应用包运行，缺少有效 Bundle ID"),
+            "App is not running from a .app bundle; valid Bundle ID is missing"
+        );
+        assert_eq!(
+            t_for(Locale::En, "tccutil 清理失效 Accessibility 权限记录超时"),
+            "tccutil timed out resetting stale Accessibility permission"
+        );
+        assert_eq!(
+            t_for(Locale::En, "新版本 v1.2.3 安装包已校验就绪，点击打开安装包"),
+            "v1.2.3 installer verified and ready. Click to open installer."
+        );
+        assert_eq!(
+            t_for(Locale::En, "打开安装包失败（退出码 1）"),
+            "Failed to open installer (exit code 1)"
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "确认卸载“Paraformer”吗？卸载后会立即释放统一内存并删除本地模型文件，下次使用需重新下载。"
+            ),
+            "Uninstall \"Paraformer\"? This frees unified memory and deletes local files; re-download is required for future use."
+        );
+        assert_eq!(
+            t_for(
+                Locale::En,
+                "要立即释放“Paraformer”占用的统一内存吗？模型文件会保留，下次使用时重新加载。正在使用的识别模型会在任务结束后释放。"
+            ),
+            "Release unified memory used by \"Paraformer\" now? Model files remain on disk and reload on next use. Active ASR models release after the task ends."
+        );
+        assert_eq!(
+            t_for(Locale::En, "这台电脑的统一内存不够，建议至少 16 GB 统一内存"),
+            "Insufficient Unified Memory on this device; at least 16 GB Unified Memory recommended"
         );
         // 未知用户内容原样保留
         assert_eq!(

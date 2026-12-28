@@ -29,6 +29,21 @@ const fn hit(
     }
 }
 
+#[cfg(target_os = "macos")]
+const USAGE_WORDS: &str = "识别模型 智能模型 大模型 llm 翻译模型 字幕 转写 助手 语音输入 默认模型 Apple Speech 系统本地识别 usage model asr translation transcription";
+#[cfg(not(target_os = "macos"))]
+const USAGE_WORDS: &str = "识别模型 智能模型 大模型 llm 翻译模型 字幕 转写 助手 语音输入 默认模型 usage model asr translation transcription";
+
+#[cfg(target_os = "macos")]
+const SILENT_START_WORDS: &str = "直接驻留托盘 菜单栏 状态栏 隐藏主窗口 后台 silent tray menu bar status bar";
+#[cfg(not(target_os = "macos"))]
+const SILENT_START_WORDS: &str = "直接驻留托盘 隐藏主窗口 后台 silent tray";
+
+#[cfg(target_os = "macos")]
+const ENV_STATUS_WORDS: &str = "麦克风 权限 辅助功能 屏幕录制 输入监控 TCC 检查 运行环境 setup status environment accessibility screen recording input monitoring";
+#[cfg(not(target_os = "macos"))]
+const ENV_STATUS_WORDS: &str = "麦克风 权限 检查 运行环境 setup status environment";
+
 const ITEMS: &[Hit] = &[
     hit(
         Page::Captions,
@@ -149,7 +164,7 @@ const ITEMS: &[Hit] = &[
         "用途",
         "各功能使用的模型",
         "语音输入",
-        "识别模型 智能模型 大模型 llm 翻译模型 字幕 转写 助手 语音输入 默认模型 usage model asr translation transcription",
+        USAGE_WORDS,
     ),
     hit(
         Models,
@@ -357,7 +372,7 @@ const ITEMS: &[Hit] = &[
         "静默启动",
         "启动设置",
         "静默启动",
-        "直接驻留托盘 隐藏主窗口 后台 silent tray",
+        SILENT_START_WORDS,
     ),
     hit(
         Settings,
@@ -389,7 +404,7 @@ const ITEMS: &[Hit] = &[
         "环境状态",
         "使用引导",
         "使用引导",
-        "麦克风 权限 检查 运行环境 setup status environment",
+        ENV_STATUS_WORDS,
     ),
     hit(
         Settings,
@@ -699,6 +714,23 @@ pub fn field(s: Studio, target: Target) -> View {
         }
     });
     let close = move || open.set(false);
+    effect(move || {
+        if outgoing()
+            || s.layout.get() != Layout::Pro
+            || s.page.get() != Settings
+            || s.modal.get().is_some()
+            || s.shortcut_conflict.get().is_some()
+            || s.recording_key.get().is_some()
+        {
+            return;
+        }
+        on_key("mod+f", move |_| {
+            input.focus();
+            if !query.with_untracked(|q| q.trim().is_empty()) {
+                open.set(true);
+            }
+        });
+    });
     #[cfg(windows)]
     if s.preview && std::env::args_os().nth(11).is_some_and(|v| v == "search") {
         query.set("模型".into());
@@ -862,7 +894,7 @@ pub fn field(s: Studio, target: Target) -> View {
                                     )
                                     .child(
                                         view()
-                                            .rounded_full()
+                                            .rounded(px(4.))
                                             .px(px(6.))
                                             .py(px(2.))
                                             .border_1()
@@ -906,5 +938,15 @@ mod tests {
         assert_eq!(matches("模型对比")[0].tab, 3);
         assert_eq!(matches("Fun-ASR")[0].tab, 1);
         assert!(matches("   ").is_empty());
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(matches("Apple Speech")[0].page, Models);
+            assert_eq!(matches("系统本地识别")[0].page, Models);
+            assert_eq!(matches("辅助功能")[0].label, "环境状态");
+            assert_eq!(matches("屏幕录制")[0].label, "环境状态");
+            assert_eq!(matches("输入监控")[0].label, "环境状态");
+            assert_eq!(matches("TCC")[0].label, "环境状态");
+            assert_eq!(matches("菜单栏")[0].label, "静默启动");
+        }
     }
 }

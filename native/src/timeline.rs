@@ -29,6 +29,14 @@ fn parse_clock(value: &str) -> Option<u64> {
 const SCALE: f32 = 60.;
 const ZOOM: [f32; 6] = [0.5, 0.75, 1., 1.5, 2., 3.];
 
+fn timeline_zoom_modifier(mods: nsh_core::keymap::Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        mods.cmd || mods.ctrl
+    } else {
+        mods.ctrl
+    }
+}
+
 pub fn menu(s:Studio, shown:Signal<bool>, trigger:View, above:bool, width:f32, body:impl Fn()->View+'static)->View{
     let t=theme();
     let anchor=element_ref();
@@ -150,7 +158,7 @@ impl Timeline {
         let gap = signal("500".to_string());
         let attach = |text: &'static str, index: Signal<usize>, hint: &'static str| {
             view()
-                .rounded_full()
+                .rounded(px(4.))
                 .border_1()
                 .border_color(rgb(t.line))
                 .px(px(8.))
@@ -226,19 +234,27 @@ impl Timeline {
             .child(attach(
                 "时间轴",
                 self.zoom,
-                "按住 Ctrl 并滚动鼠标滚轮可缩放时间轴。",
+                if cfg!(target_os = "macos") {
+                    "按住 ⌘ 并滚动鼠标滚轮可缩放时间轴。"
+                } else {
+                    "按住 Ctrl 并滚动鼠标滚轮可缩放时间轴。"
+                },
             ))
             .child(attach(
                 "波形",
                 self.amplitude,
-                "按住 Alt 并滚动鼠标滚轮可缩放波形。",
+                if cfg!(target_os = "macos") {
+                    "按住 ⌥ 并滚动鼠标滚轮可缩放波形。"
+                } else {
+                    "按住 Alt 并滚动鼠标滚轮可缩放波形。"
+                },
             ))
             .child(
                 view()
                     .flex_row()
                     .gap(px(6.))
                     .items_center()
-                    .rounded_full()
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(rgb(t.line))
                     .px(px(8.))
@@ -360,7 +376,7 @@ impl Timeline {
         let pan_anchor = stored(None::<(f32, f32)>);
         view()
             .h(px(119.))
-            .bg(rgb(t.bg))
+            .bg(t.canvas_bg())
             .flex_none()
             .border_b_1()
             .border_color(rgb(t.line))
@@ -443,7 +459,7 @@ impl Timeline {
                                     }
                                 };
                                 let current = offset.get_untracked();
-                                let x = if e.modifiers.ctrl {
+                                let x = if timeline_zoom_modifier(e.modifiers) {
                                     self.zoom_handled_at.replace(Some(std::time::Instant::now()));
                                     let idx = next(self.zoom.get_untracked());
                                     let ratio = ZOOM[idx] / ZOOM[self.zoom.get_untracked()];
@@ -1230,13 +1246,13 @@ impl Timeline {
                                                 .gap(px(10.))
                                                 .px(px(16.))
                                                 .bg(move || {
-                                                    rgb(if playing.get() == Some(i) {
-                                                        t.soft
+                                                    if playing.get() == Some(i) {
+                                                        rgb(t.soft)
                                                     } else if hovered.get() {
-                                                        t.well
+                                                        rgb(t.well)
                                                     } else {
-                                                        t.bg
-                                                    })
+                                                        t.canvas_bg()
+                                                    }
                                                 })
                                                 .on_mouse_enter(move |_: &MouseEvent| {
                                                     hovered.set(true)
@@ -1815,7 +1831,8 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
         .min_h(px(0.))
         .when(!inline, |v| v.flex_1())
         .on_wheel(move |e: &WheelEvent| {
-            if !e.modifiers.ctrl && !e.modifiers.alt {
+            let zoom_mod = timeline_zoom_modifier(e.modifiers);
+            if !zoom_mod && !e.modifiers.alt {
                 return;
             }
             if ctl
@@ -1840,7 +1857,7 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                     n.saturating_sub(1)
                 }
             };
-            if e.modifiers.ctrl {
+            if zoom_mod {
                 ctl.zoom.update(|z| *z = next(*z));
             } else if e.modifiers.alt {
                 ctl.amplitude.update(|a| *a = next(*a));

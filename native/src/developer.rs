@@ -2549,7 +2549,11 @@ fn start_dev_api_server(preferred_port: Option<u16>, persist_token: bool) -> Opt
             {
                 Ok(Json(crate::pointer::api_current()))
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                Ok(Json(macos_pointer::api_current()))
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 Ok(Json(serde_json::json!({
                     "status": "idle",
@@ -2575,12 +2579,22 @@ fn start_dev_api_server(preferred_port: Option<u16>, persist_token: bool) -> Opt
                     )),
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                match macos_pointer::api_start(seconds) {
+                    Ok(res) => Ok((StatusCode::OK, Json(res))),
+                    Err(err) => Ok((
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": err })),
+                    )),
+                }
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let _ = seconds;
                 Ok((
                     StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": "指向测试目前只支持 Windows" })),
+                    Json(serde_json::json!({ "error": "当前平台不支持指向测试" })),
                 ))
             }
         }
@@ -4362,7 +4376,7 @@ const NATIVE_WINDOW_GROUPS: &[WindowGroup] = &[
     WindowGroup {
         key: "indicator",
         title: "语音输入胶囊",
-        hint: "在 Windows 上，智能处理中可以把鼠标移到胶囊上、点一下，看悬停和点击的反馈；Mac 上胶囊不响应鼠标。",
+        hint: "智能处理中可以把鼠标移到胶囊上、点一下，看悬停和点击的反馈。",
         scenes: &[
             ("recording", "录音"),
             ("processing", "处理中"),
@@ -4487,6 +4501,775 @@ fn windows(s: Studio) -> View {
     )
 }
 
+#[cfg(target_os = "macos")]
+mod macos_pointer {
+    use super::*;
+    use crate::context::dynamic::{PointerTracker, phrase_around, phrase_at};
+    use crate::macos_native::{
+        MacAccessibilityBounds, MacPointerElement, focused_input_is_secure, frontmost_window,
+        input_state, point_over_own_window, pointer_element,
+    };
+    use serde::Serialize;
+    use std::time::Duration;
+
+    const SECONDS: [u64; 3] = [10, 15, 30];
+    const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+    const TRACK_INTERVAL: Duration = Duration::from_millis(33);
+    const PROBE_COUNTDOWN_MS: u64 = 3000;
+
+    #[derive(Clone, Debug, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Sample {
+        t_ms: u64,
+        x: i32,
+        y: i32,
+        uia_ms: u64,
+        app_name: String,
+        source: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rect: Option<[i32; 4]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Pointing {
+        t_ms: u64,
+        x: i32,
+        y: i32,
+        app_name: String,
+        result: Option<String>,
+        source: Option<String>,
+        result_ms: u64,
+        ocr_text: Option<String>,
+        ocr_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        line: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        offset: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        element_text: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rect: Option<[i32; 4]>,
+    }
+
+    #[derive(Clone, Debug, Default, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProbeReport {
+        samples: Vec<Sample>,
+        pointings: Vec<Pointing>,
+        uia_p50_ms: u64,
+        uia_max_ms: u64,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ProbePhase {
+        Idle,
+        Waiting,
+        Running,
+        Done,
+        Failed,
+    }
+
+    impl ProbePhase {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Idle => "idle",
+                Self::Waiting => "waiting",
+                Self::Running => "running",
+                Self::Done => "done",
+                Self::Failed => "failed",
+            }
+        }
+    }
+
+    struct ProbeState {
+        phase: ProbePhase,
+        seconds: u64,
+        display_status: String,
+        file: Option<String>,
+        write_error: Option<String>,
+        error: Option<String>,
+        report: Option<ProbeReport>,
+        cancel: Option<Arc<AtomicBool>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Default for ProbeState {
+        fn default() -> Self {
+            Self {
+                phase: ProbePhase::Idle,
+                seconds: 15,
+                display_status: String::new(),
+                file: None,
+                write_error: None,
+                error: None,
+                report: None,
+                cancel: None,
+                worker: None,
+            }
+        }
+    }
+
+    fn probe_state() -> &'static Mutex<ProbeState> {
+        static STATE: OnceLock<Mutex<ProbeState>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(ProbeState::default()))
+    }
+
+    fn is_probe_active() -> bool {
+        probe_state()
+            .lock()
+            .ok()
+            .is_some_and(|st| matches!(st.phase, ProbePhase::Waiting | ProbePhase::Running))
+    }
+
+    fn bounds_to_rect(b: &MacAccessibilityBounds) -> [i32; 4] {
+        [
+            b.x.round() as i32,
+            b.y.round() as i32,
+            (b.x + b.width).round() as i32,
+            (b.y + b.height).round() as i32,
+        ]
+    }
+
+    fn utf16_to_char_index(line: &str, utf16_offset: usize) -> usize {
+        let mut units = 0usize;
+        let mut char_idx = 0usize;
+        for (ci, ch) in line.chars().enumerate() {
+            char_idx = ci;
+            let next = units + ch.len_utf16();
+            if utf16_offset < next {
+                break;
+            }
+            units = next;
+        }
+        char_idx
+    }
+
+    fn resolve_ax_phrase(el: &MacPointerElement, x: f64) -> Option<(String, &'static str)> {
+        if el.secure || el.source == "focusedInput" {
+            return None;
+        }
+        let (text, src) = match el.source.as_str() {
+            "text" => {
+                let phrase = el.line.as_deref().and_then(|line| {
+                    phrase_around(line, utf16_to_char_index(line, el.offset.unwrap_or(0)))
+                })?;
+                (phrase, "text")
+            }
+            "control" => {
+                let raw = el.text.as_deref()?.trim();
+                let ratio = el
+                    .rect
+                    .as_ref()
+                    .filter(|r| r.width > 1.0)
+                    .map(|r| ((x - r.x) / r.width).clamp(0.0, 1.0) as f32)
+                    .unwrap_or(0.5);
+                let phrase = phrase_at(raw, ratio).unwrap_or_else(|| raw.to_owned());
+                (phrase, "control")
+            }
+            _ => {
+                let raw = el.line.as_deref().or(el.text.as_deref())?.trim();
+                (raw.to_owned(), "control")
+            }
+        };
+        let cleaned: String = text.trim().chars().take(200).collect();
+        (!cleaned.is_empty()).then_some((cleaned, src))
+    }
+
+    fn run_probe(duration: Duration, cancelled: &AtomicBool) -> Result<ProbeReport, String> {
+        if !crate::onboarding::mac_perm::accessibility_granted() {
+            return Err("指向测试需要「辅助功能」权限，请先在系统设置中授权".into());
+        }
+        let started = Instant::now();
+        let initial = input_state()
+            .map(|st| (st.x.round() as i32, st.y.round() as i32))
+            .unwrap_or_default();
+        let mut tracker = PointerTracker::new(initial);
+        let mut report = ProbeReport::default();
+        let mut next_sample = started;
+        while started.elapsed() < duration && !cancelled.load(Ordering::Acquire) {
+            std::thread::sleep(TRACK_INTERVAL);
+            if cancelled.load(Ordering::Acquire) || started.elapsed() >= duration {
+                break;
+            }
+            let Some(st) = input_state() else {
+                continue;
+            };
+            let (x, y) = (st.x.round() as i32, st.y.round() as i32);
+            let t_ms = started.elapsed().as_millis() as u64;
+            if point_over_own_window(st.x, st.y) {
+                tracker = PointerTracker::new((x, y));
+                next_sample = Instant::now();
+                continue;
+            }
+            let Ok(fg) = frontmost_window() else {
+                continue;
+            };
+            if fg.process_id == 0
+                || fg.process_id == std::process::id()
+                || crate::context::sensitive(&fg.app_name)
+                || crate::context::sensitive(&fg.process_name)
+                || focused_input_is_secure(fg.process_id).unwrap_or(true)
+            {
+                tracker = PointerTracker::new((x, y));
+                next_sample = Instant::now();
+                continue;
+            }
+            if Instant::now() >= next_sample {
+                next_sample = Instant::now() + SAMPLE_INTERVAL;
+                let sampled = Instant::now();
+                match pointer_element(st.x, st.y, fg.process_id) {
+                    Ok(el) => {
+                        let uia_ms = sampled.elapsed().as_millis() as u64;
+                        let rect = el.rect.as_ref().map(bounds_to_rect);
+                        let text = if el.secure {
+                            None
+                        } else {
+                            el.line
+                                .or(el.text)
+                                .map(|v| v.trim().chars().take(120).collect::<String>())
+                                .filter(|v| !v.is_empty())
+                        };
+                        report.samples.push(Sample {
+                            t_ms,
+                            x,
+                            y,
+                            uia_ms,
+                            app_name: fg.app_name.clone(),
+                            source: el.source,
+                            text,
+                            rect,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        report.samples.push(Sample {
+                            t_ms,
+                            x,
+                            y,
+                            uia_ms: sampled.elapsed().as_millis() as u64,
+                            app_name: fg.app_name.clone(),
+                            source: String::new(),
+                            text: None,
+                            rect: None,
+                            error: Some(err),
+                        });
+                    }
+                }
+            }
+            let Some(((px, py), _gesture)) = tracker.push(t_ms, x, y) else {
+                continue;
+            };
+            if cancelled.load(Ordering::Acquire) || started.elapsed() >= duration {
+                break;
+            }
+            let ax_start = Instant::now();
+            let ax_res = pointer_element(px as f64, py as f64, fg.process_id);
+            let ax_ms = ax_start.elapsed().as_millis() as u64;
+            if let Ok(ref el) = ax_res
+                && (el.secure || el.source == "focusedInput")
+            {
+                continue;
+            }
+            let ax_found = ax_res
+                .as_ref()
+                .ok()
+                .and_then(|el| resolve_ax_phrase(el, px as f64));
+            // AX 查询失败时无法确认目标非密码框，按 fail-closed 跳过本次截屏 OCR。
+            let (ocr_text, ocr_ms) = if ax_res.is_ok() {
+                let ocr_start = Instant::now();
+                let text =
+                    crate::context::pointer_crop_ocr_macos(fg.window_id, px as f64, py as f64)
+                        .map(|v| v.chars().take(200).collect::<String>());
+                (text, ocr_start.elapsed().as_millis() as u64)
+            } else {
+                (None, 0)
+            };
+            if cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            let (result, source, result_ms) = if let Some((text, src)) = ax_found {
+                (Some(text), Some(src.to_owned()), ax_ms)
+            } else if let Some(ref text) = ocr_text {
+                (Some(text.clone()), Some("ocr".to_owned()), ax_ms + ocr_ms)
+            } else {
+                (None, None, ax_ms + ocr_ms)
+            };
+            let (line, offset, element_text, rect) = match ax_res {
+                Ok(el) => (
+                    el.line,
+                    el.offset,
+                    el.text,
+                    el.rect.as_ref().map(bounds_to_rect),
+                ),
+                Err(_) => (None, None, None, None),
+            };
+            report.pointings.push(Pointing {
+                t_ms,
+                x: px,
+                y: py,
+                app_name: fg.app_name,
+                result,
+                source,
+                result_ms,
+                ocr_text,
+                ocr_ms,
+                line,
+                offset,
+                element_text,
+                rect,
+            });
+        }
+        let mut times: Vec<u64> = report.samples.iter().map(|s| s.uia_ms).collect();
+        times.sort_unstable();
+        report.uia_p50_ms = times.get(times.len() / 2).copied().unwrap_or(0);
+        report.uia_max_ms = times.last().copied().unwrap_or(0);
+        Ok(report)
+    }
+
+    fn save_probe_report(data: &ProbeReport) -> (Option<String>, Option<String>) {
+        let Some(dir) = directory() else {
+            return (
+                None,
+                Some(
+                    if crate::identity::IS_BETA {
+                        "无法定位测试版数据目录"
+                    } else {
+                        "无法定位数据目录"
+                    }
+                    .into(),
+                ),
+            );
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!("pointer-probe-{stamp}.json"));
+        let path_str = path.display().to_string();
+        let res = std::fs::create_dir_all(&dir).and_then(|_| {
+            let bytes = serde_json::to_vec_pretty(data).map_err(std::io::Error::other)?;
+            std::fs::write(&path, bytes)
+        });
+        match res {
+            Ok(()) => (Some(path_str), None),
+            Err(e) => (Some(path_str), Some(e.to_string())),
+        }
+    }
+
+    fn start_probe_shared(
+        seconds: u64,
+        thread_name: &'static str,
+    ) -> Result<serde_json::Value, String> {
+        if !crate::onboarding::mac_perm::accessibility_granted() {
+            return Err("指向测试需要「辅助功能」权限，请先在系统设置中授权".into());
+        }
+        let seconds = seconds.clamp(3, 60);
+        let token = Arc::new(AtomicBool::new(false));
+        let prev_worker = {
+            let mut st = probe_state()
+                .lock()
+                .map_err(|_| "指向测试状态锁失败".to_owned())?;
+            if matches!(st.phase, ProbePhase::Waiting | ProbePhase::Running) {
+                return Err("指向测试正在进行".into());
+            }
+            st.phase = ProbePhase::Waiting;
+            st.seconds = seconds;
+            st.display_status = "3 秒后开始，请切到要测试的软件".into();
+            st.file = None;
+            st.write_error = None;
+            st.error = None;
+            st.report = None;
+            st.cancel = Some(token.clone());
+            st.worker.take()
+        };
+        let worker_res = std::thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                if let Some(handle) = prev_worker {
+                    let _ = handle.join();
+                }
+                for _ in 0..30 {
+                    if token.load(Ordering::Acquire) {
+                        if let Ok(mut st) = probe_state().lock()
+                            && st.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &token))
+                        {
+                            st.phase = ProbePhase::Idle;
+                            st.display_status.clear();
+                            st.cancel = None;
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if let Ok(mut st) = probe_state().lock()
+                    && st.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &token))
+                {
+                    st.phase = ProbePhase::Running;
+                    st.display_status = "正在记录，晃动或停住鼠标指着要测的地方".into();
+                }
+                let result = run_probe(Duration::from_secs(seconds), &token);
+                if token.load(Ordering::Acquire) {
+                    if let Ok(mut st) = probe_state().lock()
+                        && st.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &token))
+                    {
+                        st.phase = ProbePhase::Idle;
+                        st.display_status.clear();
+                        st.cancel = None;
+                    }
+                    return;
+                }
+                match result {
+                    Ok(data) => {
+                        let (file, write_error) = save_probe_report(&data);
+                        if let Ok(mut st) = probe_state().lock()
+                            && st.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &token))
+                        {
+                            st.phase = ProbePhase::Done;
+                            st.file = file;
+                            st.write_error = write_error;
+                            st.error = None;
+                            st.report = Some(data);
+                            st.display_status.clear();
+                            st.cancel = None;
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut st) = probe_state().lock()
+                            && st.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &token))
+                        {
+                            st.phase = ProbePhase::Failed;
+                            st.error = Some(e.clone());
+                            st.display_status = format!("失败：{e}");
+                            st.cancel = None;
+                        }
+                    }
+                }
+            });
+        match worker_res {
+            Ok(handle) => {
+                if let Ok(mut st) = probe_state().lock() {
+                    st.worker = Some(handle);
+                }
+                Ok(api_current())
+            }
+            Err(err) => {
+                if let Ok(mut st) = probe_state().lock() {
+                    st.phase = ProbePhase::Idle;
+                    st.display_status.clear();
+                    st.cancel = None;
+                }
+                Err(format!("无法启动指向测试：{err}"))
+            }
+        }
+    }
+
+    fn stop_probe_shared() {
+        if let Ok(st) = probe_state().lock()
+            && let Some(tok) = st.cancel.as_ref()
+        {
+            tok.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn api_current() -> serde_json::Value {
+        let Ok(st) = probe_state().lock() else {
+            return serde_json::json!({ "status": "idle" });
+        };
+        match st.phase {
+            ProbePhase::Idle => serde_json::json!({
+                "status": ProbePhase::Idle.as_str(),
+            }),
+            ProbePhase::Waiting => serde_json::json!({
+                "status": ProbePhase::Waiting.as_str(),
+                "seconds": st.seconds,
+                "countdownMs": PROBE_COUNTDOWN_MS,
+            }),
+            ProbePhase::Running => serde_json::json!({
+                "status": ProbePhase::Running.as_str(),
+                "seconds": st.seconds,
+            }),
+            ProbePhase::Failed => serde_json::json!({
+                "status": ProbePhase::Failed.as_str(),
+                "error": st.error,
+            }),
+            ProbePhase::Done => {
+                let report = st
+                    .report
+                    .as_ref()
+                    .and_then(|r| serde_json::to_value(r).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                serde_json::json!({
+                    "status": ProbePhase::Done.as_str(),
+                    "seconds": st.seconds,
+                    "file": st.file,
+                    "writeError": st.write_error,
+                    "report": report,
+                })
+            }
+        }
+    }
+
+    pub(super) fn api_start(seconds: u64) -> Result<serde_json::Value, String> {
+        start_probe_shared(seconds, "dev-pointer-probe-mac")
+    }
+
+    fn report_view(data: &ProbeReport) -> View {
+        let t = theme();
+        let reading = |name: &str, value: String| {
+            row(
+                name,
+                view()
+                    .max_w(relative(0.72))
+                    .child(line(value.clone(), 13., t.fg).truncate())
+                    .tooltip(tip(value)),
+            )
+        };
+        let mut body = view().flex_col().child(line(
+            format!(
+                "采样 {} 次，认出指向 {} 次；取控件中位 {} ms，最慢 {} ms",
+                data.samples.len(),
+                data.pointings.len(),
+                data.uia_p50_ms,
+                data.uia_max_ms
+            ),
+            12.,
+            t.muted,
+        ));
+        for (i, p) in data.pointings.iter().enumerate() {
+            let source = match p.source.as_deref() {
+                Some("text") => "按坐标取行",
+                Some("control") => "控件名称",
+                Some("ocr") => "截图识别",
+                _ => "",
+            };
+            let actual = p.result.as_ref().map_or_else(
+                || format!("没取到（{} ms）", p.result_ms),
+                |v| format!("{v}（{source}，{} ms）", p.result_ms),
+            );
+            let element_desc = match (p.element_text.as_deref(), p.rect) {
+                (Some(text), Some([l, top, r, b])) if !text.trim().is_empty() => {
+                    format!("「{}」 {}×{}", text.trim(), r - l, b - top)
+                }
+                (_, Some([l, top, r, b])) => format!("控件 {}×{}", r - l, b - top),
+                (Some(text), None) if !text.trim().is_empty() => format!("「{}」", text.trim()),
+                _ => "取不到".into(),
+            };
+            body = body
+                .child(group(&format!(
+                    "第 {} 次 · {:.1} 秒 · {}",
+                    i + 1,
+                    p.t_ms as f32 / 1000.,
+                    p.app_name
+                )))
+                .child(reading("实际取到", actual))
+                .child(reading(
+                    "只用截图识别（控件内）",
+                    format!(
+                        "{}（{} ms）",
+                        p.ocr_text.as_deref().unwrap_or("没取到"),
+                        p.ocr_ms
+                    ),
+                ))
+                .child(reading(
+                    "光标所在的整行",
+                    p.line.as_ref().map_or_else(
+                        || "取不到".into(),
+                        |l| {
+                            if let Some(off) = p.offset {
+                                format!("第 {} 个字 ｜ {l}", utf16_to_char_index(l, off) + 1)
+                            } else {
+                                l.clone()
+                            }
+                        },
+                    ),
+                ))
+                .child(reading("光标下的控件", element_desc));
+        }
+        body
+    }
+
+    pub(super) fn page(s: Studio) -> View {
+        let duration = signal(1usize);
+        let active = signal(is_probe_active());
+        let stopping = signal(false);
+        let status = signal(
+            probe_state()
+                .lock()
+                .map(|g| g.display_status.clone())
+                .unwrap_or_default(),
+        );
+        let saved_path = signal(
+            probe_state()
+                .lock()
+                .ok()
+                .and_then(|g| g.file.clone())
+                .unwrap_or_default(),
+        );
+        let rev = signal(0u64);
+        let report = stored(probe_state().lock().ok().and_then(|g| g.report.clone()));
+        if !s.preview {
+            let poll_gen = stored(0u64);
+            cleanup(move || {
+                poll_gen.with(|g| *g = g.wrapping_add(1));
+            });
+            effect(move || {
+                let _ = rev.get();
+                let epoch = poll_gen.with(|g| {
+                    *g = g.wrapping_add(1);
+                    *g
+                });
+                if !is_probe_active() {
+                    if active.get_untracked() {
+                        let (display, last_report, last_file) = probe_state()
+                            .lock()
+                            .map(|g| {
+                                (
+                                    g.display_status.clone(),
+                                    g.report.clone(),
+                                    g.file.clone(),
+                                )
+                            })
+                            .unwrap_or((String::new(), None, None));
+                        active.set(false);
+                        stopping.set(false);
+                        status.set(display);
+                        if last_report.is_some() {
+                            report.replace(last_report);
+                        }
+                        saved_path.set(last_file.unwrap_or_default());
+                    }
+                    return;
+                }
+                spawn(async move {
+                    timer(Duration::from_millis(300)).await;
+                    if poll_gen.get() != epoch || s.exiting.get() {
+                        return;
+                    }
+                    let (running, display, last_report, last_file) = probe_state()
+                        .lock()
+                        .map(|g| {
+                            let running =
+                                matches!(g.phase, ProbePhase::Waiting | ProbePhase::Running);
+                            (
+                                running,
+                                g.display_status.clone(),
+                                if !running { g.report.clone() } else { None },
+                                if !running { g.file.clone() } else { None },
+                            )
+                        })
+                        .unwrap_or((false, String::new(), None, None));
+                    if !active.try_set(running) {
+                        return;
+                    }
+                    if !running {
+                        let _ = stopping.try_set(false);
+                    }
+                    let _ = status.try_set(display);
+                    if !running {
+                        if last_report.is_some() {
+                            report.replace(last_report);
+                        }
+                        let _ = saved_path.try_set(last_file.unwrap_or_default());
+                    }
+                    if let Some(n) = rev.try_get() {
+                        let _ = rev.try_set(n.wrapping_add(1));
+                    }
+                });
+            });
+        }
+        let start = move || {
+            if s.preview || active.get_untracked() || s.exiting.get() {
+                return;
+            }
+            let seconds = SECONDS[duration.get_untracked()];
+            match start_probe_shared(seconds, "pointer-probe-mac") {
+                Ok(_) => {
+                    report.replace(None);
+                    saved_path.set(String::new());
+                    stopping.set(false);
+                    active.set(true);
+                    status.set("3 秒后开始，请切到要测试的软件".into());
+                    rev.update(|n| *n = n.wrapping_add(1));
+                }
+                Err(err) => {
+                    status.set(err);
+                }
+            }
+        };
+        let stop = move || {
+            if stopping.get_untracked() {
+                return;
+            }
+            stopping.set(true);
+            stop_probe_shared();
+            rev.update(|n| *n = n.wrapping_add(1));
+        };
+        let t = theme();
+        view()
+            .flex_col()
+            .child(row(
+                "测试时长",
+                fitted_segments(
+                    &["10 秒", "15 秒", "30 秒"],
+                    move || duration.get(),
+                    move |i| duration.set(i),
+                )
+                .disabled(move || active.get()),
+            ))
+            .child(
+                row(
+                    "指向测试",
+                    dynamic(move || {
+                        if active.get() {
+                            button("停止", false, stop).disabled(move || stopping.get())
+                        } else {
+                            button("开始", true, start)
+                        }
+                    }),
+                )
+                .tooltip(tip("开始后有 3 秒切换软件。测试期间读取鼠标指向的控件，并在本机识别控件附近的文字。切换页面也会在后台继续采集，结束后写入 dev-traces。")),
+            )
+            .child(dynamic(move || {
+                let _ = rev.get();
+                let text_val = status.get();
+                if !text_val.is_empty() {
+                    return view().child(line(
+                        text_val,
+                        12.,
+                        if active.get() { t.muted } else { t.err },
+                    ));
+                }
+                let path_val = saved_path.get();
+                report.with(|v| {
+                    v.as_ref().map_or_else(view, |data| {
+                        report_view(data).when(!path_val.is_empty(), |w| {
+                            w.child(
+                                view()
+                                    .mt(px(12.))
+                                    .pt(px(8.))
+                                    .border_t_1()
+                                    .border_color(rgb(t.line))
+                                    .gap(px(4.))
+                                    .child(line("完整 JSON 探针日志已保存：", 11.5, t.subtle))
+                                    .child(
+                                        text(path_val.clone())
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(t.muted)),
+                                    ),
+                            )
+                        })
+                    })
+                })
+            }))
+    }
+}
+
 pub fn page(s: Studio, tab: usize) -> View {
     match tab {
         0 => collect(s),
@@ -4495,8 +5278,20 @@ pub fn page(s: Studio, tab: usize) -> View {
         3 => smart(s),
         4 => s.tools.bench[0].view(s),
         5 => windows(s),
-        #[cfg(windows)]
-        6 => crate::pointer::page(s),
+        6 if crate::panels::tabs(Page::Developer).get(6) == Some(&"指向测试") => {
+            #[cfg(windows)]
+            {
+                crate::pointer::page(s)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                macos_pointer::page(s)
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                view()
+            }
+        }
         _ => s.tools.bench[1].view(s),
     }
 }

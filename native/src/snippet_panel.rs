@@ -279,7 +279,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                                     view()
                                                         .px(px(8.))
                                                         .py(px(2.))
-                                                        .rounded(px(5.))
+                                                        .rounded(px(4.))
                                                         .border_1()
                                                         .border_color(rgb(t.line))
                                                         .bg(t.surface_bg())
@@ -297,7 +297,7 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                                                     view()
                                                         .px(px(8.))
                                                         .py(px(2.))
-                                                        .rounded(px(5.))
+                                                        .rounded(px(4.))
                                                         .border_1()
                                                         .border_color(rgb(t.line))
                                                         .bg(t.surface_bg())
@@ -383,7 +383,11 @@ pub fn panel(s: Studio, embedded: bool) -> View {
                         .py(px(4.))
                         .child(editor(
                             "测试快捷短语匹配",
-                            "输入一句模拟语音或打字短码（如：呃，我的邮箱啊。 或 yx）",
+                            if cfg!(target_os = "macos") {
+                                "输入一句模拟语音（如：呃，我的邮箱啊。）"
+                            } else {
+                                "输入一句模拟语音或打字短码（如：呃，我的邮箱啊。 或 yx）"
+                            },
                             30.,
                             move || test_input.get(),
                             move |v| test_input.set(v.into()),

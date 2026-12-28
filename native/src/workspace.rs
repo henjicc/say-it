@@ -313,14 +313,38 @@ pub fn workspace(s: Studio) -> View {
             } else {
                 crate::onboarding::microphone_permission_denied()
             });
-            #[cfg(target_os = "macos")]
             let mac_im_ok = signal(if s.preview {
                 true
             } else {
                 crate::onboarding::mac_perm::input_monitoring_granted()
             });
+            #[cfg(target_os = "macos")]
+            let mac_screen_ok = signal(if s.preview {
+                true
+            } else {
+                crate::onboarding::mac_perm::screen_recording_granted()
+            });
             let mac_perm_busy = signal(false);
             let mac_action_error = signal(String::new());
+            let mac_needs_im = computed(move || {
+                cfg!(target_os = "macos") && s.prefs.with(about::needs_macos_input_monitoring)
+            });
+            #[cfg(target_os = "macos")]
+            let mac_needs_screen = computed(move || {
+                s.prefs.with(|p| {
+                    p.context_enabled()
+                        || p.active_ask_vision_authorized()
+                        || p.assistant.screen_vision_enabled
+                })
+            });
+            let upgrade_banner_visible = computed(move || {
+                should_show_upgrade_banner(
+                    s.preview,
+                    s.can_save.get(),
+                    s.upgrade_notice.get(),
+                    s.modal.get() == Some(crate::onboarding::DIALOG),
+                )
+            });
             #[cfg(target_os = "macos")]
             if !s.preview {
                 effect(move || {
@@ -329,14 +353,29 @@ pub fn workspace(s: Studio) -> View {
                     let now_ax = crate::onboarding::mac_perm::accessibility_granted();
                     let prev_im = mac_im_ok.get_untracked();
                     let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
+                    let prev_screen = mac_screen_ok.get_untracked();
+                    let now_screen = crate::onboarding::mac_perm::screen_recording_granted();
+                    let now_mic_denied = crate::onboarding::microphone_permission_denied();
+                    let needs_im = mac_needs_im.get_untracked();
+                    let needs_screen = mac_needs_screen.get_untracked();
                     mac_ax_ok.set(now_ax);
                     mac_im_ok.set(now_im);
-                    mac_mic_denied.set(crate::onboarding::microphone_permission_denied());
-                    if now_ax && !mac_mic_denied.get_untracked() {
+                    mac_screen_ok.set(now_screen);
+                    mac_mic_denied.set(now_mic_denied);
+                    if now_ax
+                        && !now_mic_denied
+                        && (!needs_im || now_im)
+                        && (!needs_screen || now_screen)
+                    {
                         mac_action_error.set(String::new());
                     }
                     if (!prev_ax && now_ax) || (!prev_im && now_im) {
                         crate::shortcuts::refresh_macos_after_permission();
+                    }
+                    if (!prev_ax && now_ax)
+                        || (!prev_im && now_im)
+                        || (!prev_screen && now_screen)
+                    {
                         s.recheck.update(|n| *n = n.wrapping_add(1));
                     }
                 });
@@ -346,19 +385,13 @@ pub fn workspace(s: Studio) -> View {
                 });
                 effect(move || {
                     let suppressed = s.modal.get() == Some(crate::onboarding::DIALOG);
-                    let needs_im = s.prefs.with(|p| {
-                        let is_caps = crate::shortcuts::is_capslock_shortcut;
-                        p.mouse_gesture.active()
-                            || p.shortcuts.0.iter().any(|b| is_caps(&b.key))
-                            || p.assistant_keys.iter().any(|k| is_caps(k))
-                            || p.profiles
-                                .iter()
-                                .any(|pr| pr.enabled && is_caps(&pr.shortcut_key))
-                    });
+                    let needs_im = mac_needs_im.get();
+                    let needs_screen = upgrade_banner_visible.get() && mac_needs_screen.get();
                     let missing = !suppressed
                         && (!mac_ax_ok.get()
                             || mac_mic_denied.get()
-                            || (needs_im && !mac_im_ok.get()));
+                            || (needs_im && !mac_im_ok.get())
+                            || (needs_screen && !mac_screen_ok.get()));
                     let epoch = poll_gen.with(|g| {
                         *g = g.wrapping_add(1);
                         *g
@@ -375,32 +408,37 @@ pub fn workspace(s: Studio) -> View {
                                 let prev_im = mac_im_ok.try_get().unwrap_or(false);
                                 let now_im =
                                     crate::onboarding::mac_perm::input_monitoring_granted();
+                                let prev_screen = mac_screen_ok.try_get().unwrap_or(false);
+                                let now_screen =
+                                    crate::onboarding::mac_perm::screen_recording_granted();
                                 let _ = mac_ax_ok.try_set(now_ax);
                                 let _ = mac_im_ok.try_set(now_im);
+                                let _ = mac_screen_ok.try_set(now_screen);
                                 let _ = mac_mic_denied
                                     .try_set(crate::onboarding::microphone_permission_denied());
                                 if (!prev_ax && now_ax) || (!prev_im && now_im) {
                                     crate::shortcuts::refresh_macos_after_permission();
-                                    let _ = s.recheck.try_update(|n| *n = n.wrapping_add(1));
+                                }
+                                if (!prev_ax && now_ax)
+                                    || (!prev_im && now_im)
+                                    || (!prev_screen && now_screen)
+                                {
+                                    if let Some(n) = s.recheck.try_get() {
+                                        let _ = s.recheck.try_set(n.wrapping_add(1));
+                                    }
                                 }
                             }
                         });
                     }
                 });
             }
-            let upgrade_banner_visible = computed(move || {
-                should_show_upgrade_banner(
-                    s.preview,
-                    s.can_save.get(),
-                    s.upgrade_notice.get(),
-                    s.modal.get() == Some(crate::onboarding::DIALOG),
-                )
-            });
             let mac_banner_visible = computed(move || {
                 cfg!(target_os = "macos")
                     && s.modal.get() != Some(crate::onboarding::DIALOG)
-                    && ((!mac_ax_ok.get() && !upgrade_banner_visible.get())
-                        || mac_mic_denied.get())
+                    && !upgrade_banner_visible.get()
+                    && (!mac_ax_ok.get()
+                        || mac_mic_denied.get()
+                        || (mac_needs_im.get() && !mac_im_ok.get()))
             });
             let top_banner_visible =
                 computed(move || upgrade_banner_visible.get() || mac_banner_visible.get());
@@ -456,7 +494,13 @@ pub fn workspace(s: Studio) -> View {
                                                 let show_upgrade = upgrade_banner_visible.get();
                                                 let show_mac = mac_banner_visible.get();
                                                 let ax_missing = !mac_ax_ok.get() && !show_upgrade;
-                                                let mic_blocked = mac_mic_denied.get();
+                                                let mic_blocked =
+                                                    mac_mic_denied.get() && !show_upgrade;
+                                                let im_missing = !ax_missing
+                                                    && !mic_blocked
+                                                    && mac_needs_im.get()
+                                                    && !mac_im_ok.get()
+                                                    && !show_upgrade;
                                                 let is_error = !ax_missing && mic_blocked;
                                                 let tone = if is_error { t.err } else { t.warn };
                                                 let busy = mac_perm_busy.get();
@@ -478,6 +522,16 @@ pub fn workspace(s: Studio) -> View {
                                                             mac_pro,
                                                             #[cfg(target_os = "macos")]
                                                             mac_ax_ok,
+                                                            #[cfg(target_os = "macos")]
+                                                            mac_im_ok,
+                                                            #[cfg(target_os = "macos")]
+                                                            mac_screen_ok,
+                                                            #[cfg(target_os = "macos")]
+                                                            mac_mic_denied,
+                                                            #[cfg(target_os = "macos")]
+                                                            mac_needs_im,
+                                                            #[cfg(target_os = "macos")]
+                                                            mac_needs_screen,
                                                             #[cfg(target_os = "macos")]
                                                             mac_perm_busy,
                                                             #[cfg(target_os = "macos")]
@@ -525,8 +579,10 @@ pub fn workspace(s: Studio) -> View {
                                                                                     line(
                                                                                         if ax_missing {
                                                                                             "缺少「辅助功能」权限，语音识别后将无法自动输入到输入框（仅复制到剪贴板）"
-                                                                                        } else {
+                                                                                        } else if mic_blocked {
                                                                                             "麦克风权限已被拒绝，语音输入暂时无法收音"
+                                                                                        } else {
+                                                                                            "缺少「输入监控」权限，Caps Lock 全局快捷键暂无法触发"
                                                                                         },
                                                                                         12.,
                                                                                         t.fg,
@@ -564,6 +620,8 @@ pub fn workspace(s: Studio) -> View {
                                                                             } else {
                                                                                 "授予权限"
                                                                             }
+                                                                        } else if busy {
+                                                                            "打开中…"
                                                                         } else {
                                                                             "打开系统设置"
                                                                         },
@@ -584,6 +642,12 @@ pub fn workspace(s: Studio) -> View {
                                                                                     match res {
                                                                                         Ok(ok) => {
                                                                                             let _ = mac_ax_ok.try_set(ok);
+                                                                                            if ok {
+                                                                                                crate::shortcuts::refresh_macos_after_permission();
+                                                                                                if let Some(n) = s.recheck.try_get() {
+                                                                                                    let _ = s.recheck.try_set(n.wrapping_add(1));
+                                                                                                }
+                                                                                            }
                                                                                         }
                                                                                         Err(err) => {
                                                                                             let _ = mac_action_error.try_set(err);
@@ -591,7 +655,7 @@ pub fn workspace(s: Studio) -> View {
                                                                                     }
                                                                                     let _ = mac_perm_busy.try_set(false);
                                                                                 });
-                                                                            } else {
+                                                                            } else if mic_blocked {
                                                                                 mac_perm_busy
                                                                                     .set(true);
                                                                                 spawn(async move {
@@ -605,6 +669,43 @@ pub fn workspace(s: Studio) -> View {
                                                                                         );
                                                                                         if let Some(n) = s.recheck.try_get() {
                                                                                             let _ = s.recheck.try_set(n.wrapping_add(1));
+                                                                                        }
+                                                                                    }
+                                                                                    let _ = mac_perm_busy.try_set(false);
+                                                                                });
+                                                                            } else if im_missing {
+                                                                                mac_perm_busy
+                                                                                    .set(true);
+                                                                                spawn(async move {
+                                                                                    #[cfg(target_os = "macos")]
+                                                                                    {
+                                                                                        let _ = nsh_core::element::blocking(|| {
+                                                                                            crate::macos_native::reset_stale_tcc_permission("ListenEvent")
+                                                                                        })
+                                                                                        .await;
+                                                                                        let _ = nsh_core::element::run_on_main_thread(|| {
+                                                                                            crate::macos_native::request_input_monitoring();
+                                                                                        })
+                                                                                        .await;
+                                                                                    }
+                                                                                    if let Err(err) = crate::onboarding::mac_perm::open_privacy_settings_async(
+                                                                                        "Privacy_ListenEvent",
+                                                                                    )
+                                                                                    .await
+                                                                                    {
+                                                                                        let _ = mac_action_error.try_set(err);
+                                                                                    } else {
+                                                                                        #[cfg(target_os = "macos")]
+                                                                                        crate::macos_native::show_permission_drag_helper(
+                                                                                            crate::macos_native::MacPermissionHelperKind::InputMonitoring,
+                                                                                        );
+                                                                                        let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
+                                                                                        let _ = mac_im_ok.try_set(now_im);
+                                                                                        if now_im {
+                                                                                            crate::shortcuts::refresh_macos_after_permission();
+                                                                                            if let Some(n) = s.recheck.try_get() {
+                                                                                                let _ = s.recheck.try_set(n.wrapping_add(1));
+                                                                                            }
                                                                                         }
                                                                                     }
                                                                                     let _ = mac_perm_busy.try_set(false);
@@ -680,22 +781,22 @@ pub fn workspace(s: Studio) -> View {
                         "支持 .sayit 插件包和模型包",
                     ),
                     DropHint::Captions => (
-                        panels::UPLOAD,
+                        IMPORT,
                         "松开以导入字幕文件",
                         "支持 SRT、VTT 字幕文件",
                     ),
                     DropHint::Media(Transcript) => (
-                        panels::UPLOAD,
+                        IMPORT,
                         "松开以导入音视频文件",
                         "用于文件转写",
                     ),
                     DropHint::Media(Captions) => (
-                        panels::UPLOAD,
+                        IMPORT,
                         "松开以导入音视频文件",
                         "用于生成字幕",
                     ),
                     DropHint::Media(_) => (
-                        panels::UPLOAD,
+                        IMPORT,
                         "松开以导入对比音频",
                         "用于模型对比识别",
                     ),
@@ -2286,6 +2387,11 @@ fn upgrade_notice_banner(
     s: Studio,
     mac_pro: bool,
     #[cfg(target_os = "macos")] mac_ax_ok: Signal<bool>,
+    #[cfg(target_os = "macos")] mac_im_ok: Signal<bool>,
+    #[cfg(target_os = "macos")] mac_screen_ok: Signal<bool>,
+    #[cfg(target_os = "macos")] mac_mic_denied: Signal<bool>,
+    #[cfg(target_os = "macos")] mac_needs_im: Memo<bool>,
+    #[cfg(target_os = "macos")] mac_needs_screen: Memo<bool>,
     #[cfg(target_os = "macos")] mac_perm_busy: Signal<bool>,
     #[cfg(target_os = "macos")] mac_action_error: Signal<String>,
 ) -> View {
@@ -2381,7 +2487,10 @@ fn upgrade_notice_banner(
     #[cfg(target_os = "macos")]
     let card = {
         let ax_missing = !mac_ax_ok.get() || !crate::onboarding::mac_perm::accessibility_granted();
-        if ax_missing {
+        let im_missing = mac_needs_im.get() && !mac_im_ok.get();
+        let screen_missing = mac_needs_screen.get() && !mac_screen_ok.get();
+        let mic_denied = mac_mic_denied.get();
+        if ax_missing || im_missing || screen_missing || mic_denied {
             let busy = mac_perm_busy.get();
             card.child(
                 view()
@@ -2413,7 +2522,7 @@ fn upgrade_notice_banner(
                                     .gap(px(2.))
                                     .child(
                                         line(
-                                            "升级为原生应用后，macOS 需重新确认一次辅助功能权限",
+                                            "升级为原生应用后，macOS 需重新确认失效权限；如使用看屏、Caps Lock 或麦克风，重置后请按需重新允许",
                                             12.,
                                             t.fg,
                                         )
@@ -2437,18 +2546,111 @@ fn upgrade_notice_banner(
                                 mac_action_error.set(String::new());
                                 mac_perm_busy.set(true);
                                 spawn(async move {
-                                    let res = crate::onboarding::mac_perm::request_accessibility_result().await;
-                                    match res {
-                                        Ok(ok) => {
-                                            let _ = mac_ax_ok.try_set(ok);
-                                            if ok {
-                                                crate::shortcuts::refresh_macos_after_permission();
-                                                let _ = s.recheck.try_update(|n| *n = n.wrapping_add(1));
-                                            }
-                                        }
+                                    let reset_res = nsh_core::element::blocking(
+                                        crate::macos_native::reset_all_stale_tcc_permissions,
+                                    )
+                                    .await
+                                    .map_err(|e| format!("重置权限失败：{e}"))
+                                    .and_then(|r| r);
+                                    let reset_err = match reset_res {
+                                        Ok(_) => None,
                                         Err(err) => {
-                                            let _ = mac_action_error.try_set(err);
+                                            crate::dlog!(
+                                                "[macos-permission] reset_all_stale_tcc_permissions failed: {err}"
+                                            );
+                                            let _ = mac_action_error.try_set(err.clone());
+                                            Some(err)
                                         }
+                                    };
+                                    // 上方已批量尝试清理旧签名 TCC 记录，这里直接请求辅助功能避免二次 reset。
+                                    let step_res: Result<(), String> =
+                                        if !crate::onboarding::mac_perm::accessibility_granted() {
+                                            match nsh_core::element::run_on_main_thread(|| {
+                                                crate::macos_native::prepare_accessibility_permission(true)
+                                                    .is_ok()
+                                            })
+                                            .await
+                                            .map_err(|e| format!("请求辅助功能权限失败：{e}"))
+                                            {
+                                                Ok(ok) => {
+                                                    let _ = mac_ax_ok.try_set(ok);
+                                                    if !ok {
+                                                        let open_res = crate::onboarding::mac_perm::open_privacy_settings_async(
+                                                            "Privacy_Accessibility",
+                                                        )
+                                                        .await;
+                                                        if open_res.is_ok() {
+                                                            crate::macos_native::show_permission_drag_helper(
+                                                                crate::macos_native::MacPermissionHelperKind::Accessibility,
+                                                            );
+                                                        }
+                                                        open_res
+                                                    } else {
+                                                        Ok(())
+                                                    }
+                                                }
+                                                Err(err) => Err(err),
+                                            }
+                                        } else if im_missing {
+                                            let _ = nsh_core::element::run_on_main_thread(|| {
+                                                crate::macos_native::request_input_monitoring();
+                                            })
+                                            .await;
+                                            let open_res = crate::onboarding::mac_perm::open_privacy_settings_async(
+                                                "Privacy_ListenEvent",
+                                            )
+                                            .await;
+                                            if open_res.is_ok() {
+                                                crate::macos_native::show_permission_drag_helper(
+                                                    crate::macos_native::MacPermissionHelperKind::InputMonitoring,
+                                                );
+                                            }
+                                            open_res
+                                        } else if screen_missing {
+                                            let _ = nsh_core::element::run_on_main_thread(|| {
+                                                crate::macos_native::request_screen_capture();
+                                            })
+                                            .await;
+                                            let open_res = crate::onboarding::mac_perm::open_privacy_settings_async(
+                                                "Privacy_ScreenCapture",
+                                            )
+                                            .await;
+                                            if open_res.is_ok() {
+                                                crate::macos_native::show_permission_drag_helper(
+                                                    crate::macos_native::MacPermissionHelperKind::ScreenRecording,
+                                                );
+                                            }
+                                            open_res
+                                        } else if mic_denied {
+                                            crate::onboarding::mac_perm::open_privacy_settings_async(
+                                                "Privacy_Microphone",
+                                            )
+                                            .await
+                                        } else {
+                                            Ok(())
+                                        };
+                                    let now_ax =
+                                        crate::onboarding::mac_perm::accessibility_granted();
+                                    let now_im =
+                                        crate::onboarding::mac_perm::input_monitoring_granted();
+                                    let now_screen =
+                                        crate::onboarding::mac_perm::screen_recording_granted();
+                                    let _ = mac_ax_ok.try_set(now_ax);
+                                    let _ = mac_im_ok.try_set(now_im);
+                                    let _ = mac_screen_ok.try_set(now_screen);
+                                    let _ = mac_mic_denied.try_set(
+                                        crate::onboarding::microphone_permission_denied(),
+                                    );
+                                    if now_ax || now_im {
+                                        crate::shortcuts::refresh_macos_after_permission();
+                                    }
+                                    if let Some(n) = s.recheck.try_get() {
+                                        let _ = s.recheck.try_set(n.wrapping_add(1));
+                                    }
+                                    if let Err(err) = step_res {
+                                        let _ = mac_action_error.try_set(err);
+                                    } else if let Some(err) = reset_err {
+                                        let _ = mac_action_error.try_set(err);
                                     }
                                     let _ = mac_perm_busy.try_set(false);
                                 });
@@ -2691,58 +2893,80 @@ fn toolbar(
             v.child(
                 view()
                     .h(px(41.))
-                    .pl(px(bar.left.0 + if short { 10. } else { 16. }))
-                    .pr(px(right + 6.))
                     .flex_row()
                     .items_center()
                     .window_drag(true)
-                    .when(cfg!(windows), |v| {
-                        v.child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(if short { 6. } else { 8. }))
-                                .when(!short, |b| b.min_w(px(104.)))
-                                .child(app_mark())
-                                .child(line("说吧!", 13., t.fg).font_weight(FontWeight::SEMIBOLD)),
-                        )
-                    })
-                    .child(view().flex_1())
-                    .when(!pro && !narrow, |v| {
-                        v.child(when(
-                            move || s.modal.get() != Some(crate::onboarding::DIALOG),
-                            navigation,
-                        ))
-                    })
-                    .child(view().flex_1())
-                    .child(dynamic(move || {
-                        if s.modal.get() == Some(crate::onboarding::DIALOG) {
-                            return view();
-                        }
-                        let (app_avail, model_n, plugin_n) = unified_update_counts(s);
-                        let has_upd = app_avail || model_n > 0 || plugin_n > 0;
+                    .child(
                         view()
+                            .flex_1()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.))
-                            .when(!pro && has_upd, |v| {
+                            .pl(px(bar.left.0 + if short { 10. } else { 16. }))
+                            .when(cfg!(windows), |v| {
                                 v.child(
-                                    action("查看可用更新", move || {
-                                        s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
-                                    })
-                                    .h(px(24.))
-                                    .px(px(8.))
-                                    .rounded(px(6.))
-                                    .bg(rgb(t.soft))
-                                    .border_1()
-                                    .border_color(rgb(t.soft_border))
-                                    .gap(px(5.))
-                                    .child(view().size(px(6.)).rounded_full().bg(rgb(t.accent)))
-                                    .child(line("有更新", 11.5, t.accent).font_weight(FontWeight::MEDIUM)),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(if short { 6. } else { 8. }))
+                                        .when(!short, |b| b.min_w(px(104.)))
+                                        .child(app_mark())
+                                        .child(
+                                            line("说吧!", 13., t.fg)
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        ),
                                 )
-                            })
-                            .when(!pro, |v| v.child(history()))
-                    })),
+                            }),
+                    )
+                    .when(!pro && !narrow, |v| {
+                        v.child(
+                            view().flex_none().child(when(
+                                move || s.modal.get() != Some(crate::onboarding::DIALOG),
+                                navigation,
+                            )),
+                        )
+                    })
+                    .child(
+                        view()
+                            .flex_1()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .pr(px(right + if cfg!(target_os = "macos") { 12. } else { 6. }))
+                            .child(dynamic(move || {
+                                if s.modal.get() == Some(crate::onboarding::DIALOG) {
+                                    return view();
+                                }
+                                let (app_avail, model_n, plugin_n) = unified_update_counts(s);
+                                let has_upd = app_avail || model_n > 0 || plugin_n > 0;
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(!pro && has_upd, |v| {
+                                        v.child(
+                                            action("查看可用更新", move || {
+                                                s.modal
+                                                    .set(Some(crate::settings_ext::UPDATE_DIALOG));
+                                            })
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(t.soft))
+                                            .border_1()
+                                            .border_color(rgb(t.soft_border))
+                                            .gap(px(5.))
+                                            .child(
+                                                view().size(px(6.)).rounded_full().bg(rgb(t.accent)),
+                                            )
+                                            .child(
+                                                line("有更新", 11.5, t.accent)
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            ),
+                                        )
+                                    })
+                                    .when(!pro, |v| v.child(history()))
+                            })),
+                    ),
             )
         })
         .when(narrow, |v| {
@@ -2785,12 +3009,19 @@ fn rail(s: Studio, page: Page) -> View {
                 )
             })
     };
+    let rail_w = if cfg!(target_os = "macos") {
+        desk::title_bar().left.0.ceil().max(78.)
+    } else if en {
+        66.
+    } else {
+        60.
+    };
     view()
         .role(AccessibilityRole::Navigation)
         .label(crate::i18n::t("主导航").into_owned())
         .flex_col()
         .flex_none()
-        .w(px(if en { 66. } else { 60. }))
+        .w(px(rail_w))
         .border_r_1()
         .border_color(rgb(t.line))
         .pb(px(10.))
@@ -3909,7 +4140,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         let prev_focus = capture_focus_origin();
         let modal_overlay_ref = element_ref();
         restore_focus_on_unmount(modal_overlay_ref, prev_focus);
-        let about_below_bar = about && !(cfg!(target_os = "macos") && s.layout.get() == Layout::Pro);
+        let assistant_template_modal = page == Assistant && !guide && !acp_bypass && tab < 7;
         overlay()
             .element_ref(&modal_overlay_ref)
             .absolute()
@@ -3919,12 +4150,10 @@ pub fn dialog(s: Studio) -> AnyElement {
             .items_center()
             .justify_center()
             .p(px(if scenes || templates {0.}else{24.}))
-            .when(about_below_bar, |v| v.pt(px(66.)))
             .child(
                 view()
                     .absolute()
                     .inset(px(0.))
-                    .when(about_below_bar, |v| v.top(px(42.)))
                     .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
                     .bind_opacity(&scrim)
                     .on_press(close),
@@ -4108,7 +4337,11 @@ pub fn dialog(s: Studio) -> AnyElement {
                         .when(rename_speaker, |v| v.child(crate::transcript::rename_speaker_dialog(s)))
                         .when(trial_perm_modal, |v| v.child(crate::demo::trial_permission_dialog(s)))
                         .when(page == Models && tab == 3, |v| v.child(crate::plugins::dialog(s)))
-                        .when(!script && !scenes && !templates && !intent && !persona && !llm_picker_modal && !adding_service && !compact_fullbleed, |v| {
+                        .when(update_modal, |v| v.child(crate::settings_ext::update_dialog(s)))
+                        .when(assistant_template_modal, |v| {
+                            v.child(crate::template_panel::manage(s, tab, true))
+                        })
+                        .when(!script && !scenes && !templates && !intent && !persona && !llm_picker_modal && !adding_service && !update_modal && !assistant_template_modal && !compact_fullbleed, |v| {
                             v.child(scroll_fade(
                                 s.preview,
                                 view()
@@ -4124,15 +4357,11 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         crate::cues::sound(s, true)
                                     } else if (page, tab) == crate::history::SETTINGS_DIALOG {
                                         crate::history::settings(s, false)
-                                    } else if update_modal {
-                                        crate::settings_ext::update_dialog(s)
                                     } else if page == Settings {
                                         about::environment(s)
                                     } else if guide {
                                         view().child(dynamic(move||crate::interpret::guide(lang.get()==1)))
                                     } else if page==Assistant && tab>=7{crate::interpret::dialog(s,tab)
-                                    } else if page == Assistant {
-                                        crate::template_panel::manage(s, tab, true)
                                     } else if page == Lexicon && tab == 3 {
                                         crate::snippet_panel::panel(s, true)
                                     } else if custom_provider_modal {

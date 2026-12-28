@@ -679,7 +679,17 @@ pub fn stage(s: Studio, compact: bool) -> View {
             if empty(){
                 return view().items_center().py(px(32.)).gap(px(4.))
                     .child(line("开始说话后，这里会实时显示原文与译文",13.,t.muted).text_center())
-                    .child(line(if route.get()==Route::Silent{"已关闭声音输出，原文与译文将流式显示在此处并可同步到桌面或 OBS 字幕，结束后可直接导出 SRT 与纯文本。"}else{"译后声音会按下方路由实时输出到 OBS 独立音轨或指定播放设备，可与 Spout2 / 桌面字幕同步呈现，结束后可直接导出音频与对齐字幕。"},12.,t.subtle).max_w(px(360.)).text_center().line_height(nsh_core::LineHeight::Multiple(1.625)))
+                    .child(line(
+                        if route.get() == Route::Silent {
+                            "已关闭声音输出，原文与译文将流式显示在此处并可同步到桌面或 OBS 字幕，结束后可直接导出 SRT 与纯文本。"
+                        } else if cfg!(target_os = "macos") {
+                            "译后声音会按下方路由实时输出到 OBS 独立音轨或指定播放设备，可与桌面字幕同步呈现，结束后可直接导出音频与对齐字幕。"
+                        } else {
+                            "译后声音会按下方路由实时输出到 OBS 独立音轨或指定播放设备，可与 Spout2 / 桌面字幕同步呈现，结束后可直接导出音频与对齐字幕。"
+                        },
+                        12.,
+                        t.subtle,
+                    ).max_w(px(360.)).text_center().line_height(nsh_core::LineHeight::Multiple(1.625)))
             }
             let height:f32=if compact{220.}else{340.};
             let extent=signal(0f32);
@@ -863,14 +873,11 @@ pub fn footer(s: Studio, lang: Signal<usize>) -> View {
         .border_color(rgb(t.line))
         .px(px(20.))
         .py(px(12.))
-        .child(
-            segments(
-                &["中文", "English"],
-                move || lang.get(),
-                move |i| lang.set(i),
-            )
-            .w(px(132.)),
-        )
+        .child(fitted_segments(
+            &["中文", "English"],
+            move || lang.get(),
+            move |i| lang.set(i),
+        ))
         .child(dynamic(move || {
             let is_en = lang.get() == 1;
             let label = if is_en { "Got it" } else { "知道了" };
@@ -888,8 +895,19 @@ pub fn footer(s: Studio, lang: Signal<usize>) -> View {
         }))
 }
 
+fn guide_text(english: bool, zh: &'static str, en: &'static str) -> std::borrow::Cow<'static, str> {
+    if english {
+        std::borrow::Cow::Borrowed(en)
+    } else if crate::i18n::current() == crate::i18n::Locale::ZhHant {
+        crate::i18n::t_for(crate::i18n::Locale::ZhHant, zh)
+    } else {
+        std::borrow::Cow::Borrowed(zh)
+    }
+}
+
 fn diagram(index: usize, english: bool) -> View {
     let t = theme();
+    let pick = |zh: &'static str, en: &'static str| guide_text(english, zh, en);
     let scale = signal(1f32);
     let h = if index == 2 { 124. } else { 132. };
     let node = |x: f32, y: f32, w: f32, height: f32, main: &str, sub: &str, active: bool| {
@@ -938,11 +956,7 @@ fn diagram(index: usize, english: bool) -> View {
                 42.,
                 120.,
                 48.,
-                if english {
-                    "Your Mic"
-                } else {
-                    "你的麦克风"
-                },
+                &pick("你的麦克风", "Your Mic"),
                 "",
                 false,
             ))
@@ -951,16 +965,8 @@ fn diagram(index: usize, english: bool) -> View {
                 34.,
                 188.,
                 64.,
-                if english {
-                    "Bailian LiveTranslate"
-                } else {
-                    "阿里云百炼同传"
-                },
-                if english {
-                    "Voice Clone + Bilingual"
-                } else {
-                    "音色复刻 + 双语翻译"
-                },
+                &pick("阿里云百炼同传", "Bailian LiveTranslate"),
+                &pick("音色复刻 + 双语翻译", "Voice Clone + Bilingual"),
                 true,
             ))
             .child(node(
@@ -968,11 +974,7 @@ fn diagram(index: usize, english: bool) -> View {
                 18.,
                 144.,
                 40.,
-                if english {
-                    "Cloned Speech"
-                } else {
-                    "克隆译音流"
-                },
+                &pick("克隆译音流", "Cloned Speech"),
                 "",
                 false,
             ))
@@ -981,11 +983,7 @@ fn diagram(index: usize, english: bool) -> View {
                 74.,
                 144.,
                 40.,
-                if english {
-                    "Live Captions"
-                } else {
-                    "实时双语字幕"
-                },
+                &pick("实时双语字幕", "Live Captions"),
                 "",
                 false,
             )),
@@ -995,16 +993,8 @@ fn diagram(index: usize, english: bool) -> View {
                 14.,
                 252.,
                 48.,
-                if english {
-                    "OBS Audio Source"
-                } else {
-                    "OBS 译音浏览器源"
-                },
-                if english {
-                    "1×1 · Control Audio via OBS"
-                } else {
-                    "1×1 · 通过 OBS 控制音频"
-                },
+                &pick("OBS 译音浏览器源", "OBS Audio Source"),
+                &pick("1×1 · 通过 OBS 控制音频", "1×1 · Control Audio via OBS"),
                 false,
             ))
             .child(node(
@@ -1012,24 +1002,12 @@ fn diagram(index: usize, english: bool) -> View {
                 70.,
                 252.,
                 48.,
-                if cfg!(windows) {
-                    if english {
-                        "Spout2 / OBS Captions"
-                    } else {
-                        "Spout2 / OBS 字幕源"
-                    }
+                &if cfg!(windows) {
+                    pick("Spout2 / OBS 字幕源", "Spout2 / OBS Captions")
                 } else {
-                    if english {
-                        "OBS Captions"
-                    } else {
-                        "OBS 字幕浏览器源"
-                    }
+                    pick("OBS 字幕浏览器源", "OBS Captions")
                 },
-                if english {
-                    "Transparent Overlay"
-                } else {
-                    "透明双语字幕画面"
-                },
+                &pick("透明双语字幕画面", "Transparent Overlay"),
                 false,
             ))
             .child(node(
@@ -1037,11 +1015,7 @@ fn diagram(index: usize, english: bool) -> View {
                 36.,
                 226.,
                 60.,
-                if english {
-                    "OBS Scene + Dedicated Audio Track"
-                } else {
-                    "OBS 直播画面 + 独立译语音轨"
-                },
+                &pick("OBS 直播画面 + 独立译语音轨", "OBS Scene + Dedicated Audio Track"),
                 "",
                 true,
             )),
@@ -1051,11 +1025,7 @@ fn diagram(index: usize, english: bool) -> View {
                 20.,
                 140.,
                 48.,
-                if english {
-                    "Cloned Speech"
-                } else {
-                    "克隆译音流"
-                },
+                &pick("克隆译音流", "Cloned Speech"),
                 "",
                 false,
             ))
@@ -1064,16 +1034,8 @@ fn diagram(index: usize, english: bool) -> View {
                 16.,
                 168.,
                 54.,
-                if english {
-                    "Virtual Cable"
-                } else {
-                    "虚拟声卡"
-                },
-                if english {
-                    "VB-Cable / BlackHole"
-                } else {
-                    "VB-Cable / BlackHole"
-                },
+                &pick("虚拟声卡", "Virtual Cable"),
+                "VB-Cable / BlackHole",
                 true,
             ))
             .child(node(
@@ -1081,16 +1043,8 @@ fn diagram(index: usize, english: bool) -> View {
                 16.,
                 154.,
                 54.,
-                if english {
-                    "Zoom / Discord"
-                } else {
-                    "会议 / 语音软件"
-                },
-                if english {
-                    "Mic = Virtual Cable"
-                } else {
-                    "麦克风设为虚拟声卡"
-                },
+                &pick("会议 / 语音软件", "Zoom / Discord"),
+                &pick("麦克风设为虚拟声卡", "Mic = Virtual Cable"),
                 false,
             ))
             .child(node(
@@ -1098,11 +1052,7 @@ fn diagram(index: usize, english: bool) -> View {
                 78.,
                 168.,
                 30.,
-                if english {
-                    "Optional: Headphones"
-                } else {
-                    "可选：耳机监听"
-                },
+                &pick("可选：耳机监听", "Optional: Headphones"),
                 "",
                 false,
             )),
@@ -1124,6 +1074,7 @@ fn diagram(index: usize, english: bool) -> View {
 
 pub fn guide(english: bool) -> View {
     let t = theme();
+    let pick = |zh: &'static str, en: &'static str| guide_text(english, zh, en);
     let body =
         |label: &str| raw_line(label, 13., t.muted).line_height(nsh_core::LineHeight::Multiple(1.625));
     let title = |label: &str| raw_line(label, 14., t.fg).font_weight(FontWeight::SEMIBOLD);
@@ -1142,13 +1093,13 @@ pub fn guide(english: bool) -> View {
             .child(raw_line(a, 12.5, t.muted))
     };
     view().gap(px(24.))
-        .child(raw_line(if english {"Speak naturally to output translated speech in your own cloned voice, with optional live bilingual captions."} else {"边说边翻，用模仿你本人的声音输出外语语音，并可同步输出双语字幕。"},13.,t.fg))
-        .child(view().gap(px(6.)).child(title(if english {"1. Install the Plugin & Reuse Your DashScope Key"} else {"1. 准备插件与阿里云百炼密钥"})).child(body(if english {"Import the official Alibaba DashScope LiveTranslate plugin in Models → Plugins. It automatically reuses your existing DashScope API Key with zero duplicate setup. Optionally enter a Workspace ID in DashScope settings if your account requires a dedicated endpoint."} else {"在「模型 → 插件管理」导入官方插件包后，同声传译会自动复用你现有的阿里云百炼 API Key，无需重复配置。如需指定专属业务空间，可在阿里云百炼设置里选填「业务空间 ID（可选）」。"}))
-              .child(raw_line(if english {"Tip: Use Voice Clone (Lock Once) for solo streaming/talks, or Voice Clone (Every Turn) when multiple speakers share the mic."} else {"小贴士：单人直播/发言选「声音克隆（首次锁定）」延迟更低；多人同麦轮流发言选「声音克隆（每句跟随）」。"},12.,t.subtle)).child(diagram(0,english)))
-        .child(view().gap(px(6.)).child(title(if english {"2. Connect to OBS Studio (No Virtual Cable Needed)"} else {"2. 接入 OBS 直播（推荐，免装虚拟声卡）"})).child(body(if cfg!(windows){if english {"Translated audio and captions run on separate channels, so they work seamlessly whether your captions use Spout2 transparent textures or an OBS Browser Source:"} else {"译音和字幕完全独立，无论你的字幕用 Spout2 透明纹理 还是 OBS 字幕浏览器源，都可以零冲突搭配使用："}}else{if english {"Translated audio and captions run on separate channels, so they work seamlessly alongside an OBS Browser Source for captions:"} else {"译音和字幕完全独立，可与 OBS 字幕浏览器源零冲突搭配使用："}}))
-              .child(bullet(if english {"Set Output Routing to OBS Dedicated Audio (Recommended) and click Add to OBS. SayIt adds a 1×1 source with “Control audio via OBS” already enabled."} else {"将「输出路由」设为「OBS 独立译音源（推荐直播）」，点「一键添加到 OBS」自动添加「说吧!同声传译音频」（1×1 不占画面，已自动开启「通过 OBS 控制音频」）。"})).child(bullet(if english {"Or copy the Audio Source URL into a manual OBS Browser Source and check “Control audio via OBS” to get a dedicated audio track in the OBS Mixer."} else {"也可以直接复制译音源地址，在 OBS 中手动新建「浏览器」源并勾选「通过 OBS 控制音频」，混音器里就会多出一条独立译语音轨。"})).child(bullet(if cfg!(windows){if english {"Enable Sync Bilingual Captions to mirror both source and translated text to your current caption target configured in Subtitles → Output (Spout2, OBS Overlay, or Desktop Overlay)."} else {"开启「同步输出双语字幕」后，原文与译文会自动沿用你在「字幕 → 输出」里设好的样式与输出方式（Spout2 / OBS 字幕源 / 桌面悬浮窗）。"}}else{if english {"Enable Sync Bilingual Captions to mirror both source and translated text to your current caption target configured in Subtitles → Output (OBS Overlay or Desktop Overlay)."} else {"开启「同步输出双语字幕」后，原文与译文会自动沿用你在「字幕 → 输出」里设好的样式与输出方式（OBS 字幕源 / 桌面悬浮窗）。"}})).child(diagram(1,english)))
-        .child(view().gap(px(6.)).child(title(if english {"3. Connect to Zoom / Teams / Discord (Virtual Audio Cable)"} else {"3. 接入腾讯会议 / Zoom / Discord（虚拟声卡）"})).child(body(if english {"To speak a foreign language in your own voice inside any meeting or voice chat app, route audio through a free virtual cable:"} else {"想在语音通话或会议软件里直接「用你的声音说外语」，只需借助免费虚拟声卡转发即可："}))
-              .child(bullet(if english {"Install a virtual audio device: VB-Cable on Windows or BlackHole 2ch on macOS."} else {"安装虚拟声卡：Windows 推荐 VB-Cable（免费），macOS 推荐 BlackHole 2ch（免费）。"})).child(bullet(if english {"Set Output Routing in SayIt to Playback Device / Virtual Cable and pick CABLE Input (Windows) or BlackHole 2ch (macOS)."} else {"在「说吧！」里将「输出路由」改为「本机播放设备 / 虚拟声卡」，目标输出设备选 CABLE Input（Windows）或 BlackHole 2ch（macOS）。"})).child(bullet(if english {"In your meeting app, choose CABLE Output or BlackHole 2ch as your Microphone input."} else {"打开会议软件的音频设置，把「麦克风」切换为 CABLE Output 或 BlackHole 2ch，即可让对方直接听到你的克隆外语声音。"})).child(diagram(2,english)))
-        .child(view().border_t_1().border_color(rgb(t.line)).pt(px(16.)).gap(px(12.)).child(title(if english {"Preventing Echo Loops"} else {"避免回声的小提醒"}))
-            .child(faq(if english {"Why shouldn't translated speech play through open speakers?"} else {"为什么译音不要外放到电脑扬声器？"},if english {"Your microphone will pick up the translated playback and feed it back into the translator. If you want to monitor your translated voice, turn on Local Headphone Monitor and wear headphones."} else {"外放会被麦克风重新录进去，导致模型反复翻译自己的译音。需要自己听效果时，请开启「本地耳机监听」并佩戴耳机。"})).child(faq(if cfg!(windows){if english {"Does OBS Audio conflict with Spout2 captions?"} else {"同时开启 Spout2 字幕和 OBS 译音会冲突吗？"}}else{if english {"Does OBS Audio conflict with OBS caption sources?"} else {"同时开启 OBS 字幕源和 OBS 译音会冲突吗？"}},if cfg!(windows){if english {"Not at all. Spout2 carries only transparent video frames while the OBS audio browser source carries only audio—they complement each other cleanly."} else {"不会。Spout2 只传透明字幕画面，OBS 独立译音浏览器源只传音频，两者互不干扰、天然互补。"}}else{if english {"Not at all. The caption browser source carries only transparent video overlays while the dedicated OBS audio source carries only audio."} else {"不会。OBS 字幕浏览器源只展示透明字幕画面，OBS 独立译音浏览器源只传输音频，两者互不干扰。"}})))
+        .child(raw_line(&*pick("边说边翻，用模仿你本人的声音输出外语语音，并可同步输出双语字幕。", "Speak naturally to output translated speech in your own cloned voice, with optional live bilingual captions."), 13., t.fg))
+        .child(view().gap(px(6.)).child(title(&pick("1. 准备插件与阿里云百炼密钥", "1. Install the Plugin & Reuse Your DashScope Key"))).child(body(&pick("在「模型 → 插件管理」导入官方插件包后，同声传译会自动复用你现有的阿里云百炼 API Key，无需重复配置。如需指定专属业务空间，可在阿里云百炼设置里选填「业务空间 ID（可选）」。", "Import the official Alibaba DashScope LiveTranslate plugin in Models → Plugins. It automatically reuses your existing DashScope API Key with zero duplicate setup. Optionally enter a Workspace ID in DashScope settings if your account requires a dedicated endpoint.")))
+              .child(raw_line(&*pick("小贴士：单人直播/发言选「声音克隆（首次锁定）」延迟更低；多人同麦轮流发言选「声音克隆（每句跟随）」。", "Tip: Use Voice Clone (Lock Once) for solo streaming/talks, or Voice Clone (Every Turn) when multiple speakers share the mic."), 12., t.subtle)).child(diagram(0,english)))
+        .child(view().gap(px(6.)).child(title(&pick("2. 接入 OBS 直播（推荐，免装虚拟声卡）", "2. Connect to OBS Studio (No Virtual Cable Needed)"))).child(body(&if cfg!(windows) { pick("译音和字幕完全独立，无论你的字幕用 Spout2 透明纹理 还是 OBS 字幕浏览器源，都可以零冲突搭配使用：", "Translated audio and captions run on separate channels, so they work seamlessly whether your captions use Spout2 transparent textures or an OBS Browser Source:") } else { pick("译音和字幕完全独立，可与 OBS 字幕浏览器源零冲突搭配使用：", "Translated audio and captions run on separate channels, so they work seamlessly alongside an OBS Browser Source for captions:") }))
+              .child(bullet(&pick("将「输出路由」设为「OBS 独立译音源（推荐直播）」，点「一键添加到 OBS」自动添加「说吧!同声传译音频」（1×1 不占画面，已自动开启「通过 OBS 控制音频」）。", "Set Output Routing to OBS Dedicated Audio (Recommended) and click Add to OBS. SayIt adds a 1×1 source with “Control audio via OBS” already enabled."))).child(bullet(&pick("也可以直接复制译音源地址，在 OBS 中手动新建「浏览器」源并勾选「通过 OBS 控制音频」，混音器里就会多出一条独立译语音轨。", "Or copy the Audio Source URL into a manual OBS Browser Source and check “Control audio via OBS” to get a dedicated audio track in the OBS Mixer."))).child(bullet(&if cfg!(windows) { pick("开启「同步输出双语字幕」后，原文与译文会自动沿用你在「字幕 → 输出」里设好的样式与输出方式（Spout2 / OBS 字幕源 / 桌面悬浮窗）。", "Enable Sync Bilingual Captions to mirror both source and translated text to your current caption target configured in Subtitles → Output (Spout2, OBS Overlay, or Desktop Overlay).") } else { pick("开启「同步输出双语字幕」后，原文与译文会自动沿用你在「字幕 → 输出」里设好的样式与输出方式（OBS 字幕源 / 桌面悬浮窗）。", "Enable Sync Bilingual Captions to mirror both source and translated text to your current caption target configured in Subtitles → Output (OBS Overlay or Desktop Overlay).") })).child(diagram(1,english)))
+        .child(view().gap(px(6.)).child(title(&pick("3. 接入腾讯会议 / Zoom / Discord（虚拟声卡）", "3. Connect to Zoom / Teams / Discord (Virtual Audio Cable)"))).child(body(&pick("想在语音通话或会议软件里直接「用你的声音说外语」，只需借助免费虚拟声卡转发即可：", "To speak a foreign language in your own voice inside any meeting or voice chat app, route audio through a free virtual cable:")))
+              .child(bullet(&pick("安装虚拟声卡：Windows 推荐 VB-Cable（免费），macOS 推荐 BlackHole 2ch（免费）。", "Install a virtual audio device: VB-Cable on Windows or BlackHole 2ch on macOS."))).child(bullet(&pick("在「说吧！」里将「输出路由」改为「本机播放设备 / 虚拟声卡」，目标输出设备选 CABLE Input（Windows）或 BlackHole 2ch（macOS）。", "Set Output Routing in SayIt to Playback Device / Virtual Cable and pick CABLE Input (Windows) or BlackHole 2ch (macOS)."))).child(bullet(&pick("打开会议软件的音频设置，把「麦克风」切换为 CABLE Output 或 BlackHole 2ch，即可让对方直接听到你的克隆外语声音。", "In your meeting app, choose CABLE Output or BlackHole 2ch as your Microphone input."))).child(diagram(2,english)))
+        .child(view().border_t_1().border_color(rgb(t.line)).pt(px(16.)).gap(px(12.)).child(title(&pick("避免回声的小提醒", "Preventing Echo Loops")))
+            .child(faq(&pick("为什么译音不要外放到电脑扬声器？", "Why shouldn't translated speech play through open speakers?"), &pick("外放会被麦克风重新录进去，导致模型反复翻译自己的译音。需要自己听效果时，请开启「本地耳机监听」并佩戴耳机。", "Your microphone will pick up the translated playback and feed it back into the translator. If you want to monitor your translated voice, turn on Local Headphone Monitor and wear headphones."))).child(faq(&if cfg!(windows) { pick("同时开启 Spout2 字幕和 OBS 译音会冲突吗？", "Does OBS Audio conflict with Spout2 captions?") } else { pick("同时开启 OBS 字幕源和 OBS 译音会冲突吗？", "Does OBS Audio conflict with OBS caption sources?") }, &if cfg!(windows) { pick("不会。Spout2 只传透明字幕画面，OBS 独立译音浏览器源只传音频，两者互不干扰、天然互补。", "Not at all. Spout2 carries only transparent video frames while the OBS audio browser source carries only audio—they complement each other cleanly.") } else { pick("不会。OBS 字幕浏览器源只展示透明字幕画面，OBS 独立译音浏览器源只传输音频，两者互不干扰。", "Not at all. The caption browser source carries only transparent video overlays while the dedicated OBS audio source carries only audio.") })))
 }

@@ -210,7 +210,7 @@ fn result(s: Studio, model_key: String) -> View {
                     .border_1()
                     .border_color(rgb(t.line))
                     .bg(rgb(t.well))
-                    .rounded_full()
+                    .rounded(px(4.))
                     .px(px(8.))
                     .py(px(2.))
                     .child(

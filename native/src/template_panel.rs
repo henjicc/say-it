@@ -231,7 +231,53 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
         confirm.set(None)
     });
     let full = move || count.get() >= LIMIT;
-    view()
+    let confirm_overlay = dynamic(move || {
+        let Some(op) = confirm.get() else {
+            return view().into_element();
+        };
+        let name = s.prefs.with(|p| {
+            let c = &p.assistant.templates[tab];
+            c.label(c.active)
+        });
+        let (title, detail, label, danger) = match op {
+            Confirm::Delete => (
+                "删除模板",
+                s.prefs
+                    .with(|p| p.assistant.templates[tab].delete_message()),
+                "确认删除",
+                true,
+            ),
+            Confirm::Reset => (
+                "恢复默认模板",
+                format!("将把“{name}”恢复为内置内容，当前改动会被覆盖。"),
+                "恢复默认",
+                false,
+            ),
+        };
+        confirm_modal_overlay(
+            title,
+            &detail,
+            label,
+            danger,
+            move || {
+                confirm.set(None);
+                s.prefs.update(|p| {
+                    let c = &mut p.assistant.templates[tab];
+                    match op {
+                        Confirm::Delete => c.delete(),
+                        Confirm::Reset => {
+                            if let Some(v) = c.original(tab) {
+                                *c.editing() = v
+                            }
+                        }
+                    }
+                })
+            },
+            move || confirm.set(None),
+        )
+        .into_element()
+    });
+    let body = view()
         .child(
             view()
                 .flex_row()
@@ -271,52 +317,6 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
                 ),
         )
         .child(picker_row(s, tab, Some(confirm)))
-        .child(dynamic(move || {
-            let Some(op) = confirm.get() else {
-                return view().into_element();
-            };
-            let name = s.prefs.with(|p| {
-                let c = &p.assistant.templates[tab];
-                c.label(c.active)
-            });
-            let (title, detail, label, danger) = match op {
-                Confirm::Delete => (
-                    "删除模板",
-                    s.prefs
-                        .with(|p| p.assistant.templates[tab].delete_message()),
-                    "确认删除",
-                    true,
-                ),
-                Confirm::Reset => (
-                    "恢复默认模板",
-                    format!("将把“{name}”恢复为内置内容，当前改动会被覆盖。"),
-                    "恢复默认",
-                    false,
-                ),
-            };
-            confirm_modal_overlay(
-                title,
-                &detail,
-                label,
-                danger,
-                move || {
-                    confirm.set(None);
-                    s.prefs.update(|p| {
-                        let c = &mut p.assistant.templates[tab];
-                        match op {
-                            Confirm::Delete => c.delete(),
-                            Confirm::Reset => {
-                                if let Some(v) = c.original(tab) {
-                                    *c.editing() = v
-                                }
-                            }
-                        }
-                    })
-                },
-                move || confirm.set(None),
-            )
-            .into_element()
-        }))
         .child(row(
             "模板名称",
             editor(
@@ -406,15 +406,29 @@ pub fn manage(s: Studio, tab: usize, modal: bool) -> View {
                             .disabled(full),
                         )
                 }))
-        }))
-        .when(modal, |v| {
-            v.child(
+        }));
+    if modal {
+        view()
+            .flex_1()
+            .flex_col()
+            .min_h(px(0.))
+            .child(scroll_fade(s.preview, body.px(px(20.)).py(px(20.))))
+            .child(
                 view()
-                    .items_end()
-                    .mt(px(18.))
+                    .flex_none()
+                    .flex_row()
+                    .justify_end()
+                    .items_center()
+                    .px(px(20.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(t.line))
                     .child(button("完成", true, move || s.modal.set(None)).h(px(26.))),
             )
-        })
+            .child(confirm_overlay)
+    } else {
+        body.child(confirm_overlay)
+    }
 }
 fn capabilities(s: Studio) -> View {
     let t = theme();

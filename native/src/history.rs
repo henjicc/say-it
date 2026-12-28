@@ -79,7 +79,7 @@ fn render_status_badge(status: &str, error: &str) -> View {
             .gap(px(5.))
             .px(px(6.))
             .py(px(1.5))
-            .rounded(px(999.))
+            .rounded(px(4.))
             .bg(rgb(t.well))
             .border_1()
             .border_color(rgb(t.line))
@@ -91,7 +91,7 @@ fn render_status_badge(status: &str, error: &str) -> View {
             .gap(px(5.))
             .px(px(6.))
             .py(px(1.5))
-            .rounded(px(999.))
+            .rounded(px(4.))
             .bg(rgba((t.warn << 8) | 0x1a))
             .border_1()
             .border_color(rgba((t.warn << 8) | 0x45))
@@ -103,7 +103,7 @@ fn render_status_badge(status: &str, error: &str) -> View {
             .gap(px(5.))
             .px(px(6.))
             .py(px(1.5))
-            .rounded(px(999.))
+            .rounded(px(4.))
             .bg(rgba((t.err << 8) | 0x16))
             .border_1()
             .border_color(rgba((t.err << 8) | 0x3d))
@@ -115,7 +115,7 @@ fn render_status_badge(status: &str, error: &str) -> View {
             .gap(px(5.))
             .px(px(6.))
             .py(px(1.5))
-            .rounded(px(999.))
+            .rounded(px(4.))
             .bg(rgb(t.soft))
             .border_1()
             .border_color(rgb(t.soft_border))
@@ -2287,7 +2287,11 @@ pub fn settings(s: Studio, pro: bool) -> View {
                 .child(
                     editor(
                         "历史排除应用",
-                        "例如：1Password.exe",
+                        if cfg!(target_os = "macos") {
+                            "例如：1Password"
+                        } else {
+                            "例如：1Password.exe"
+                        },
                         76.,
                         move || excluded_draft.get(),
                         {
@@ -2587,7 +2591,7 @@ fn render_diff_box(before: &str, after: &str) -> View {
         .rounded(px(6.))
         .border_1()
         .border_color(rgb(t.line))
-        .bg(rgb(t.bg))
+        .bg(t.canvas_bg())
         .flex_row()
         .flex_wrap()
         .items_center()

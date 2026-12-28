@@ -17,14 +17,25 @@ import {
   parseWindowsPackageArgs,
   validateWindowsStageEntries,
 } from "./package-native-windows.mjs";
+import { LLM_ENGINE_BUILD_ARGS } from "./build-llm-engine.mjs";
 import {
   buildMacInfoPlist,
   buildSayitMcpCargoSpec as buildMacSayitMcpCargoSpec,
   collectMacStagePlan,
   extractPlistUsageDescriptions,
+  isAllowedMachORpath,
+  parseMachORpaths,
   parseMacPackageArgs,
+  resolveMacSigningMode,
   validateMacStageEntries,
 } from "./package-native-macos.mjs";
+import {
+  isUnderNativeTarget,
+  parseValidateMacBundleArgs,
+  resolveDefaultBundleTarget,
+  shouldValidateAsNative,
+  validateNativeBundleRequirements,
+} from "./validate-macos-bundle.mjs";
 
 function touch(filePath, content = "stub") {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -504,8 +515,209 @@ test("parseMacPackageArgs 解析打包参数并拦截未知参数", () => {
     stageOnly: true,
     skipBuild: true,
     requireActool: true,
+    devSign: false,
     outputDir: "out/dmg",
     appDir: "out/macos",
   });
+  assert.equal(parseMacPackageArgs(["--dev-sign"]).devSign, true);
   assert.throws(() => parseMacPackageArgs(["--unknown"]), /未知参数/);
+});
+
+test("resolveMacSigningMode 默认保持 ad-hoc，CI 下拒绝 --dev-sign", () => {
+  assert.equal(resolveMacSigningMode({ devSign: false, ci: false }), "adhoc");
+  assert.equal(resolveMacSigningMode({ devSign: false, ci: true }), "adhoc");
+  assert.equal(resolveMacSigningMode({ devSign: true, ci: false }), "dev");
+  assert.throws(
+    () => resolveMacSigningMode({ devSign: true, ci: true }),
+    /CI 构建禁止使用 --dev-sign/,
+  );
+});
+
+test("parseMachORpaths 与 isAllowedMachORpath 保留包内与系统 rpath 并识别构建机泄露路径", () => {
+  const sample = [
+    "Load command 20",
+    "          cmd LC_RPATH",
+    "      cmdsize 48",
+    "         path @executable_path/../Frameworks (offset 12)",
+    "Load command 21",
+    "          cmd LC_RPATH",
+    "      cmdsize 32",
+    "         path @loader_path (offset 12)",
+    "Load command 22",
+    "          cmd LC_RPATH",
+    "      cmdsize 32",
+    "         path /usr/lib/swift (offset 12)",
+    "Load command 23",
+    "          cmd LC_RPATH",
+    "      cmdsize 88",
+    "         path /Users/example/work/say-it/native/target/release/build/sherpa-onnx-sys-123/out/lib (offset 12)",
+    "Load command 24",
+    "          cmd LC_RPATH",
+    "      cmdsize 48",
+    "         path /Users/example/My Build/opt/lib (offset 12)",
+    "Load command 25",
+    "          cmd LC_LOAD_DYLIB",
+    "      cmdsize 56",
+    "         name /usr/lib/libSystem.B.dylib (offset 24)",
+  ].join("\n");
+
+  const rpaths = parseMachORpaths(sample);
+  assert.deepEqual(rpaths, [
+    "@executable_path/../Frameworks",
+    "@loader_path",
+    "/usr/lib/swift",
+    "/Users/example/work/say-it/native/target/release/build/sherpa-onnx-sys-123/out/lib",
+    "/Users/example/My Build/opt/lib",
+  ]);
+  assert.deepEqual(
+    rpaths.filter((entry) => !isAllowedMachORpath(entry)),
+    [
+      "/Users/example/work/say-it/native/target/release/build/sherpa-onnx-sys-123/out/lib",
+      "/Users/example/My Build/opt/lib",
+    ],
+  );
+  assert.equal(isAllowedMachORpath("@loader_path/../Frameworks"), true);
+  assert.equal(isAllowedMachORpath("/System/Library/Frameworks"), true);
+  assert.equal(isAllowedMachORpath("/opt/homebrew/lib"), false);
+
+  // 重复出现的构建机 LC_RPATH 必须保留全部出现次数，供 install_name_tool -delete_rpath 逐条删除
+  const duplicateSample = [
+    "Load command 20",
+    "          cmd LC_RPATH",
+    "      cmdsize 48",
+    "         path @executable_path/../Frameworks (offset 12)",
+    "Load command 21",
+    "          cmd LC_RPATH",
+    "      cmdsize 88",
+    "         path /Users/example/work/say-it/native/target/release/deps (offset 12)",
+    "Load command 22",
+    "          cmd LC_RPATH",
+    "      cmdsize 88",
+    "         path /Users/example/work/say-it/native/target/release/deps (offset 12)",
+    "Load command 23",
+    "          cmd LC_RPATH",
+    "      cmdsize 48",
+    "         path @executable_path/../Frameworks (offset 12)",
+  ].join("\n");
+  const dupRpaths = parseMachORpaths(duplicateSample);
+  assert.deepEqual(dupRpaths, [
+    "@executable_path/../Frameworks",
+    "/Users/example/work/say-it/native/target/release/deps",
+    "/Users/example/work/say-it/native/target/release/deps",
+    "@executable_path/../Frameworks",
+  ]);
+  assert.deepEqual(
+    dupRpaths.filter((entry) => !isAllowedMachORpath(entry)),
+    [
+      "/Users/example/work/say-it/native/target/release/deps",
+      "/Users/example/work/say-it/native/target/release/deps",
+    ],
+  );
+});
+
+test("build-llm-engine 使用 --locked 锁定依赖构建", () => {
+  assert.ok(LLM_ENGINE_BUILD_ARGS.includes("--release"));
+  assert.ok(LLM_ENGINE_BUILD_ARGS.includes("--locked"));
+  assert.ok(LLM_ENGINE_BUILD_ARGS.includes("sayit-llm-engine"));
+});
+
+test("validate-macos-bundle 默认优先探测 native 产物、支持 --native 并拦截缺失 nsh/app.json 或 sayit-mcp", () => {
+  assert.deepEqual(parseValidateMacBundleArgs([]), { native: false, targetPath: null });
+  assert.deepEqual(parseValidateMacBundleArgs(["--native", "foo.dmg"]), {
+    native: true,
+    targetPath: "foo.dmg",
+  });
+  assert.throws(() => parseValidateMacBundleArgs(["--unknown"]), /未知参数/);
+  assert.throws(() => parseValidateMacBundleArgs(["a.dmg", "b.dmg"]), /多余的路径参数/);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sayit-validate-mac-"));
+  try {
+    const nativeApp = path.join(tmpRoot, "native/target/release/bundle/macos/说吧!.app");
+    const nativeDmg = path.join(tmpRoot, "native/target/release/bundle/dmg/SayIt_2.3.0_arm64.dmg");
+    const tauriApp = path.join(tmpRoot, "src-tauri/target/release/bundle/macos/说吧!.app");
+    const tauriDmg = path.join(tmpRoot, "src-tauri/target/release/bundle/dmg/SayIt_2.3.0_arm64.dmg");
+
+    // 全部不存在时指向 native 默认路径
+    assert.equal(
+      resolveDefaultBundleTarget({ repoRoot: tmpRoot, productName: "说吧!" }),
+      path.resolve(nativeApp),
+    );
+    // 仅有 src-tauri dmg 时回退 src-tauri
+    touch(tauriDmg);
+    assert.equal(
+      resolveDefaultBundleTarget({ repoRoot: tmpRoot, productName: "说吧!" }),
+      path.resolve(tauriDmg),
+    );
+    // 存在 src-tauri .app 时优先于 src-tauri dmg
+    fs.mkdirSync(tauriApp, { recursive: true });
+    assert.equal(
+      resolveDefaultBundleTarget({ repoRoot: tmpRoot, productName: "说吧!" }),
+      path.resolve(tauriApp),
+    );
+    // 存在 native dmg 时优先于 src-tauri .app
+    touch(nativeDmg);
+    assert.equal(
+      resolveDefaultBundleTarget({ repoRoot: tmpRoot, productName: "说吧!" }),
+      path.resolve(nativeDmg),
+    );
+    // 存在 native .app 时优先级最高
+    fs.mkdirSync(nativeApp, { recursive: true });
+    assert.equal(
+      resolveDefaultBundleTarget({ repoRoot: tmpRoot, productName: "说吧!" }),
+      path.resolve(nativeApp),
+    );
+
+    assert.equal(isUnderNativeTarget(nativeApp, tmpRoot), true);
+    assert.equal(isUnderNativeTarget(nativeDmg, tmpRoot), true);
+    assert.equal(isUnderNativeTarget(tauriApp, tmpRoot), false);
+    assert.equal(
+      shouldValidateAsNative({ targetPath: tauriApp, appPath: tauriApp, repoRoot: tmpRoot }),
+      false,
+    );
+    assert.equal(
+      shouldValidateAsNative({
+        targetPath: tauriApp,
+        appPath: tauriApp,
+        forceNative: true,
+        repoRoot: tmpRoot,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldValidateAsNative({ targetPath: nativeDmg, appPath: tauriApp, repoRoot: tmpRoot }),
+      true,
+    );
+
+    // 校验原生专属防退化约束
+    const nshJson = path.join(nativeApp, "Contents/Resources/nsh/app.json");
+    const mcpBin = path.join(nativeApp, "Contents/MacOS/sayit-mcp");
+    const sdkBin = path.join(nativeApp, "Contents/MacOS/sayit-sdk");
+
+    assert.throws(() => validateNativeBundleRequirements(nativeApp), /nsh\/app\.json/);
+
+    touch(nshJson, JSON.stringify({ id: "com.longbridge.nsh.host", name: "说吧!" }));
+    assert.throws(() => validateNativeBundleRequirements(nativeApp), /com\.henjicc\.sayit/);
+
+    touch(nshJson, JSON.stringify({ id: "com.henjicc.sayit", name: "   " }));
+    assert.throws(() => validateNativeBundleRequirements(nativeApp), /name/);
+
+    touch(nshJson, JSON.stringify({ id: "com.henjicc.sayit", name: "说吧!" }));
+    assert.throws(() => validateNativeBundleRequirements(nativeApp), /sayit-mcp/);
+
+    touch(mcpBin, "#!/bin/sh\n");
+    if (process.platform !== "win32") {
+      fs.chmodSync(mcpBin, 0o644);
+      assert.throws(() => validateNativeBundleRequirements(nativeApp), /可执行权限/);
+      fs.chmodSync(mcpBin, 0o755);
+    }
+
+    // 齐全时通过
+    validateNativeBundleRequirements(nativeApp);
+
+    // 含废弃 sayit-sdk 时必须拒绝
+    touch(sdkBin, "legacy");
+    assert.throws(() => validateNativeBundleRequirements(nativeApp), /sayit-sdk/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

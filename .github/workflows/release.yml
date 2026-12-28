@@ -185,6 +185,14 @@ jobs:
           test -x "$app_path/Contents/MacOS/sayit-llm"
           test -x "$app_path/Contents/MacOS/sayit-apple-speech"
           test ! -e "$app_path/Contents/MacOS/sayit-sdk"
+          nsh_app_json="$app_path/Contents/Resources/nsh/app.json"
+          test -f "$nsh_app_json"
+          NSH_APP_JSON="$nsh_app_json" node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(process.env.NSH_APP_JSON, "utf8"));
+            if (data.id !== "com.henjicc.sayit") throw new Error("unexpected nsh/app.json id: " + data.id);
+            if (typeof data.name !== "string" || !data.name.trim()) throw new Error("missing nsh/app.json name");
+          '
           test -s "$app_path/Contents/Resources/Assets.car"
           test "$(plutil -extract CFBundleIconName raw -o - "$app_path/Contents/Info.plist")" = "AppIcon"
           test "$(plutil -extract LSMinimumSystemVersion raw -o - "$app_path/Contents/Info.plist")" = "15.5"
@@ -194,7 +202,7 @@ jobs:
           plutil -extract CFBundleDocumentTypes json -o - "$app_path/Contents/Info.plist" | grep -q 'sayit'
           version="$(node -p "require('./package.json').version")"
           final_dmg="native/target/release/bundle/dmg/SayIt_${version}_arm64.dmg"
-          node scripts/validate-macos-bundle.mjs "$final_dmg"
+          node scripts/validate-macos-bundle.mjs --native "$final_dmg"
 
       - name: validate Apple system speech toolchain (WebView)
         if: ${{ (inputs.edition || 'native') == 'webview' }}

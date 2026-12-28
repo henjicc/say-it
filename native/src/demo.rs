@@ -317,7 +317,13 @@ fn orb(clock: AnimatedValue, shake: bool) -> View {
 
 fn shortcut(s: Studio, clock: AnimatedValue, live: bool) -> View {
     let t = theme();
-    let pressed = if !live && s.page.get() != Page::Assistant && shortcuts::hold(s) {
+    let hold = if s.page.get() == Page::Assistant {
+        s.prefs
+            .with(|p| p.assistant_holds.get(s.tab.get()).copied().unwrap_or(false))
+    } else {
+        shortcuts::hold(s)
+    };
+    let pressed = if !live && hold {
         clock.interpolate(&[0., 8., 10., 54., 56., 100.], &[0., 0., 1., 1., 0., 0.])
     } else if live {
         clock.interpolate(&[0., 49., 50., 51., 100.], &[0., 0., 1., 0., 0.])
@@ -476,7 +482,7 @@ fn bubble(s: Studio) -> View {
         .top(px(-32.))
         .h(px(24.))
         .px(px(11.))
-        .rounded_full()
+        .rounded(px(8.))
         .border_1()
         .border_color(rgb(t.soft_border))
         .bg(t.overlay_bg())
@@ -517,7 +523,7 @@ fn demo_field(s: Studio, tab: usize, live: bool) -> View {
         .items_center()
         .gap(px(10.))
         .bg(t.surface_bg())
-        .rounded(px(7.))
+        .rounded(px(6.))
         .border_1()
         .border_color(rgb(t.edge))
         .transition_colors()
@@ -570,7 +576,7 @@ fn send(ready: AnimatedNode) -> View {
 }
 
 fn output_text(clock: AnimatedValue, delivered: AnimatedNode, phrase: &str, period: f32) -> View {
-    let width = measure_text(&format!("13px {FONT}"), phrase).0;
+    let width = measure_text(&format!("13px {FONT}"), &crate::i18n::t(phrase)).0;
     let blink = clock.modulo(period).interpolate(
         &[0., period * 0.499, period * 0.5, period],
         &[1., 1., 0., 0.],
@@ -1035,7 +1041,7 @@ pub fn trigger_guide(s: Studio, pending_caps: Signal<bool>) -> View {
                 .w_full()
                 .max_w(px(440.))
                 .h(px(40.))
-                .rounded(px(7.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(rgb(t.line))
                 .bg(t.surface_bg())
@@ -2093,19 +2099,32 @@ pub fn subtitles(s: Studio) -> View {
 
 pub fn assistant(s: Studio, id: usize) -> View {
     let shortcut_label = computed(move || shortcuts::assistant_label(s, id));
+    let hold = computed(move || s.prefs.with(|p| p.assistant_holds[id]));
     view().child(dynamic(move || {
         let key = shortcut_label.get().unwrap_or_else(|| "快捷键".into());
         let external = delivery::Origin::Assistant(id).enabled(s);
         let automatic = external;
-        untracked(|| assistant_scene(s, id, &key, external, automatic))
+        let hold_mode = hold.get();
+        untracked(|| assistant_scene(s, id, &key, external, automatic, hold_mode))
     }))
 }
 
-fn assistant_scene(s: Studio, id: usize, key: &str, external: bool, automatic: bool) -> View {
+fn assistant_scene(
+    s: Studio,
+    id: usize,
+    key: &str,
+    external: bool,
+    automatic: bool,
+    hold: bool,
+) -> View {
     let t = theme();
     let clock = timeline(s, 8000., 85.);
     let say = ["明天下午把方案发你", "改得正式一点", "这段代码在做什么？"][id];
-    let press = format!("按一下 {key}");
+    let press = if hold {
+        format!("按住 {key}")
+    } else {
+        format!("按一下 {key}")
+    };
     let edit = if external || key == "快捷键" {
         format!("选中文字，{press}")
     } else {
@@ -2115,17 +2134,33 @@ fn assistant_scene(s: Studio, id: usize, key: &str, external: bool, automatic: b
     let labels = match id {
         1 => [
             edit.as_str(),
-            "说出修改要求，再按一下结束",
+            if hold {
+                "说出修改要求，松开结束"
+            } else {
+                "说出修改要求，再按一下结束"
+            },
             if automatic {
                 "原文被替换"
             } else {
                 "提交后查看改写"
             },
         ],
-        2 => [press.as_str(), "说出问题，再按一下结束", "回答浮在旁边"],
+        2 => [
+            press.as_str(),
+            if hold {
+                "说出问题，松开结束"
+            } else {
+                "说出问题，再按一下结束"
+            },
+            "回答浮在旁边",
+        ],
         _ => [
             press.as_str(),
-            "说话，再按一下结束",
+            if hold {
+                "说话，松开结束"
+            } else {
+                "说话，再按一下结束"
+            },
             if automatic {
                 "译文出现在输入框"
             } else {
@@ -2252,7 +2287,7 @@ fn assistant_scene(s: Studio, id: usize, key: &str, external: bool, automatic: b
             let font = if small { 12. } else { 13. };
             let label_width = labels
                 .iter()
-                .map(|v| measure_text(&format!("{font}px {FONT}"), v).0 + 24.)
+                .map(|v| measure_text(&format!("{font}px {FONT}"), &crate::i18n::t(v)).0 + 24.)
                 .sum::<f32>()
                 + if small { 32. } else { 48. };
             view()

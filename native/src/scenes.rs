@@ -37,7 +37,7 @@ fn level_row(s: Studio, label: &str, group: Option<Group>) -> View {
     let levels = [1, 0, 2];
     row(
         label,
-        segments(
+        fitted_segments(
             &["轻", "中", "高"],
             move || {
                 s.prefs
@@ -53,7 +53,6 @@ fn level_row(s: Studio, label: &str, group: Option<Group>) -> View {
                 })
             },
         )
-        .w(px(188.))
         .max_w(relative(0.72)),
     )
     .tooltip(tip("轻度去语气词、加标点，中度去口头禅和改口，高度重组语序、分点。"))
@@ -256,7 +255,7 @@ impl Editor {
             .h(px(39.))
             .px(px(10.))
             .gap(px(8.))
-            .rounded(px(5.))
+            .rounded(px(6.))
             .border_1()
             .border_color(rgb(t.line))
             .bg(t.surface_bg())
@@ -516,11 +515,16 @@ pub fn dialog(s: Studio) -> View {
                         ),
                 )
                 .child(view().flex_1())
-                .child(
-                    secondary_face(action("选择程序", move || edit.browse()).h(px(28.)))
+                .child({
+                    let browse_label = if cfg!(target_os = "macos") {
+                        "选择应用"
+                    } else {
+                        "选择程序"
+                    };
+                    secondary_face(action(browse_label, move || edit.browse()).h(px(28.)))
                         .child(glyph(FOLDER, t.fg, 14.))
-                        .child(line("选择程序", 12., t.fg)),
-                )
+                        .child(line(browse_label, 12., t.fg))
+                })
                 .child(
                     tool("刷新正在运行的软件", REFRESH, move || {
                         edit.refresh()

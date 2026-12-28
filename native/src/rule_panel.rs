@@ -162,7 +162,7 @@ impl Item {
             main.child(action("编辑正则规则",expand).flex_1().min_w(px(0.)).justify_start().px(px(0.)).h(px(42.)).gap(px(10.))
                 .child(text(move||self.read(|r|if r.name.is_empty(){crate::i18n::t("（未命名规则）").into_owned()}else{crate::i18n::t(&r.name).into_owned()}))
                     .font_family(FONT).text_size(px(13.)).text_color(move||rgb(if self.read(|r|r.enabled){t.fg}else{t.subtle})).min_w(px(0.)).truncate())
-                .when(builtin,|v|v.child(view().flex_none().rounded(px(5.)).px(px(6.)).py(px(2.)).bg(t.strong_bg()).child(line("内置",10.,t.subtle))))
+                .when(builtin,|v|v.child(view().flex_none().rounded(px(4.)).px(px(6.)).py(px(2.)).bg(t.strong_bg()).child(line("内置",10.,t.subtle))))
                 .child(when(move||self.read(|r|validate_local_rule(r).is_err()),move||line("正则无效",11.,t.err).flex_none()))
                 .child(view().flex_1())
                 .child(view().transition_transform().duration(duration(180.)).rotate(move||deg(if open(){90.}else{0.})).child(glyph(NEXT,t.faint,11.)))
@@ -322,7 +322,7 @@ impl List{
             .child(view().flex_row().items_center().px(px(20.)).h(px(54.)).border_b_1().border_color(rgb(t.line))
                 .child(line(title,15.,t.fg).font_weight(FontWeight::BOLD).flex_1()).child(tool("关闭",CLOSE,close)))
             .child(view().min_h(px(0.)).gap(px(12.)).p(px(20.))
-                .child(view().w_full().max_w(px(336.)).child(segments(&["查找替换（热词/别名/黑名单）","自定义正则"],move||tab.get(),move|i|{reset();tab.set(i)})))
+                .child(fitted_segments(&["查找替换（热词/别名/黑名单）","自定义正则"],move||tab.get(),move|i|{reset();tab.set(i)}))
                 .child(dynamic(move||{
                     let i=tab.get();
                     let hint=if i==0 {
@@ -502,7 +502,7 @@ fn trial(s:Studio, target:Target)->View{
         .child(line("输入",12.,t.subtle))
         .child(editor("试运行输入",String::new(),90.,move||sample.get(),move|v|sample.set(v.into())))
         .child(line("输出",12.,t.subtle))
-        .child(editor("试运行输出",String::new(),90.,move||output.get(),|_|{}).readonly(true).bg(rgb(t.bg)))
+        .child(editor("试运行输出",String::new(),90.,move||output.get(),|_|{}).readonly(true).bg(t.canvas_bg()))
         .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(t.err))))
 }
 fn legacy(s:Studio)->View{
