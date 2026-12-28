@@ -3169,7 +3169,7 @@ impl Studio {
         let restarting = self.restarting.get();
         let used_clean_relaunch = if restarting {
             let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-            if forced || needs_clean_relaunch_args(&raw_args) {
+            if should_use_clean_relaunch(cfg!(target_os = "macos"), forced, &raw_args) {
                 let clean_args = clean_relaunch_args(&raw_args);
                 match spawn_clean_relaunch(&clean_args) {
                     Ok(()) => {
@@ -3200,6 +3200,7 @@ impl Studio {
             };
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                emergency_exit_cleanup();
                 std::process::exit(0);
             });
         }
@@ -6330,6 +6331,30 @@ fn is_sayit_package_arg(arg: &std::ffi::OsStr) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("sayit"))
 }
 
+fn should_use_clean_relaunch(
+    is_macos: bool,
+    forced: bool,
+    raw_args: &[std::ffi::OsString],
+) -> bool {
+    is_macos || forced || needs_clean_relaunch_args(raw_args)
+}
+
+fn emergency_exit_cleanup() {
+    #[cfg(target_os = "macos")]
+    crate::release_macos_instance_lock();
+    crate::system_mute::restore_system_mute_if_active();
+    crate::history_db::release_cached_connection();
+    crate::engine::cloud::acp_shutdown_daemon();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let _ = std::thread::Builder::new()
+        .name("sayit-emergency-llm-release".into())
+        .spawn(move || {
+            crate::engine::release_local_llm(None);
+            let _ = done_tx.send(());
+        });
+    let _ = done_rx.recv_timeout(std::time::Duration::from_millis(400));
+}
+
 fn needs_clean_relaunch_args(args: &[std::ffi::OsString]) -> bool {
     let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
@@ -7477,6 +7502,14 @@ mod tests {
         };
 
         assert!(!needs_clean_relaunch_args(&os(&[])));
+        assert!(should_use_clean_relaunch(true, false, &os(&[])));
+        assert!(!should_use_clean_relaunch(false, false, &os(&[])));
+        assert!(should_use_clean_relaunch(false, true, &os(&[])));
+        assert!(should_use_clean_relaunch(
+            false,
+            false,
+            &os(&["--autostarted"])
+        ));
         assert!(!needs_clean_relaunch_args(&os(&[
             "--data-dir",
             r"C:\Users\example\SayItData"

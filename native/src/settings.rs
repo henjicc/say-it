@@ -750,11 +750,40 @@ fn mutate_storage_item_atomic(
     write_storage_map_atomic(path, &map)
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+const FACTORY_RESET_MARKER_VALUE: &str = "factory-reset";
+
+#[cfg(any(windows, target_os = "macos"))]
+fn factory_reset_marker_map() -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        crate::formal_migration::MARKER.into(),
+        serde_json::Value::String(FACTORY_RESET_MARKER_VALUE.into()),
+    );
+    map
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn is_storage_file_corrupt_on_disk(path: &std::path::Path) -> Result<bool, String> {
+    reject_storage_symlink(path)?;
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.as_object().map(|_| ()))
+            .is_none()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("读取本地设置文件失败：{err}")),
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn reset_storage_file_for_factory_reset(path: &std::path::Path) -> Result<(), String> {
     reject_storage_symlink(path)?;
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return write_storage_map_atomic(path, &factory_reset_marker_map());
+        }
         Err(err) => return Err(format!("读取本地设置文件失败：{err}")),
     };
     if let Some(mut map) = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -764,12 +793,22 @@ fn reset_storage_file_for_factory_reset(path: &std::path::Path) -> Result<(), St
         let removed_prefs = map.remove("preferences").is_some();
         let removed_pending = map.remove("formal_pending_plugin_routes_v1").is_some();
         let removed_notice = map.remove("native_upgrade_notice_pending_v1").is_some();
-        if !removed_prefs && !removed_pending && !removed_notice {
+        let inserted_marker = if !map.contains_key(crate::formal_migration::MARKER) {
+            map.insert(
+                crate::formal_migration::MARKER.into(),
+                serde_json::Value::String(FACTORY_RESET_MARKER_VALUE.into()),
+            );
+            true
+        } else {
+            false
+        };
+        if !removed_prefs && !removed_pending && !removed_notice && !inserted_marker {
             return Ok(());
         }
         return write_storage_map_atomic(path, &map);
     }
-    // 损坏或非法 JSON 的 storage.json 先备份再原子写入空对象 {}，确保 --data-dir 重置可恢复。
+    // 损坏或非法 JSON 的 storage.json 先备份再原子写入带迁移标记的洁净对象，
+    // 防止下次启动因缺失迁移标记而复活旧包名 com.vibecode.sayit 配置。
     if let Some(parent) = path.parent() {
         reject_storage_symlink(parent)?;
     }
@@ -777,17 +816,62 @@ fn reset_storage_file_for_factory_reset(path: &std::path::Path) -> Result<(), St
     reject_storage_symlink(&bak_path)?;
     std::fs::write(&bak_path, &bytes)
         .map_err(|e| format!("备份损坏的设置文件失败：{e}"))?;
-    write_storage_map_atomic(path, &serde_json::Map::new())
+    write_storage_map_atomic(path, &factory_reset_marker_map())
 }
 
-pub(crate) fn reset_storage_for_factory_reset() -> Result<(), String> {
-    if let Some(path) = direct_override_storage_path() {
+#[cfg(any(windows, target_os = "macos"))]
+fn reset_storage_for_factory_reset_with(
+    override_path: Option<std::path::PathBuf>,
+    default_path: Option<std::path::PathBuf>,
+    corrupt_readonly: bool,
+    mut remove_item: impl FnMut(&str),
+    mut get_item: impl FnMut(&str) -> Option<String>,
+    mut set_item: impl FnMut(&str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(path) = override_path {
         return reset_storage_file_for_factory_reset(&path);
     }
-    let _ = Storage::remove_item("preferences");
-    let _ = Storage::remove_item("formal_pending_plugin_routes_v1");
-    let _ = Storage::remove_item("native_upgrade_notice_pending_v1");
+    // 默认路径仅在启动只读保护态或磁盘文件确实损坏时直接备份重写磁盘，
+    // 正常运行时只经由 Storage API 修改，避免与后台 nsh-storage 写线程并发覆写同一文件。
+    let needs_disk_repair = match default_path.as_deref() {
+        Some(path) => corrupt_readonly || is_storage_file_corrupt_on_disk(path)?,
+        None => false,
+    };
+    let preserved_marker = if needs_disk_repair
+        && let Some(path) = default_path.as_deref()
+    {
+        reset_storage_file_for_factory_reset(path)?;
+        read_storage_item(path, crate::formal_migration::MARKER)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    remove_item("preferences");
+    remove_item("formal_pending_plugin_routes_v1");
+    remove_item("native_upgrade_notice_pending_v1");
+    if let Some(marker_val) = preserved_marker.as_deref() {
+        if get_item(crate::formal_migration::MARKER).as_deref() != Some(marker_val) {
+            set_item(crate::formal_migration::MARKER, marker_val)?;
+        }
+    } else if get_item(crate::formal_migration::MARKER).is_none() {
+        set_item(crate::formal_migration::MARKER, FACTORY_RESET_MARKER_VALUE)?;
+    }
     Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn reset_storage_for_factory_reset() -> Result<(), String> {
+    reset_storage_for_factory_reset_with(
+        direct_override_storage_path(),
+        storage_file_path(),
+        is_storage_corrupt_readonly(),
+        |key| {
+            let _ = Storage::remove_item(key);
+        },
+        |key| Storage::get_item(key),
+        |key, value| Storage::set_item(key, value).map_err(|e| format!("写入重置迁移标记失败：{e}")),
+    )
 }
 
 fn write_storage_item_atomic(
@@ -1010,7 +1094,7 @@ fn signal_bool(initial: bool) -> Signal<bool> {
     nsh_core::prelude::signal(initial)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 pub(crate) fn persisted_for_preview() -> Option<Preferences> {
     let path = beta_storage_path()?;
     let bytes = std::fs::read(path).ok()?;
@@ -1185,8 +1269,10 @@ mod storage_guard_tests {
         assert!(outcome_existing.toast_error.is_some());
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn factory_reset_recovers_corrupt_storage_and_readonly_blocks_storage_writes() {
+        let marker_key = crate::formal_migration::MARKER;
         let dir = std::env::temp_dir().join(format!(
             "sayit-nsh-storage-reset-{}",
             uuid::Uuid::new_v4().simple()
@@ -1194,7 +1280,7 @@ mod storage_guard_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("storage.json");
 
-        // 1. 正常 storage.json 重置：仅移除 preferences、pending 路由与一次性升级提示键，保留迁移标记等其他键。
+        // 1. 正常 storage.json 重置：移除 preferences、pending 路由与一次性升级提示键，保留已有其他键并补齐迁移标记。
         write_storage_item_atomic(&path, "preferences", "{}").unwrap();
         write_storage_item_atomic(&path, "formal_pending_plugin_routes_v1", "{\"ocr\":null}")
             .unwrap();
@@ -1214,22 +1300,152 @@ mod storage_guard_tests {
             read_storage_item(&path, "keep_marker").unwrap().as_deref(),
             Some("v20")
         );
+        assert_eq!(
+            read_storage_item(&path, marker_key).unwrap().as_deref(),
+            Some(FACTORY_RESET_MARKER_VALUE)
+        );
 
-        // 2. 损坏 storage.json 重置：先备份至 storage.json.corrupt-reset.bak 再原子写空对象，后续可正常恢复保存。
+        // 2. 损坏 storage.json 重置：先备份至 storage.json.corrupt-reset.bak 再原子写入迁移标记，后续可正常恢复保存。
         std::fs::write(&path, b"{broken-json").unwrap();
         reset_storage_file_for_factory_reset(&path).unwrap();
         assert_eq!(
             std::fs::read(dir.join("storage.json.corrupt-reset.bak")).unwrap(),
             b"{broken-json"
         );
-        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        assert_eq!(
+            read_storage_item(&path, marker_key).unwrap().as_deref(),
+            Some(FACTORY_RESET_MARKER_VALUE)
+        );
         write_storage_item_atomic(&path, "preferences", "{}").unwrap();
         assert_eq!(
             read_storage_item(&path, "preferences").unwrap().as_deref(),
             Some("{}")
         );
 
-        // 3. 只读保护状态下，storage_set_item / storage_remove_item 必须拒绝修改磁盘。
+        // 3a. 默认路径正常运行时（非只读保护且磁盘 JSON 完好）：绝不直接改写磁盘文件，仅通过 Storage API 删除目标键并补齐标记。
+        let healthy_dir = dir.join("healthy-default-profile");
+        std::fs::create_dir_all(&healthy_dir).unwrap();
+        let healthy_path = healthy_dir.join("storage.json");
+        let original_disk_bytes = br#"{"preferences":"{}","unrelated":"keep"}"#;
+        std::fs::write(&healthy_path, original_disk_bytes).unwrap();
+        let healthy_mem = std::cell::RefCell::new(std::collections::BTreeMap::<String, String>::from([
+            ("preferences".into(), "{}".into()),
+            ("formal_pending_plugin_routes_v1".into(), "{}".into()),
+            ("native_upgrade_notice_pending_v1".into(), "1".into()),
+        ]));
+        reset_storage_for_factory_reset_with(
+            None,
+            Some(healthy_path.clone()),
+            false,
+            |k| {
+                healthy_mem.borrow_mut().remove(k);
+            },
+            |k| healthy_mem.borrow().get(k).cloned(),
+            |k, v| {
+                healthy_mem.borrow_mut().insert(k.into(), v.into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&healthy_path).unwrap(),
+            original_disk_bytes,
+            "正常运行时默认路径不得直接覆写磁盘 storage.json"
+        );
+        assert!(!healthy_dir.join("storage.json.corrupt-reset.bak").exists());
+        assert!(!healthy_mem.borrow().contains_key("preferences"));
+        assert!(!healthy_mem.borrow().contains_key("formal_pending_plugin_routes_v1"));
+        assert!(!healthy_mem.borrow().contains_key("native_upgrade_notice_pending_v1"));
+        assert_eq!(
+            healthy_mem.borrow().get(marker_key).map(String::as_str),
+            Some(FACTORY_RESET_MARKER_VALUE)
+        );
+
+        // 3b. 默认路径磁盘损坏时走统一备份重写逻辑，并同步写入内存存储标记，防下次启动复活旧包名配置。
+        let default_dir = dir.join("default-profile");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        let default_path = default_dir.join("storage.json");
+        std::fs::write(&default_path, b"{corrupt-default").unwrap();
+        let mem = std::cell::RefCell::new(std::collections::BTreeMap::<String, String>::from([
+            ("preferences".into(), "{}".into()),
+        ]));
+        reset_storage_for_factory_reset_with(
+            None,
+            Some(default_path.clone()),
+            false,
+            |k| {
+                mem.borrow_mut().remove(k);
+            },
+            |k| mem.borrow().get(k).cloned(),
+            |k, v| {
+                mem.borrow_mut().insert(k.into(), v.into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(default_dir.join("storage.json.corrupt-reset.bak")).unwrap(),
+            b"{corrupt-default"
+        );
+        assert_eq!(
+            read_storage_item(&default_path, marker_key)
+                .unwrap()
+                .as_deref(),
+            Some(FACTORY_RESET_MARKER_VALUE)
+        );
+        assert!(!mem.borrow().contains_key("preferences"));
+        assert_eq!(
+            mem.borrow().get(marker_key).map(String::as_str),
+            Some(FACTORY_RESET_MARKER_VALUE)
+        );
+
+        // 3c. 启动处于只读保护态（corrupt_readonly = true）时，即使外层 JSON 合法也直接修复落盘并同步标记。
+        let readonly_dir = dir.join("readonly-default-profile");
+        std::fs::create_dir_all(&readonly_dir).unwrap();
+        let readonly_path = readonly_dir.join("storage.json");
+        std::fs::write(
+            &readonly_path,
+            format!(r#"{{"preferences":"{{bad","{marker_key}":"v20"}}"#),
+        )
+        .unwrap();
+        let ro_mem = std::cell::RefCell::new(std::collections::BTreeMap::<String, String>::new());
+        reset_storage_for_factory_reset_with(
+            None,
+            Some(readonly_path.clone()),
+            true,
+            |k| {
+                ro_mem.borrow_mut().remove(k);
+            },
+            |k| ro_mem.borrow().get(k).cloned(),
+            |k, v| {
+                ro_mem.borrow_mut().insert(k.into(), v.into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(read_storage_item(&readonly_path, "preferences").unwrap(), None);
+        assert_eq!(
+            read_storage_item(&readonly_path, marker_key)
+                .unwrap()
+                .as_deref(),
+            Some("v20")
+        );
+        assert_eq!(
+            ro_mem.borrow().get(marker_key).map(String::as_str),
+            Some("v20")
+        );
+
+        // 4. 缺失 storage.json 重置时同样写入迁移标记，避免复活旧包名 com.vibecode.sayit 配置。
+        let missing_path = dir.join("missing").join("storage.json");
+        reset_storage_file_for_factory_reset(&missing_path).unwrap();
+        assert_eq!(
+            read_storage_item(&missing_path, marker_key)
+                .unwrap()
+                .as_deref(),
+            Some(FACTORY_RESET_MARKER_VALUE)
+        );
+
+        // 5. 只读保护状态下，storage_set_item / storage_remove_item 必须拒绝修改磁盘。
         struct ReadonlyGuard(bool);
         impl Drop for ReadonlyGuard {
             fn drop(&mut self) {

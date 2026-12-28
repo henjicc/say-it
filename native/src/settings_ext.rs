@@ -47,6 +47,7 @@ const MIGRATABLE_COMMON_FILES: &[&str] = &[
     crate::history_db::HISTORY_DB_SHM_FILE,
     crate::history_db::RECOVERY_NOTICE_FILE,
     "model-file-hashes.json",
+    "model-hashes.json",
 ];
 const MIGRATABLE_DIRS: &[&str] = &[
     "model-packs",
@@ -80,7 +81,6 @@ const RESETTABLE_FORMAL_ARTIFACT_FILES: &[&str] = &[
     "history.sqlite3.pre-native-upgrade.bak",
     "history.sqlite3.pre-native-upgrade.bak-wal",
     "history.sqlite3.pre-native-upgrade.bak-shm",
-    "model-hashes.json",
 ];
 
 fn whitelisted_files_for_mode(beta_isolated: bool) -> impl Iterator<Item = &'static str> {
@@ -417,13 +417,22 @@ fn launch_verified_installer(
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        let output = std::process::Command::new("/usr/bin/open")
             .arg(&path)
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+            .output()
             .map_err(|e| format!("打开安装包失败：{e}"))?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(if detail.is_empty() {
+                match output.status.code() {
+                    Some(code) => format!("打开安装包失败（退出码 {code}）"),
+                    None => format!("打开安装包失败：{}", output.status),
+                }
+            } else {
+                format!("打开安装包失败：{detail}")
+            });
+        }
         Ok(())
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -454,6 +463,7 @@ pub struct UpdateSnapshot {
     pub total_bytes: u64,
     pub ready_path: Option<PathBuf>,
     pub installing: bool,
+    pub installer_opened: bool,
     pub error: String,
 }
 
@@ -1063,6 +1073,9 @@ fn available_disk_bytes(target: &Path) -> Result<u64, String> {
     }
     #[cfg(target_os = "macos")]
     {
+        if let Ok(bytes) = crate::macos_native::volume_available_capacity(probe) {
+            return Ok(bytes);
+        }
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         // Apple Darwin `<sys/statvfs.h>` 中 fsblkcnt_t / fsfilcnt_t 为 u32。
@@ -3229,6 +3242,7 @@ pub fn check_updates_now(s: Studio, manual: bool) {
             u.available = None;
             u.wire_available = None;
             u.ready_path = None;
+            u.installer_opened = false;
             u.downloaded_bytes = 0;
             u.total_bytes = 0;
             if manual {
@@ -3346,6 +3360,7 @@ pub fn check_updates_now(s: Studio, manual: bool) {
                     u.available = None;
                     u.wire_available = None;
                     u.ready_path = None;
+                    u.installer_opened = false;
                     u.downloaded_bytes = 0;
                     u.total_bytes = 0;
                     u.error.clear();
@@ -3356,6 +3371,7 @@ pub fn check_updates_now(s: Studio, manual: bool) {
                     u.available = None;
                     u.wire_available = None;
                     u.ready_path = None;
+                    u.installer_opened = false;
                     u.downloaded_bytes = 0;
                     u.total_bytes = 0;
                     u.error.clear();
@@ -3374,9 +3390,11 @@ pub fn check_updates_now(s: Studio, manual: bool) {
                         u.available = None;
                         u.wire_available = None;
                         u.ready_path = None;
+                        u.installer_opened = false;
                         u.error = err;
                         return;
                     }
+                    let same_ready = u.ready_path.is_some() && u.ready_path == ready_path;
                     u.checked = true;
                     u.source = Some(source);
                     u.available = Some(wire_to_release_info(&available));
@@ -3387,6 +3405,9 @@ pub fn check_updates_now(s: Studio, manual: bool) {
                         0
                     };
                     u.ready_path = ready_path;
+                    if !same_ready {
+                        u.installer_opened = false;
+                    }
                     u.wire_available = Some(available);
                     u.error.clear();
                 }
@@ -3478,6 +3499,7 @@ fn start_update_download(s: Studio) {
         u.downloaded_bytes = 0;
         u.total_bytes = wire.size_bytes;
         u.ready_path = None;
+        u.installer_opened = false;
         u.error.clear();
     });
     spawn(async move {
@@ -3617,14 +3639,20 @@ fn install_downloaded_update(s: Studio) {
                     s.message.set("安装程序已启动，即将退出以完成更新…".into());
                     s.quit();
                 }
-                #[cfg(not(windows))]
+                #[cfg(target_os = "macos")]
+                {
+                    s.update_check.update(|u| {
+                        u.installing = false;
+                        u.installer_opened = true;
+                        u.error.clear();
+                    });
+                    s.message.set(
+                        "已打开安装包，请将「说吧!」拖入「应用程序」替换后重启".into(),
+                    );
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     s.update_check.update(|u| u.installing = false);
-                    s.message.set(
-                        "已打开安装包映像，即将退出旧版本以便拖入「应用程序」文件夹完成更新…"
-                            .into(),
-                    );
-                    s.quit();
                 }
             }
             Err(err) => {
@@ -4724,7 +4752,13 @@ pub fn update_section(s: Studio) -> View {
                         .flatten(),
                     |v, rel| {
                         let hint = if snap.ready_path.is_some() {
-                            format!("新版本 v{} 安装包已校验就绪，点击立即安装", rel.version)
+                            if cfg!(target_os = "macos") && snap.installer_opened {
+                                "已打开安装包，请将「说吧!」拖入「应用程序」替换后重启".into()
+                            } else if cfg!(target_os = "macos") {
+                                format!("新版本 v{} 安装包已校验就绪，点击打开安装包", rel.version)
+                            } else {
+                                format!("新版本 v{} 安装包已校验就绪，点击立即安装", rel.version)
+                            }
                         } else if snap.downloading && snap.total_bytes > 0 {
                             let pct = (snap.downloaded_bytes * 100 / snap.total_bytes).min(100);
                             format!("正在下载 v{}（{pct}%）", rel.version)
@@ -5076,26 +5110,27 @@ pub fn update_dialog(s: Studio) -> View {
         let _ = s.downloads.extra_installed.get();
         dismiss_current_update_signature(s);
     });
-    view().child(dynamic(move || {
-        let snap = s.update_check.get();
-        let installed = s.installed.get();
-        let _ = s.downloads.partial_rev.get();
-        let (app_rel, model_updates, extra_model_updates, plugin_updates) = s.prefs.with(|p| {
-            let rel = snap.available.clone().filter(|r| {
-                p.updater.ignored_app_version != r.version
-                    || snap.downloading
-                    || snap.ready_path.is_some()
+    let scrollable_body = scroll_fade(
+        s.preview,
+        view().px(px(20.)).py(px(20.)).child(dynamic(move || {
+            let snap = s.update_check.get();
+            let installed = s.installed.get();
+            let _ = s.downloads.partial_rev.get();
+            let (app_rel, model_updates, extra_model_updates, plugin_updates) = s.prefs.with(|p| {
+                let rel = snap.available.clone().filter(|r| {
+                    p.updater.ignored_app_version != r.version
+                        || snap.downloading
+                        || snap.ready_path.is_some()
+                });
+                let models = s.downloads.visible_updates(p, installed);
+                let extra_models = s.downloads.visible_extra_updates(p);
+                let plugins = s.plugins.available_updates(p);
+                (rel, models, extra_models, plugins)
             });
-            let models = s.downloads.visible_updates(p, installed);
-            let extra_models = s.downloads.visible_extra_updates(p);
-            let plugins = s.plugins.available_updates(p);
-            (rel, models, extra_models, plugins)
-        });
-        let show_app = app_rel.is_some();
-        let show_models = !model_updates.is_empty() || !extra_model_updates.is_empty();
-        let show_plugins = !plugin_updates.is_empty();
-        let has_secondary = show_models || show_plugins;
-        let bg_busy = snap.downloading || s.downloads.any_active() || s.plugins.busy.get();
+            let show_app = app_rel.is_some();
+            let show_models = !model_updates.is_empty() || !extra_model_updates.is_empty();
+            let show_plugins = !plugin_updates.is_empty();
+            let has_secondary = show_models || show_plugins;
 
         let mut body = view().gap(px(16.));
         if !show_app && !show_models && !show_plugins {
@@ -5236,22 +5271,30 @@ pub fn update_dialog(s: Studio) -> View {
                         ),
                 );
             } else if snap.ready_path.is_some() {
-                app_sec = app_sec.child(line(
-                    if UPDATER_INSTALL_SUPPORTED {
-                        "安装包已完成 SHA-256 完整性校验，点击「立即安装」启动安装程序。"
-                    } else {
-                        NSH_UPDATER_DISABLED_REASON
-                    },
-                    12.,
-                    if !UPDATER_INSTALL_SUPPORTED {
-                        if dark() { 0xf59e0b } else { 0xb45309 }
-                    } else if dark() {
-                        t.success
-                    } else {
-                        0x047857
-                    },
-                ));
-            } else if !snap.error.is_empty() {
+                app_sec = app_sec.child(
+                    line(
+                        if !UPDATER_INSTALL_SUPPORTED {
+                            NSH_UPDATER_DISABLED_REASON
+                        } else if cfg!(target_os = "macos") && snap.installer_opened {
+                            "已打开安装包，请将「说吧!」拖入「应用程序」替换后重启"
+                        } else if cfg!(target_os = "macos") {
+                            "安装包已完成 SHA-256 完整性校验，点击「打开安装包」挂载磁盘映像。"
+                        } else {
+                            "安装包已完成 SHA-256 完整性校验，点击「立即安装」启动安装程序。"
+                        },
+                        12.,
+                        if !UPDATER_INSTALL_SUPPORTED {
+                            if dark() { 0xf59e0b } else { 0xb45309 }
+                        } else if dark() {
+                            t.success
+                        } else {
+                            0x047857
+                        },
+                    )
+                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                );
+            }
+            if !snap.downloading && !snap.error.is_empty() {
                 app_sec = app_sec.child(
                     line(snap.error.clone(), 12., t.err)
                         .line_height(nsh_core::LineHeight::Multiple(1.5)),
@@ -5300,17 +5343,23 @@ pub fn update_dialog(s: Studio) -> View {
                 .when(
                     !snap.downloading && snap.ready_path.is_some() && UPDATER_INSTALL_SUPPORTED,
                     |v| {
-                        v.child(
-                            button(
-                                if snap.installing {
-                                    "正在启动…"
-                                } else {
-                                    "立即安装"
-                                },
-                                true,
-                                move || install_downloaded_update(s),
-                            )
-                            .disabled(snap.installing),
+                        let primary_label = if cfg!(target_os = "macos") {
+                            if snap.installing {
+                                "正在打开…"
+                            } else {
+                                "打开安装包"
+                            }
+                        } else if snap.installing {
+                            "正在启动…"
+                        } else {
+                            "立即安装"
+                        };
+                        v.when(cfg!(target_os = "macos") && snap.installer_opened, |v| {
+                            v.child(secondary("退出以方便替换", move || s.quit()))
+                        })
+                        .child(
+                            button(primary_label, true, move || install_downloaded_update(s))
+                                .disabled(snap.installing),
                         )
                     },
                 )
@@ -5826,20 +5875,35 @@ pub fn update_dialog(s: Studio) -> View {
             body = body.child(sec);
         }
 
-        body.child(
+        body
+        })),
+    );
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .flex_col()
+        .child(scrollable_body)
+        .child(
             view()
+                .flex_none()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .pt(px(12.))
+                .px(px(20.))
+                .py(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .child(if bg_busy {
-                    line("关闭弹窗后下载将在后台继续", 12., t.subtle)
-                } else {
-                    line("", 12., t.subtle)
-                })
+                .child(dynamic(move || {
+                    let bg_busy = s.update_check.with(|u| u.downloading)
+                        || s.downloads.any_active()
+                        || s.plugins.busy.get();
+                    if bg_busy {
+                        line("关闭弹窗后下载将在后台继续", 12., t.subtle)
+                    } else {
+                        line("", 12., t.subtle)
+                    }
+                }))
                 .child(
                     view()
                         .flex_row()
@@ -5848,12 +5912,11 @@ pub fn update_dialog(s: Studio) -> View {
                         .child(
                             secondary("重新检查", move || check_updates_now(s, true))
                                 .h(px(26.))
-                                .disabled(snap.checking),
+                                .disabled(move || s.update_check.with(|u| u.checking)),
                         )
                         .child(button("关闭", true, close).h(px(26.))),
                 ),
         )
-    }))
 }
 
 fn level_bar_row(level: Signal<f32>) -> View {
@@ -6186,7 +6249,11 @@ pub fn diagnostics_panel(s: Studio) -> View {
                                 s.ctx_debug_open.set(true);
                             }),
                         )
-                        .tooltip(tip("打开独立置顶的当前软件上下文调试窗，实时抓拍前台软件的 UIA / OCR 识别结果。")),
+                        .tooltip(tip(if cfg!(target_os = "macos") {
+                            "打开独立置顶的当前软件上下文调试窗，实时抓拍前台软件的 AX / OCR 识别结果。"
+                        } else {
+                            "打开独立置顶的当前软件上下文调试窗，实时抓拍前台软件的 UIA / OCR 识别结果。"
+                        })),
                     )
                     .child(dynamic(move || {
                         let busy = s.busy.get();
@@ -6778,7 +6845,7 @@ pub fn content_diag_dialog(s: Studio) -> View {
                 .border_t_1()
                 .border_color(rgb(t.line))
                 .child(
-                    button("开启 30 分钟", true, move || {
+                    danger_hover_button("开启 30 分钟", move || {
                         s.content_diag_until
                             .set(Some(Instant::now() + CONTENT_DIAG_DURATION));
                         close();
@@ -7952,24 +8019,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&reset_default);
         let _ = std::fs::remove_dir_all(&reset_active);
 
-        // Beta 隔离模式重置绝不得删除正式版残留文件（即使不含 say-it-state.json）。
+        // Beta 隔离模式重置清理通用白名单文件（含 model-hashes.json），绝不得删除正式版残留文件（即使不含 say-it-state.json）。
         let beta_dir = temp_dir("reset-beta-preserve-formal");
         for name in [
             "say-it-state.json.bak",
             "history.sqlite3.pre-native-upgrade.bak",
             "history.sqlite3.pre-native-upgrade.bak-wal",
-            "model-hashes.json",
         ] {
             std::fs::write(beta_dir.join(name), b"keep-formal").unwrap();
         }
         std::fs::write(beta_dir.join("subtitle-filter.json"), b"remove-common").unwrap();
+        std::fs::write(beta_dir.join("model-hashes.json"), b"remove-common").unwrap();
         clean_whitelisted_entries(&beta_dir, true, true).unwrap();
         assert!(!beta_dir.join("subtitle-filter.json").exists());
+        assert!(!beta_dir.join("model-hashes.json").exists());
         for name in [
             "say-it-state.json.bak",
             "history.sqlite3.pre-native-upgrade.bak",
             "history.sqlite3.pre-native-upgrade.bak-wal",
-            "model-hashes.json",
         ] {
             assert!(
                 beta_dir.join(name).is_file(),

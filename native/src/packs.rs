@@ -1594,9 +1594,13 @@ async fn fetch_online_catalog_updates() -> Result<std::collections::BTreeMap<Str
 }
 
 pub(crate) fn safe_model_file_path(value: &str) -> Option<&Path> {
+    let bytes = value.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     let path = Path::new(value);
     if value.trim().is_empty()
         || value.contains('\\')
+        || value.starts_with('/')
+        || has_drive_prefix
         || path.is_absolute()
         || path.components().any(|component| {
             matches!(
@@ -2571,6 +2575,29 @@ fn validate_remote_manifest(pack: Pack, manifest: &Manifest, expected_version: &
     Ok(())
 }
 
+fn cleanup_old_managed_pack_dirs(
+    packs_root: &Path,
+    keep_dest: &Path,
+    prefix: &str,
+    expected_id: &str,
+) {
+    if let Ok(entries) = fs::read_dir(packs_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && path != keep_dest
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| pack_dir_matches(&path, n, prefix, expected_id))
+            {
+                clear_dir_corrupt(&path);
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+}
+
 fn install(
     job: DownloadJob,
     control: watch::Receiver<Command>,
@@ -2664,45 +2691,11 @@ fn install(
                         let _ = fs::remove_file(&mpath);
                     }
                 }
-                // 清理同模型包的旧/损坏版本目录，释放磁盘空间并防止重启回滚。
+                // 仅清理同代受管目录 `model-packs/<slug>-*` 中的旧/损坏版本；
+                // 保留旧版 WebView 的 `models/<id>` 与 `plugins/<id>` 以保证回退零丢失（未变更权重已通过硬链接复用）。
                 let prefix = format!("{}-", pack.source().0);
                 let expected_id = pack.manifest().id.as_str();
-                if let Ok(entries) = fs::read_dir(&root) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_dir()
-                            && path != dest
-                            && entry
-                                .file_name()
-                                .to_str()
-                                .is_some_and(|n| pack_dir_matches(&path, n, &prefix, expected_id))
-                        {
-                            clear_dir_corrupt(&path);
-                            let _ = fs::remove_dir_all(path);
-                        }
-                    }
-                }
-                // 非测试版原地运行时，安装/更新成功后回收同数据根下已被覆盖的旧正式版权重目录，避免磁盘双份占用。
-                if !is_beta_data_dir(&data_root) {
-                    for old_formal in [
-                        data_root.join("models").join(expected_id),
-                        data_root.join("models").join(pack.source().0),
-                    ] {
-                        if let Ok(meta) = fs::symlink_metadata(&old_formal)
-                            && !meta.file_type().is_symlink()
-                            && meta.is_dir()
-                            && old_formal != dest
-                        {
-                            clear_dir_corrupt(&old_formal);
-                            let _ = fs::remove_dir_all(&old_formal);
-                        }
-                    }
-                    let old_plugin_dir = data_root.join("plugins").join(expected_id);
-                    if is_formal_model_pack_plugin_dir(&old_plugin_dir, expected_id) {
-                        clear_dir_corrupt(&old_plugin_dir);
-                        let _ = fs::remove_dir_all(&old_plugin_dir);
-                    }
-                }
+                cleanup_old_managed_pack_dirs(&root, &dest, &prefix, expected_id);
             }
             Ok(outcome)
         });
@@ -2753,23 +2746,9 @@ fn install_extra_manifest(
                 clear_dir_corrupt(&dest);
                 let mpath = root.join(format!("{}.manifest.json", manifest.id));
                 crate::services::write_private_file_atomically(&mpath, raw_json.as_bytes())?;
-                // 清理同一额外模型包的旧版本目录，防止更新遗留 GB 级旧权重。
+                // 清理同一额外模型包的旧版本受管目录，防止更新遗留旧权重。
                 let prefix = format!("{}-", manifest.id);
-                if let Ok(entries) = fs::read_dir(&root) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_dir()
-                            && path != dest
-                            && entry
-                                .file_name()
-                                .to_str()
-                                .is_some_and(|n| pack_dir_matches(&path, n, &prefix, &manifest.id))
-                        {
-                            clear_dir_corrupt(&path);
-                            let _ = fs::remove_dir_all(path);
-                        }
-                    }
-                }
+                cleanup_old_managed_pack_dirs(&root, &dest, &prefix, &manifest.id);
             }
             Ok(outcome)
         });
@@ -3254,9 +3233,15 @@ mod tests {
 
     #[test]
     fn production_model_dir_guard_blocks_formal_app_and_shared_data_paths() {
-        let prod_dir = PathBuf::from(r"C:\Users\example\AppData\Roaming\com.henjicc.sayit\models\sensevoice");
+        let prod_dir = PathBuf::from("example-root")
+            .join("com.henjicc.sayit")
+            .join("models")
+            .join("sensevoice");
         assert!(is_production_model_dir(&prod_dir));
-        let prod_data = PathBuf::from(r"D:\Apps\SayItData\models\paraformer");
+        let prod_data = PathBuf::from("example-apps")
+            .join("SayItData")
+            .join("models")
+            .join("paraformer");
         assert!(is_production_model_dir(&prod_data));
 
         let beta_tmp = std::env::temp_dir().join(format!("sayit-nshbeta-guard-{}", uuid::Uuid::new_v4()));
@@ -3521,6 +3506,37 @@ mod tests {
         let prefs = Preferences::default();
         clear_pack_corrupt_marks(&root, &prefs, "community.asr", "1.0.0");
         assert!(!is_dir_marked_corrupt(&extra_dir));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_old_managed_pack_dirs_removes_stale_versions_without_touching_legacy_models() {
+        let root = std::env::temp_dir().join(format!(
+            "sayit-pack-rollback-guard-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let packs_root = root.join("model-packs");
+        let old_ver = packs_root.join("ct-punct-zh-en-1.0.0");
+        let new_ver = packs_root.join("ct-punct-zh-en-2.0.0");
+        let formal_models = root.join("models").join("official.sherpa-ct-punct-zh-en");
+        let formal_plugins = root.join("plugins").join("official.sherpa-ct-punct-zh-en");
+        fs::create_dir_all(&old_ver).unwrap();
+        fs::create_dir_all(&new_ver).unwrap();
+        fs::create_dir_all(&formal_models).unwrap();
+        fs::create_dir_all(&formal_plugins).unwrap();
+
+        cleanup_old_managed_pack_dirs(
+            &packs_root,
+            &new_ver,
+            "ct-punct-zh-en-",
+            "official.sherpa-ct-punct-zh-en",
+        );
+
+        assert!(!old_ver.exists(), "同代旧版本目录应被清理");
+        assert!(new_ver.is_dir(), "当前新版本目录应保留");
+        assert!(formal_models.is_dir(), "旧版 WebView models/<id> 必须保留以支持回退");
+        assert!(formal_plugins.is_dir(), "旧版 WebView plugins/<id> 必须保留以支持回退");
 
         let _ = fs::remove_dir_all(&root);
     }

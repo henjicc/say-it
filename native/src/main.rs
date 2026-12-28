@@ -176,11 +176,17 @@ fn main() -> std::process::ExitCode {
         }
         if !sayit_nsh::identity::IS_BETA
             && sayit_nsh::identity::cli_or_env_data_dir().is_none()
-            && sayit_nsh::has_active_legacy_webview_macos_instance()
         {
-            sayit_nsh::release_macos_instance_lock();
-            sayit_nsh::notify_legacy_webview_macos_running();
-            return std::process::ExitCode::SUCCESS;
+            let legacy_running = sayit_nsh::has_active_legacy_webview_macos_instance()
+                || matches!(
+                    sayit_nsh::start_macos_legacy_bridge_socket(),
+                    Err(sayit_nsh::LegacyBridgeBindError::AlreadyActive)
+                );
+            if legacy_running {
+                sayit_nsh::release_macos_instance_lock();
+                sayit_nsh::notify_legacy_webview_macos_running();
+                return std::process::ExitCode::SUCCESS;
+            }
         }
         let code = nsh_macos_app::run_rust(root);
         sayit_nsh::release_macos_instance_lock();

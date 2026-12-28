@@ -206,7 +206,53 @@ fn studio_default_size() -> Size<Points> {
 }
 
 #[cfg(target_os = "macos")]
+const LEGACY_WEBVIEW_MACOS_SOCKET_NAME: &str = "com_henjicc_sayit_si.sock";
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LegacyBridgeLaunch {
+    args: Vec<String>,
+    cwd: String,
+}
+
+#[cfg(target_os = "macos")]
+struct LegacyBridgeSocket {
+    path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
+pub enum LegacyBridgeBindError {
+    AlreadyActive,
+    Io(String),
+}
+
+#[cfg(target_os = "macos")]
 static MACOS_INSTANCE_LOCK: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+static MACOS_LEGACY_BRIDGE_SOCKET: std::sync::Mutex<Option<LegacyBridgeSocket>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+static MACOS_LEGACY_BRIDGE_CHANNEL: std::sync::OnceLock<(
+    tokio::sync::mpsc::UnboundedSender<LegacyBridgeLaunch>,
+    std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<LegacyBridgeLaunch>>>,
+)> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn legacy_bridge_channel() -> &'static (
+    tokio::sync::mpsc::UnboundedSender<LegacyBridgeLaunch>,
+    std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<LegacyBridgeLaunch>>>,
+) {
+    MACOS_LEGACY_BRIDGE_CHANNEL.get_or_init(|| {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (tx, std::sync::Mutex::new(Some(rx)))
+    })
+}
 
 #[cfg(target_os = "macos")]
 fn macos_instance_lock_dir() -> std::path::PathBuf {
@@ -234,17 +280,28 @@ fn acquire_macos_instance_lock_in(
     if guard.is_some() {
         return Ok(());
     }
-    if std::fs::create_dir_all(dir).is_err() {
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        dlog!(
+            "[single-instance] create lock dir {} failed: {err}",
+            dir.display()
+        );
         return Ok(());
     }
     let path = dir.join(".sayit-instance.lock");
-    let Ok(file) = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .open(&path)
-    else {
-        return Ok(());
+    {
+        Ok(file) => file,
+        Err(err) => {
+            dlog!(
+                "[single-instance] open lock file {} failed: {err}",
+                path.display()
+            );
+            return Ok(());
+        }
     };
     match file.try_lock_exclusive() {
         Ok(()) => {
@@ -257,13 +314,18 @@ fn acquire_macos_instance_lock_in(
         {
             Err(())
         }
-        Err(_) => Ok(()),
+        Err(err) => {
+            dlog!(
+                "[single-instance] lock {} failed unexpectedly: {err}",
+                path.display()
+            );
+            Ok(())
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 fn release_macos_instance_lock_from(slot: &std::sync::Mutex<Option<std::fs::File>>) {
-    use fs2::FileExt;
     let file = match slot.lock() {
         Ok(mut guard) => guard.take(),
         Err(poisoned) => poisoned.into_inner().take(),
@@ -271,6 +333,175 @@ fn release_macos_instance_lock_from(slot: &std::sync::Mutex<Option<std::fs::File
     if let Some(file) = file {
         let _ = file.unlock();
         drop(file);
+    }
+}
+
+#[cfg(any(target_os = "macos", all(test, any(windows, target_os = "macos"))))]
+fn parse_legacy_bridge_payload(bytes: &[u8]) -> Option<(Vec<String>, String)> {
+    // 单字节 0xFF 为只读存活探测载荷，不拉起当前原生窗口。
+    if bytes == [0xFF] {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (cwd, raw_args) = text.split_once("\0\0").unwrap_or(("", text));
+    let args: Vec<String> = raw_args
+        .split('\0')
+        .skip(1)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Some((args, cwd.to_owned()))
+}
+
+#[cfg(target_os = "macos")]
+fn bind_macos_legacy_bridge_socket_in<F>(
+    dir: &std::path::Path,
+    slot: &std::sync::Mutex<Option<LegacyBridgeSocket>>,
+    on_launch: F,
+) -> Result<(), LegacyBridgeBindError>
+where
+    F: Fn(LegacyBridgeLaunch) + Send + 'static,
+{
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+
+    let mut guard = match slot.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.is_some() {
+        return Ok(());
+    }
+    let current_uid = unsafe { libc::geteuid() };
+    let path = dir.join(LEGACY_WEBVIEW_MACOS_SOCKET_NAME);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(LegacyBridgeBindError::Io(format!(
+                "refusing to replace symlink at {}",
+                path.display()
+            )));
+        }
+        if meta.uid() != current_uid {
+            return Err(LegacyBridgeBindError::Io(format!(
+                "refusing to touch socket {} owned by uid {} (current uid {})",
+                path.display(),
+                meta.uid(),
+                current_uid
+            )));
+        }
+        if meta.file_type().is_socket()
+            && let Ok(mut stream) = UnixStream::connect(&path)
+        {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            let _ = stream.write_all(&[0xFF]);
+            drop(stream);
+            return Err(LegacyBridgeBindError::AlreadyActive);
+        }
+        if let Err(err) = std::fs::remove_file(&path) {
+            return Err(LegacyBridgeBindError::Io(format!(
+                "remove stale socket {} failed: {err}",
+                path.display()
+            )));
+        }
+    }
+    let listener = UnixListener::bind(&path).map_err(|err| {
+        LegacyBridgeBindError::Io(format!("bind {} failed: {err}", path.display()))
+    })?;
+    if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+        dlog!(
+            "[single-instance] set permissions 0600 on {} failed: {err}",
+            path.display()
+        );
+    }
+    let (dev, ino) = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => (meta.dev(), meta.ino()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(LegacyBridgeBindError::Io(format!(
+                "stat bound socket {} failed: {err}",
+                path.display()
+            )));
+        }
+    };
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let spawn_res = std::thread::Builder::new()
+        .name("sayit-legacy-si-bridge".into())
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_thread.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let Ok(stream) = incoming else {
+                    if stop_thread.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    continue;
+                };
+                let mut peer_uid: libc::uid_t = 0;
+                let mut peer_gid: libc::gid_t = 0;
+                let peer_ok = unsafe {
+                    libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) == 0
+                };
+                if !peer_ok || peer_uid != current_uid {
+                    dlog!(
+                        "[single-instance] dropped legacy bridge connection from unexpected peer (ok={peer_ok}, peer_uid={peer_uid}, expected_uid={current_uid})"
+                    );
+                    continue;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                let mut buf = Vec::new();
+                let _ = stream.take(64 * 1024).read_to_end(&mut buf);
+                if stop_thread.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                if let Some((args, cwd)) = parse_legacy_bridge_payload(&buf) {
+                    dlog!(
+                        "[single-instance] intercepted legacy webview launch request (args={})",
+                        args.len()
+                    );
+                    on_launch(LegacyBridgeLaunch { args, cwd });
+                }
+            }
+        });
+    if let Err(err) = spawn_res {
+        let _ = std::fs::remove_file(&path);
+        return Err(LegacyBridgeBindError::Io(format!(
+            "spawn legacy bridge thread failed: {err}"
+        )));
+    }
+    *guard = Some(LegacyBridgeSocket {
+        path,
+        dev,
+        ino,
+        stop,
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn stop_macos_legacy_bridge_socket_in(slot: &std::sync::Mutex<Option<LegacyBridgeSocket>>) {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixStream;
+
+    let entry = match slot.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    let Some(entry) = entry else {
+        return;
+    };
+    entry.stop.store(true, std::sync::atomic::Ordering::Release);
+    let same_inode = std::fs::symlink_metadata(&entry.path)
+        .ok()
+        .is_some_and(|meta| meta.dev() == entry.dev && meta.ino() == entry.ino);
+    if same_inode {
+        // 先唤醒阻塞中的 accept 线程，再同步 unlink 自己创建的套接字，避免重启前残留。
+        let _ = UnixStream::connect(&entry.path);
+        let _ = std::fs::remove_file(&entry.path);
     }
 }
 
@@ -284,24 +515,90 @@ pub fn acquire_macos_instance_lock() -> Result<(), ()> {
     acquire_macos_instance_lock_in(&macos_instance_lock_dir(), &MACOS_INSTANCE_LOCK)
 }
 
-/// 释放 macOS 单实例排他锁（应用内重启拉起新实例前与进程退出时调用）。
+/// 原生正式版在通过旧版检测并持有排他锁后，反向占用 `/tmp/com_henjicc_sayit_si.sock`，
+/// 使随后误启动的旧 WebView 版被其单实例插件拦截并唤醒当前原生实例，避免双进程并发写库。
+#[cfg(target_os = "macos")]
+pub fn start_macos_legacy_bridge_socket() -> Result<(), LegacyBridgeBindError> {
+    if identity::IS_BETA || identity::cli_or_env_data_dir().is_some() {
+        return Ok(());
+    }
+    let tx = legacy_bridge_channel().0.clone();
+    let res = bind_macos_legacy_bridge_socket_in(
+        std::path::Path::new("/tmp"),
+        &MACOS_LEGACY_BRIDGE_SOCKET,
+        move |launch| {
+            let _ = tx.send(launch);
+        },
+    );
+    if let Err(LegacyBridgeBindError::Io(ref err)) = res {
+        dlog!("[single-instance] start legacy bridge socket failed: {err}");
+    }
+    res
+}
+
+/// 释放 macOS 单实例排他锁并关闭/清理本进程创建的跨代防双开套接字（重启拉起新实例前与进程退出时调用）。
 #[cfg(target_os = "macos")]
 pub fn release_macos_instance_lock() {
+    // 先清理 /tmp 桥接套接字再释放文件锁，确保重启的新实例拿到锁后不会误判旧套接字存活。
+    stop_macos_legacy_bridge_socket_in(&MACOS_LEGACY_BRIDGE_SOCKET);
     release_macos_instance_lock_from(&MACOS_INSTANCE_LOCK);
 }
 
-/// 已有正式版原生实例运行时，非阻塞激活已运行应用（触发 `on_reopen` 唤出主窗口）。
+#[cfg(any(target_os = "macos", all(test, any(windows, target_os = "macos"))))]
+fn macos_app_bundle_from_exe(exe: &std::path::Path) -> Option<&std::path::Path> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app")
+        .then_some(bundle)
+}
+
+#[cfg(any(target_os = "macos", all(test, any(windows, target_os = "macos"))))]
+fn macos_activate_open_args(
+    exe: Option<&std::path::Path>,
+    is_beta: bool,
+    product_id: &str,
+    sayit_files: &[std::path::PathBuf],
+) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::with_capacity(2 + sayit_files.len());
+    if is_beta
+        && let Some(bundle) = exe.and_then(macos_app_bundle_from_exe)
+    {
+        args.push(std::ffi::OsString::from("-a"));
+        args.push(bundle.as_os_str().to_os_string());
+    } else {
+        args.push(std::ffi::OsString::from("-b"));
+        args.push(std::ffi::OsString::from(product_id));
+    }
+    args.extend(sayit_files.iter().map(|p| p.as_os_str().to_os_string()));
+    args
+}
+
+/// 已有原生实例运行时，非阻塞激活已运行应用并转发本次 CLI 传入的 `.sayit` 路径（触发 `on_reopen` / `openURLs`）。
 #[cfg(target_os = "macos")]
 pub fn activate_running_macos_instance() {
-    if identity::IS_BETA {
-        return;
-    }
-    let _ = std::process::Command::new("/usr/bin/open")
-        .args(["-b", identity::PRODUCT_ID])
+    let cwd = std::env::current_dir()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let files = collect_sayit_paths(std::env::args_os().skip(1), &cwd);
+    let exe = std::env::current_exe().ok();
+    let args = macos_activate_open_args(
+        exe.as_deref(),
+        identity::IS_BETA,
+        identity::PRODUCT_ID,
+        &files,
+    );
+    if let Err(err) = std::process::Command::new("/usr/bin/open")
+        .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        dlog!("[single-instance] activate running instance via /usr/bin/open failed: {err}");
+    }
 }
 
 #[cfg(any(target_os = "macos", all(test, any(windows, target_os = "macos"))))]
@@ -321,10 +618,11 @@ fn is_legacy_webview_macos_socket_name(name: &str) -> bool {
 #[cfg(target_os = "macos")]
 fn has_active_legacy_webview_socket_in(dir: &std::path::Path) -> bool {
     use std::io::Write;
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
+    let current_uid = unsafe { libc::geteuid() };
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
@@ -340,7 +638,7 @@ fn has_active_legacy_webview_socket_in(dir: &std::path::Path) -> bool {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_socket() {
+        if !meta.file_type().is_socket() || meta.uid() != current_uid {
             continue;
         }
         if let Ok(mut stream) = UnixStream::connect(&path) {
@@ -444,9 +742,38 @@ pub fn notify_legacy_webview_macos_running() {
 }
 
 #[cfg(target_os = "macos")]
-fn set_macos_dock_visibility(visible: bool) {
-    // AppKit NSApplication.setActivationPolicy 必须在主线程调用，禁止在引擎线程直接发送 ObjC 消息。
-    let _ = nsh_core::element::run_on_main_thread(move || {
+fn activate_macos_app_on_main(app: *mut std::ffi::c_void) {
+    use std::ffi::{c_char, c_schar, c_void};
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+    unsafe {
+        let responds_sel = sel_registerName(c"respondsToSelector:".as_ptr());
+        let activate_sel = sel_registerName(c"activate".as_ptr());
+        let send_responds: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> c_schar =
+            std::mem::transmute(objc_msgSend as *const ());
+        if send_responds(app, responds_sel, activate_sel) != 0 {
+            let send_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send_void(app, activate_sel);
+        }
+        // macOS 14+ 合作式 `activate` 在从 Accessory 切回或点击状态栏菜单时可能被系统忽略，
+        // 追加 `activateIgnoringOtherApps:YES` 强制前置窗口与顶部菜单栏。
+        let send_activate_legacy: unsafe extern "C" fn(*mut c_void, *mut c_void, c_schar) =
+            std::mem::transmute(objc_msgSend as *const ());
+        send_activate_legacy(
+            app,
+            sel_registerName(c"activateIgnoringOtherApps:".as_ptr()),
+            1,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn activate_macos_app() {
+    let _ = nsh_core::element::run_on_main_thread(|| {
         use std::ffi::{c_char, c_void};
         #[link(name = "AppKit", kind = "framework")]
         unsafe extern "C" {}
@@ -463,7 +790,35 @@ fn set_macos_dock_visibility(visible: bool) {
             }
             let send_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
                 std::mem::transmute(objc_msgSend as *const ());
-            let send_policy: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> bool =
+            let app = send_obj(cls, sel_registerName(c"sharedApplication".as_ptr()));
+            if !app.is_null() {
+                activate_macos_app_on_main(app);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_dock_visibility(visible: bool) {
+    // AppKit NSApplication.setActivationPolicy 必须在主线程调用，禁止在引擎线程直接发送 ObjC 消息。
+    let _ = nsh_core::element::run_on_main_thread(move || {
+        use std::ffi::{c_char, c_schar, c_void};
+        #[link(name = "AppKit", kind = "framework")]
+        unsafe extern "C" {}
+        #[link(name = "objc")]
+        unsafe extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        unsafe {
+            let cls = objc_getClass(c"NSApplication".as_ptr());
+            if cls.is_null() {
+                return;
+            }
+            let send_obj: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let send_policy: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> c_schar =
                 std::mem::transmute(objc_msgSend as *const ());
             let app = send_obj(cls, sel_registerName(c"sharedApplication".as_ptr()));
             if !app.is_null() {
@@ -475,8 +830,13 @@ fn set_macos_dock_visibility(visible: bool) {
                     sel_registerName(c"setActivationPolicy:".as_ptr()),
                     policy,
                 );
+                if visible {
+                    activate_macos_app_on_main(app);
+                }
             }
         }
+        // ActivationPolicy 切换完成后异步重断言原生浮层层级，防止 Split View / 全屏空间中浮层退化。
+        crate::overlay_host::raise_visible_panels();
     });
 }
 
@@ -708,7 +1068,15 @@ fn studio_window(s: Studio) {
             });
             workspace::workspace(s)
         });
-    if desk::open_window(window).is_none() {
+    if let Some(handle) = desk::open_window(window) {
+        #[cfg(target_os = "macos")]
+        {
+            handle.focus();
+            activate_macos_app();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = handle;
+    } else {
         s.message.set(
             if identity::IS_BETA {
                 "无法打开测试版主窗口"
@@ -771,7 +1139,12 @@ pub(crate) fn init_sdk_host() {
 
         #[cfg(target_os = "macos")]
         let clear_macos_webkit_hosts = Some(std::sync::Arc::new(|hosts: &[String]| {
-            let _ = crate::macos_native::clear_webkit_browsing_data_for_hosts(hosts);
+            if !crate::macos_native::clear_webkit_browsing_data_for_hosts(hosts) {
+                crate::dlog!(
+                    "[webkit] failed to clear macOS WKWebView browsing data for hosts: {}",
+                    hosts.join(", ")
+                );
+            }
         })
             as std::sync::Arc<dyn Fn(&[String]) + Send + Sync>);
         #[cfg(not(target_os = "macos"))]
@@ -823,6 +1196,8 @@ pub(crate) fn init_sdk_host() {
 #[cfg(any(windows, target_os = "macos"))]
 fn desktop_app() -> AnyElement {
     let _ = crate::settings_ext::effective_data_dir();
+    #[cfg(target_os = "macos")]
+    startup::migrate_legacy_macos_autostart();
     init_sdk_host();
     let s = Studio::new(true);
     i18n::set_active(i18n::resolve(
@@ -1144,13 +1519,146 @@ fn desktop_app() -> AnyElement {
                 .menu(items),
         );
     });
+    #[cfg(target_os = "macos")]
+    {
+        let menu_locale = computed(move || {
+            i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()))
+        });
+        effect(move || {
+            use nsh_core::desktop::MenuRole;
+            let loc = menu_locale.get();
+            let tr = |zh: &str, hant: &str, en: &str| match loc {
+                i18n::Locale::ZhHans => zh.to_owned(),
+                i18n::Locale::ZhHant => hant.to_owned(),
+                i18n::Locale::En => en.to_owned(),
+            };
+            let app_name = i18n::t_for(loc, identity::APP_TITLE).into_owned();
+            let about_label = if identity::IS_BETA {
+                tr("关于说吧！测试版", "關於說吧！測試版", "About SayIt Beta")
+            } else {
+                tr("关于说吧!", "關於說吧!", "About SayIt")
+            };
+            let hide_label = if identity::IS_BETA {
+                tr("隐藏说吧！测试版", "隱藏說吧！測試版", "Hide SayIt Beta")
+            } else {
+                tr("隐藏说吧!", "隱藏說吧!", "Hide SayIt")
+            };
+            let quit_label = if identity::IS_BETA {
+                tr("退出说吧！测试版", "結束說吧！測試版", "Quit SayIt Beta")
+            } else {
+                tr("退出说吧!", "結束說吧!", "Quit SayIt")
+            };
+            desk::set_application_menu(vec![
+                desk::MenuItem::submenu(
+                    app_name,
+                    [
+                        desk::MenuItem::new(about_label).on_select(move || {
+                            studio_window(s);
+                            if s.prefs.with_untracked(|p| p.needs_setup)
+                                || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
+                            {
+                                return;
+                            }
+                            s.modal.set(Some((Page::Settings, 0)));
+                        }),
+                        desk::MenuItem::new(tr("检查更新…", "檢查更新…", "Check for Updates…"))
+                            .on_select(move || {
+                                studio_window(s);
+                                if s.prefs.with_untracked(|p| p.needs_setup)
+                                    || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
+                                {
+                                    s.message
+                                        .set("请先完成首次设置引导后再查看更新".into());
+                                    return;
+                                }
+                                s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
+                                if !s.update_check.with_untracked(|u| {
+                                    u.checking
+                                        || u.downloading
+                                        || u.installing
+                                        || u.ready_path.is_some()
+                                }) {
+                                    crate::settings_ext::check_updates_now(s, true);
+                                }
+                            }),
+                        desk::MenuItem::separator(),
+                        desk::MenuItem::new(tr("设置…", "設定…", "Settings…"))
+                            .shortcut("mod+,")
+                            .on_select(move || {
+                                studio_window(s);
+                                let _ = s.try_go(Page::Settings);
+                            }),
+                        desk::MenuItem::separator(),
+                        desk::MenuItem::role(MenuRole::Hide).label(hide_label),
+                        desk::MenuItem::role(MenuRole::HideOthers)
+                            .label(tr("隐藏其他", "隱藏其他", "Hide Others")),
+                        desk::MenuItem::role(MenuRole::ShowAll)
+                            .label(tr("全部显示", "顯示全部", "Show All")),
+                        desk::MenuItem::separator(),
+                        desk::MenuItem::new(quit_label)
+                            .shortcut("mod+q")
+                            .on_select(move || s.quit()),
+                    ],
+                ),
+                desk::MenuItem::submenu(
+                    tr("编辑", "編輯", "Edit"),
+                    [
+                        desk::MenuItem::role(MenuRole::Undo).label(tr("撤销", "還原", "Undo")),
+                        desk::MenuItem::role(MenuRole::Redo).label(tr("重做", "重做", "Redo")),
+                        desk::MenuItem::separator(),
+                        desk::MenuItem::role(MenuRole::Cut).label(tr("剪切", "剪下", "Cut")),
+                        desk::MenuItem::role(MenuRole::Copy).label(tr("拷贝", "拷貝", "Copy")),
+                        desk::MenuItem::role(MenuRole::Paste).label(tr("粘贴", "貼上", "Paste")),
+                        desk::MenuItem::role(MenuRole::SelectAll)
+                            .label(tr("全选", "全選", "Select All")),
+                    ],
+                ),
+                desk::MenuItem::submenu(
+                    tr("窗口", "視窗", "Window"),
+                    [
+                        desk::MenuItem::role(MenuRole::Close)
+                            .label(tr("关闭窗口", "關閉視窗", "Close Window")),
+                        desk::MenuItem::separator(),
+                        desk::MenuItem::role(MenuRole::Minimize)
+                            .label(tr("最小化", "最小化", "Minimize")),
+                        desk::MenuItem::role(MenuRole::Zoom).label(tr("缩放", "縮放", "Zoom")),
+                    ],
+                ),
+            ]);
+        });
+    }
     desk::on_reopen(move || {
-        if orb::should_suppress_reopen() {
+        if orb::should_suppress_reopen() || overlay_host::recent_nonactivating_interaction() {
             return;
         }
         refresh_tray_mics();
         studio_window(s);
     });
+    #[cfg(target_os = "macos")]
+    {
+        let rx = match legacy_bridge_channel().1.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(mut rx) = rx {
+            spawn(async move {
+                while let Some(launch) = rx.recv().await {
+                    if s.exiting.get() {
+                        break;
+                    }
+                    refresh_tray_mics();
+                    studio_window(s);
+                    let files = collect_sayit_paths(
+                        launch.args.iter().map(String::as_str),
+                        &launch.cwd,
+                    );
+                    if !files.is_empty() {
+                        s.plugins.enqueue_inspect(s, files);
+                    }
+                }
+            });
+        }
+    }
     spawn(async move {
         loop {
             let launch = next_second_instance().await;
@@ -1197,6 +1705,7 @@ fn desktop_app() -> AnyElement {
         static PERM_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<u32>> =
             std::sync::OnceLock::new();
         let (perm_tx, mut perm_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let apple_speech_tx = perm_tx.clone();
         let _ = PERM_TX.set(perm_tx);
         macos_native::set_permission_granted_callback(|kind| {
             shortcuts::refresh_macos_after_permission();
@@ -1204,12 +1713,17 @@ fn desktop_app() -> AnyElement {
                 let _ = tx.send(kind);
             }
         });
+        sayit_sdk_host::host::set_apple_speech_ready_callback(std::sync::Arc::new(move || {
+            let _ = apple_speech_tx.send(0);
+        }));
         spawn(async move {
             while perm_rx.recv().await.is_some() {
                 if s.exiting.get() {
                     break;
                 }
-                let _ = s.recheck.try_update(|n| *n = n.wrapping_add(1));
+                if let Some(n) = s.recheck.try_get() {
+                    let _ = s.recheck.try_set(n.wrapping_add(1));
+                }
             }
         });
     }
@@ -1320,6 +1834,113 @@ mod studio_window_tests {
         // 残留死套接字文件无法连接，应视为未运行而非阻塞启动。
         assert!(sock.exists());
         assert!(!has_active_legacy_webview_socket_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_activate_args_forward_sayit_files_and_support_beta_bundle() {
+        use super::{macos_activate_open_args, parse_legacy_bridge_payload};
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+
+        let files = vec![PathBuf::from("/tmp/demo.sayit")];
+        let formal_exe = Path::new("/Applications/SayIt.app/Contents/MacOS/SayIt");
+        assert_eq!(
+            macos_activate_open_args(Some(formal_exe), false, "com.henjicc.sayit", &files),
+            vec![
+                OsString::from("-b"),
+                OsString::from("com.henjicc.sayit"),
+                OsString::from("/tmp/demo.sayit"),
+            ]
+        );
+        let beta_exe = Path::new("/Applications/SayItBeta.app/Contents/MacOS/SayItBeta");
+        assert_eq!(
+            macos_activate_open_args(Some(beta_exe), true, "com.henjicc.sayit.nshbeta", &files),
+            vec![
+                OsString::from("-a"),
+                OsString::from("/Applications/SayItBeta.app"),
+                OsString::from("/tmp/demo.sayit"),
+            ]
+        );
+        assert_eq!(
+            macos_activate_open_args(
+                Some(Path::new("/usr/local/bin/sayit")),
+                true,
+                "com.henjicc.sayit.nshbeta",
+                &[],
+            ),
+            vec![
+                OsString::from("-b"),
+                OsString::from("com.henjicc.sayit.nshbeta"),
+            ]
+        );
+
+        assert_eq!(parse_legacy_bridge_payload(&[0xFF]), None);
+        assert_eq!(
+            parse_legacy_bridge_payload(b"/tmp/work\0\0/Applications/SayIt.app/Contents/MacOS/SayIt\0plugin.sayit"),
+            Some((vec!["plugin.sayit".to_owned()], "/tmp/work".to_owned()))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_legacy_bridge_socket_binds_receives_rejects_live_and_cleans_up() {
+        use super::{
+            LEGACY_WEBVIEW_MACOS_SOCKET_NAME, LegacyBridgeBindError,
+            bind_macos_legacy_bridge_socket_in, stop_macos_legacy_bridge_socket_in,
+        };
+        use std::io::Write;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-si-bridge-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join(LEGACY_WEBVIEW_MACOS_SOCKET_NAME);
+
+        // 先构造僵尸套接字文件，确认绑定前会自动清理并成功监听。
+        let stale = UnixListener::bind(&sock).unwrap();
+        drop(stale);
+        assert!(sock.exists());
+
+        let slot = std::sync::Mutex::new(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        bind_macos_legacy_bridge_socket_in(&dir, &slot, move |launch| {
+            let _ = tx.send(launch);
+        })
+        .expect("bind bridge socket after stale cleanup");
+        assert!(sock.exists());
+
+        // 活跃监听期间不允许其他槽位覆盖并误删正在监听的套接字。
+        let second_slot = std::sync::Mutex::new(None);
+        assert_eq!(
+            bind_macos_legacy_bridge_socket_in(&dir, &second_slot, |_| {}),
+            Err(LegacyBridgeBindError::AlreadyActive)
+        );
+        assert!(sock.exists());
+
+        // 只读探测字节 0xFF 不触发唤醒回调；旧版单实例载荷会触发唤醒并解析参数与目录。
+        let mut probe = UnixStream::connect(&sock).unwrap();
+        probe.write_all(&[0xFF]).unwrap();
+        drop(probe);
+        let mut legacy = UnixStream::connect(&sock).unwrap();
+        legacy
+            .write_all(b"/tmp/cwd\0\0/Applications/SayIt.app/Contents/MacOS/SayIt\0demo.sayit")
+            .unwrap();
+        drop(legacy);
+        let launch = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive legacy launch");
+        assert_eq!(launch.cwd, "/tmp/cwd");
+        assert_eq!(launch.args, vec!["demo.sayit".to_owned()]);
+
+        // 释放后同步删除自己创建的套接字文件，且重复调用幂等。
+        stop_macos_legacy_bridge_socket_in(&slot);
+        assert!(!sock.exists());
+        stop_macos_legacy_bridge_socket_in(&slot);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

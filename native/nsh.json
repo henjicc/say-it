@@ -5,7 +5,7 @@
   "root": "SayIt",
   "window": {
     "defaultSize": { "width": 1060, "height": 720 },
-    "minSize": { "width": 360, "height": 360 },
+    "minSize": { "width": 400, "height": 360 },
     "restoreBounds": true
   }
 }

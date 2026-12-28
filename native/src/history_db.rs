@@ -21,8 +21,11 @@ pub const HISTORY_DB_SHM_FILE: &str = "history.sqlite3-shm";
 pub const RECOVERY_NOTICE_FILE: &str = "history-recovery.json";
 const PRE_UPGRADE_BACKUP_FILE: &str = "history.sqlite3.pre-native-upgrade.bak";
 const META_FORMAL_V2_MIGRATED: &str = "formal_v2_migrated";
+const META_FORMAL_LEARNING_BACKFILLED: &str = "formal_learning_backfilled_v1";
 const META_ACTIVE_EXPRESSION_IMPORTED: &str = "formal_active_expression_imported";
 const META_FORMAL_DRAFT_CLEARED: &str = "formal_draft_cleared";
+const NSH_DRAFT_PROFILE_PREFIX: &str = "nsh-draft:";
+const NSH_DRAFT_PROFILE_ID: &str = "nsh-draft:global";
 /// WAL 文件超过 4 MiB（与 `journal_size_limit` 一致）时在首次打开自动做一次 TRUNCATE checkpoint，
 /// 回收历史遗留膨胀 WAL，避免冷恢复扫描拖慢每次听写。
 const WAL_AUTO_TRUNCATE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
@@ -482,6 +485,20 @@ fn is_formal_v2_migrated(conn: &Connection) -> Result<bool, rusqlite::Error> {
     Ok(val.as_deref() == Some("1"))
 }
 
+fn is_formal_learning_backfilled(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    if !table_exists(conn, "nsh_schema_meta")? {
+        return Ok(false);
+    }
+    let val: Option<String> = conn
+        .query_row(
+            "SELECT value FROM nsh_schema_meta WHERE key = ?1",
+            params![META_FORMAL_LEARNING_BACKFILLED],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(val.as_deref() == Some("1"))
+}
+
 fn reject_if_symlink(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -701,6 +718,54 @@ fn ensure_formal_history_columns(conn: &Connection) -> Result<(), rusqlite::Erro
     Ok(())
 }
 
+fn ensure_formal_learning_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let rule_cols = table_columns(conn, "correction_rules")?;
+    for (col, def) in [
+        ("pair_key", "TEXT NOT NULL DEFAULT ''"),
+        ("rule_key", "TEXT NOT NULL DEFAULT ''"),
+        ("updated_at", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !rule_cols.contains(col) {
+            conn.execute(
+                &format!("ALTER TABLE correction_rules ADD COLUMN {col} {def}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn formal_hash_key(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+}
+
+fn normalize_formal_rule_text(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii() { c.to_ascii_lowercase() } else { c })
+        .collect()
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 fn ensure_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
@@ -716,6 +781,11 @@ fn ensure_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
            record_id TEXT PRIMARY KEY,
            formal_id TEXT NOT NULL UNIQUE
          );
+         CREATE TABLE IF NOT EXISTS nsh_formal_rule_id_map (
+           formal_id TEXT PRIMARY KEY,
+           rule_id TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS nsh_formal_rule_map_rule_idx ON nsh_formal_rule_id_map(rule_id);
          CREATE TABLE IF NOT EXISTS nsh_formal_tombstones (
            formal_id TEXT PRIMARY KEY
          );
@@ -773,6 +843,36 @@ fn ensure_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
          CREATE INDEX IF NOT EXISTS history_created_at_idx ON history_entries(created_at DESC);
          CREATE INDEX IF NOT EXISTS history_status_idx ON history_entries(status);
          CREATE INDEX IF NOT EXISTS history_task_kind_created_at_idx ON history_entries(task_kind, created_at DESC);
+         CREATE TABLE IF NOT EXISTS correction_rules (
+           id TEXT PRIMARY KEY,
+           pair_key TEXT NOT NULL,
+           rule_key TEXT NOT NULL UNIQUE,
+           before_text TEXT NOT NULL,
+           after_text TEXT NOT NULL,
+           app_name TEXT NOT NULL DEFAULT '',
+           scope TEXT NOT NULL DEFAULT 'app',
+           origin TEXT NOT NULL DEFAULT 'observed',
+           status TEXT NOT NULL DEFAULT 'candidate',
+           evidence_count INTEGER NOT NULL DEFAULT 0,
+           confirmed_count INTEGER NOT NULL DEFAULT 0,
+           negative_count INTEGER NOT NULL DEFAULT 0,
+           created_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL,
+           last_used_at INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS correction_rules_lookup_idx ON correction_rules(status, scope, app_name);
+         CREATE TABLE IF NOT EXISTS preference_profiles (
+           id TEXT PRIMARY KEY,
+           scope TEXT NOT NULL,
+           app_name TEXT NOT NULL DEFAULT '',
+           summary_text TEXT NOT NULL,
+           profile_json TEXT NOT NULL,
+           status TEXT NOT NULL DEFAULT 'draft',
+           sample_count INTEGER NOT NULL DEFAULT 0,
+           generation_method TEXT NOT NULL DEFAULT 'llm',
+           created_at INTEGER NOT NULL,
+           confirmed_at INTEGER
+         );
          CREATE TABLE IF NOT EXISTS usage_totals (
            id INTEGER PRIMARY KEY CHECK (id = 1),
            successful_actions INTEGER NOT NULL DEFAULT 0,
@@ -782,6 +882,7 @@ fn ensure_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
          );",
     )?;
     ensure_formal_history_columns(conn)?;
+    ensure_formal_learning_columns(conn)?;
     Ok(())
 }
 
@@ -833,6 +934,13 @@ fn has_pending_formal_incremental_sync(conn: &Connection) -> Result<bool, rusqli
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<HashSet<_>, _>>()?
         };
+        let mapped_formal_rules: HashSet<String> = if table_exists(conn, "nsh_formal_rule_id_map")? {
+            let mut stmt = conn.prepare("SELECT formal_id FROM nsh_formal_rule_id_map")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<HashSet<_>, _>>()?
+        } else {
+            HashSet::new()
+        };
         let rule_tombstones: HashSet<String> = {
             let mut stmt = conn.prepare(
                 "SELECT formal_id FROM nsh_formal_tombstones WHERE formal_id LIKE 'rule:%'",
@@ -858,6 +966,9 @@ fn has_pending_formal_incremental_sync(conn: &Connection) -> Result<bool, rusqli
                 || after_text.trim().is_empty()
                 || before_text == after_text
             {
+                continue;
+            }
+            if mapped_formal_rules.contains(&raw_id) {
                 continue;
             }
             let id_str = parse_or_derive_uuid(&raw_id).to_string();
@@ -1166,6 +1277,11 @@ fn sync_formal_tables_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), OpenDb
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<HashSet<_>, _>>()?
         };
+        let mapped_formal_rules: HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT formal_id FROM nsh_formal_rule_id_map")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<HashSet<_>, _>>()?
+        };
         let rule_tombstones: HashSet<String> = {
             let mut stmt = tx.prepare(
                 "SELECT formal_id FROM nsh_formal_tombstones WHERE formal_id LIKE 'rule:%'",
@@ -1201,6 +1317,9 @@ fn sync_formal_tables_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), OpenDb
         let mut insert_rule = tx.prepare(
             "INSERT OR IGNORE INTO nsh_learned_rules (id, created_at, payload_json) VALUES (?1, ?2, ?3)",
         )?;
+        let mut insert_rule_map = tx.prepare(
+            "INSERT OR IGNORE INTO nsh_formal_rule_id_map (formal_id, rule_id) VALUES (?1, ?2)",
+        )?;
         for (
             raw_id,
             before_text,
@@ -1223,6 +1342,9 @@ fn sync_formal_tables_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), OpenDb
                 || after_text.trim().is_empty()
                 || before_text == after_text
             {
+                continue;
+            }
+            if mapped_formal_rules.contains(&raw_id) {
                 continue;
             }
             let id = parse_or_derive_uuid(&raw_id);
@@ -1273,7 +1395,8 @@ fn sync_formal_tables_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), OpenDb
             let json = serde_json::to_string(&rule).map_err(|e| {
                 OpenDbError::Other(format!("序列化迁移学习规则（{raw_id}）失败：{e}"))
             })?;
-            insert_rule.execute(params![id_str, created_secs, json])?;
+            insert_rule.execute(params![&id_str, created_secs, json])?;
+            insert_rule_map.execute(params![&raw_id, &id_str])?;
         }
     }
 
@@ -1366,6 +1489,10 @@ fn migrate_formal_v2_in_tx(conn: &mut Connection) -> Result<(), OpenDbError> {
         "INSERT OR REPLACE INTO nsh_schema_meta (key, value) VALUES (?1, '1')",
         params![META_FORMAL_V2_MIGRATED],
     )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO nsh_schema_meta (key, value) VALUES (?1, '1')",
+        params![META_FORMAL_LEARNING_BACKFILLED],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1386,12 +1513,82 @@ fn backfill_nsh_to_formal_in_tx(conn: &mut Connection) -> Result<(), rusqlite::E
             upsert_formal_history_entry(&tx, &rec, &raw)?;
         }
     }
+    let existing_rule_jsons: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT payload_json FROM nsh_learned_rules ORDER BY created_at DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for raw in existing_rule_jsons {
+        if let Ok(rule) = serde_json::from_str::<LearnedRule>(&raw) {
+            upsert_formal_correction_rule(&tx, &rule)?;
+        }
+    }
+    let existing_draft = load_expression_draft(&tx)?;
+    if !existing_draft.trim().is_empty() {
+        sync_formal_expression_draft(&tx, &existing_draft)?;
+    }
     if let Some(totals) = load_totals(&tx)? {
         upsert_formal_usage_totals(&tx, totals)?;
     }
     tx.execute(
         "INSERT OR REPLACE INTO nsh_schema_meta (key, value) VALUES (?1, '1')",
         params![META_FORMAL_V2_MIGRATED],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO nsh_schema_meta (key, value) VALUES (?1, '1')",
+        params![META_FORMAL_LEARNING_BACKFILLED],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn backfill_formal_learning_v1_in_tx(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if is_formal_learning_backfilled(&tx)? {
+        tx.commit()?;
+        return Ok(());
+    }
+    let existing_rules: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, payload_json FROM nsh_learned_rules ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let existing_nsh_ids: HashSet<String> =
+        existing_rules.iter().map(|(id, _)| id.clone()).collect();
+    // 先按 parse_or_derive_uuid 补建既有 correction_rules 与 nsh_learned_rules 的映射，
+    // 确保回填时原位更新非 UUID formal_id，且删除旧规则时可同步删净正式表。
+    if table_exists(&tx, "correction_rules")? && !existing_nsh_ids.is_empty() {
+        let formal_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM correction_rules")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut insert_map = tx.prepare(
+            "INSERT OR IGNORE INTO nsh_formal_rule_id_map (formal_id, rule_id) VALUES (?1, ?2)",
+        )?;
+        for formal_id in formal_ids {
+            let derived_id = parse_or_derive_uuid(&formal_id).to_string();
+            if existing_nsh_ids.contains(&derived_id) {
+                insert_map.execute(params![&formal_id, &derived_id])?;
+            }
+        }
+    }
+    for (_, raw) in existing_rules {
+        if let Ok(rule) = serde_json::from_str::<LearnedRule>(&raw) {
+            upsert_formal_correction_rule(&tx, &rule)?;
+        }
+    }
+    let existing_draft = load_expression_draft(&tx)?;
+    if !existing_draft.trim().is_empty() {
+        sync_formal_expression_draft(&tx, &existing_draft)?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO nsh_schema_meta (key, value) VALUES (?1, '1')",
+        params![META_FORMAL_LEARNING_BACKFILLED],
     )?;
     tx.commit()?;
     Ok(())
@@ -1560,10 +1757,15 @@ fn open_connection(path: &Path) -> Result<Connection, OpenDbError> {
         migrate_formal_v2_in_tx(&mut conn)?;
     } else if !already_migrated {
         backfill_nsh_to_formal_in_tx(&mut conn)?;
-    } else if has_pending_formal_incremental_sync(&conn)? {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        sync_formal_tables_in_tx(&tx)?;
-        tx.commit()?;
+    } else {
+        if !is_formal_learning_backfilled(&conn)? {
+            backfill_formal_learning_v1_in_tx(&mut conn)?;
+        }
+        if has_pending_formal_incremental_sync(&conn)? {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            sync_formal_tables_in_tx(&tx)?;
+            tx.commit()?;
+        }
     }
     if std::fs::metadata(wal_path_for(path))
         .map(|m| m.len())
@@ -1902,6 +2104,239 @@ pub fn mark_active_expression_imported(dir: &Path) -> Result<(), String> {
     })
 }
 
+fn upsert_formal_correction_rule(
+    conn: &Connection,
+    rule: &LearnedRule,
+) -> Result<(), rusqlite::Error> {
+    let rule_id_str = rule.id.to_string();
+    let existing_mapped: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT formal_id FROM nsh_formal_rule_id_map WHERE rule_id = ?1 ORDER BY length(formal_id) ASC, formal_id ASC",
+        )?;
+        let rows = stmt.query_map(params![&rule_id_str], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let base_formal_id = existing_mapped
+        .iter()
+        .find(|fid| !fid.contains(':'))
+        .or_else(|| existing_mapped.first())
+        .cloned()
+        .unwrap_or_else(|| rule_id_str.clone());
+
+    let scope = if rule.scope.trim().eq_ignore_ascii_case("global") {
+        "global"
+    } else {
+        "app"
+    };
+    let scoped_app = if scope == "global" {
+        ""
+    } else {
+        rule.app_name.trim()
+    };
+    let origin = if rule.origin.trim().eq_ignore_ascii_case("manual") {
+        "manual"
+    } else {
+        "observed"
+    };
+    let status = if rule.active {
+        "active"
+    } else if rule.candidate {
+        "candidate"
+    } else {
+        "disabled"
+    };
+    let created_at = normalize_unix_secs(rule.created_at);
+    let updated_at = now_unix_secs().max(created_at);
+    let last_used_at = rule.last_used_at.map(normalize_unix_secs);
+
+    let mut kept_formal_ids = HashSet::new();
+    for (idx, (before, after)) in rule
+        .pairs
+        .iter()
+        .filter(|(b, a)| !b.trim().is_empty() && !a.trim().is_empty() && b != a)
+        .enumerate()
+    {
+        let formal_id = if idx == 0 {
+            base_formal_id.clone()
+        } else {
+            format!("{base_formal_id}:{idx}")
+        };
+        let norm_before = normalize_formal_rule_text(before);
+        let norm_after = normalize_formal_rule_text(after);
+        let pair_key = formal_hash_key(&[&norm_before, &norm_after]);
+        let rule_key = formal_hash_key(&[&pair_key, scope, &scoped_app.to_ascii_lowercase()]);
+
+        conn.execute(
+            "DELETE FROM correction_rules WHERE rule_key = ?1 AND id != ?2",
+            params![&rule_key, &formal_id],
+        )?;
+        conn.execute(
+            "INSERT INTO correction_rules
+             (id, pair_key, rule_key, before_text, after_text, app_name, scope, origin, status,
+              evidence_count, confirmed_count, negative_count, created_at, updated_at, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(id) DO UPDATE SET
+               pair_key = excluded.pair_key,
+               rule_key = excluded.rule_key,
+               before_text = excluded.before_text,
+               after_text = excluded.after_text,
+               app_name = excluded.app_name,
+               scope = excluded.scope,
+               origin = excluded.origin,
+               status = excluded.status,
+               evidence_count = excluded.evidence_count,
+               confirmed_count = excluded.confirmed_count,
+               negative_count = excluded.negative_count,
+               updated_at = excluded.updated_at,
+               last_used_at = excluded.last_used_at",
+            params![
+                &formal_id,
+                &pair_key,
+                &rule_key,
+                before,
+                after,
+                scoped_app,
+                scope,
+                origin,
+                status,
+                i64::from(rule.evidence_count),
+                i64::from(rule.confirmed_count),
+                i64::from(rule.negative_count),
+                created_at,
+                updated_at,
+                last_used_at,
+            ],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO nsh_formal_rule_id_map (formal_id, rule_id) VALUES (?1, ?2)",
+            params![&formal_id, &rule_id_str],
+        )?;
+        kept_formal_ids.insert(formal_id);
+    }
+
+    for stale_fid in existing_mapped {
+        if !kept_formal_ids.contains(&stale_fid) {
+            conn.execute("DELETE FROM correction_rules WHERE id = ?1", params![&stale_fid])?;
+            conn.execute(
+                "DELETE FROM nsh_formal_rule_id_map WHERE formal_id = ?1",
+                params![&stale_fid],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn delete_formal_correction_rule(
+    conn: &Connection,
+    rule_id: &str,
+) -> Result<(), rusqlite::Error> {
+    let mapped: Vec<String> = {
+        let mut stmt =
+            conn.prepare("SELECT formal_id FROM nsh_formal_rule_id_map WHERE rule_id = ?1")?;
+        let rows = stmt.query_map(params![rule_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if mapped.is_empty() {
+        conn.execute(
+            "DELETE FROM correction_rules WHERE id = ?1 OR id LIKE ?2",
+            params![rule_id, format!("{rule_id}:%")],
+        )?;
+    } else {
+        for fid in mapped {
+            conn.execute("DELETE FROM correction_rules WHERE id = ?1", params![&fid])?;
+            conn.execute(
+                "DELETE FROM nsh_formal_rule_id_map WHERE formal_id = ?1",
+                params![&fid],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_formal_expression_draft(conn: &Connection, draft: &str) -> Result<(), rusqlite::Error> {
+    let trimmed = draft.trim();
+    if trimmed.is_empty() {
+        // 仅移除原生双写的草稿行并置清空标记，保留正式版既有行与已确认 active 行以防回退丢失并防增量同步复活。
+        conn.execute(
+            "DELETE FROM preference_profiles WHERE id LIKE ?1 AND status = 'draft'",
+            params![format!("{NSH_DRAFT_PROFILE_PREFIX}%")],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO nsh_schema_meta (key, value) VALUES (?1, '1')",
+            params![META_FORMAL_DRAFT_CLEARED],
+        )?;
+        return Ok(());
+    }
+    conn.execute(
+        "DELETE FROM nsh_schema_meta WHERE key = ?1",
+        params![META_FORMAL_DRAFT_CLEARED],
+    )?;
+    let existing_draft_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM preference_profiles
+             WHERE id LIKE ?1 AND status = 'draft'
+             ORDER BY CASE WHEN id = ?2 THEN 0 ELSE 1 END, created_at DESC, rowid DESC
+             LIMIT 1",
+            params![format!("{NSH_DRAFT_PROFILE_PREFIX}%"), NSH_DRAFT_PROFILE_ID],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let profile_json = serde_json::json!({ "summary": trimmed }).to_string();
+    if let Some(target_id) = existing_draft_id {
+        let max_other_created: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(created_at), 0) FROM preference_profiles
+                 WHERE status = 'draft' AND id != ?1",
+                params![&target_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let created_at = now_unix_secs().max(max_other_created.saturating_add(1));
+        let updated = conn.execute(
+            "UPDATE preference_profiles
+             SET scope = 'global',
+                 app_name = '',
+                 summary_text = ?2,
+                 profile_json = ?3,
+                 created_at = ?4,
+                 confirmed_at = NULL
+             WHERE id = ?1 AND status = 'draft'",
+            params![&target_id, draft, &profile_json, created_at],
+        )?;
+        if updated > 0 {
+            return Ok(());
+        }
+    }
+    // 若 nsh-draft:global 已被正式版确认为 active（或占用于其他非 draft 状态），绝不覆写它，改为新建独立草稿行。
+    let global_occupied: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM preference_profiles WHERE id = ?1)",
+        params![NSH_DRAFT_PROFILE_ID],
+        |row| row.get::<_, i64>(0).map(|v| v != 0),
+    )?;
+    let new_id = if global_occupied {
+        format!("{NSH_DRAFT_PROFILE_PREFIX}{}", uuid::Uuid::new_v4())
+    } else {
+        NSH_DRAFT_PROFILE_ID.to_owned()
+    };
+    let max_other_created: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(created_at), 0) FROM preference_profiles
+             WHERE status = 'draft' AND id != ?1",
+            params![&new_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let created_at = now_unix_secs().max(max_other_created.saturating_add(1));
+    conn.execute(
+        "INSERT INTO preference_profiles
+         (id, scope, app_name, summary_text, profile_json, status, sample_count,
+          generation_method, created_at, confirmed_at)
+         VALUES (?1, 'global', '', ?2, ?3, 'draft', 0, 'llm', ?4, NULL)",
+        params![&new_id, draft, &profile_json, created_at],
+    )?;
+    Ok(())
+}
+
 fn replace_learned_rules_with_tombstones(
     tx: &rusqlite::Transaction<'_>,
     rules: &[LearnedRule],
@@ -1926,6 +2361,8 @@ fn replace_learned_rules_with_tombstones(
                 ins_tomb
                     .execute(params![format!("rule:{old_id}")])
                     .map_err(|e| format!("记录规则删除标记失败：{e}"))?;
+                delete_formal_correction_rule(tx, &old_id)
+                    .map_err(|e| format!("同步删除正式学习规则失败：{e}"))?;
             }
         }
     }
@@ -1946,6 +2383,8 @@ fn replace_learned_rules_with_tombstones(
             del_tomb
                 .execute(params![format!("rule:{id_str}")])
                 .map_err(|e| format!("清理规则删除标记失败：{e}"))?;
+            upsert_formal_correction_rule(tx, rule)
+                .map_err(|e| format!("同步写入正式学习规则失败：{e}"))?;
         }
     }
     Ok(())
@@ -1963,14 +2402,8 @@ pub fn save_expression_draft(dir: &Path, draft: &str) -> Result<(), String> {
             params![draft],
         )
         .map_err(|e| format!("保存表达偏好草稿失败：{e}"))?;
-        if draft.trim().is_empty() {
-            // 清空草稿时仅在原生元数据表记标记而不改写正式版 preference_profiles，防复活同时保回退。
-            tx.execute(
-                "INSERT OR REPLACE INTO nsh_schema_meta (key, value) VALUES (?1, '1')",
-                params![META_FORMAL_DRAFT_CLEARED],
-            )
-            .map_err(|e| format!("记录表达偏好草稿清空标记失败：{e}"))?;
-        }
+        sync_formal_expression_draft(&tx, draft)
+            .map_err(|e| format!("同步正式表达偏好草稿失败：{e}"))?;
         tx.commit()
             .map_err(|e| format!("提交表达偏好草稿失败：{e}"))
     })
@@ -2053,6 +2486,8 @@ pub fn clear_all_history_and_rules(dir: &Path) -> Result<(), String> {
             .map_err(|e| format!("同步清空正式历史记录失败：{e}"))?;
         tx.execute("DELETE FROM nsh_formal_id_map", [])
             .map_err(|e| format!("清空正式历史映射失败：{e}"))?;
+        tx.execute("DELETE FROM nsh_formal_rule_id_map", [])
+            .map_err(|e| format!("清空正式规则映射失败：{e}"))?;
         if table_exists(&tx, "correction_rules").unwrap_or(false) {
             tx.execute("DELETE FROM correction_rules", [])
                 .map_err(|e| format!("同步清空正式学习规则失败：{e}"))?;
@@ -3254,6 +3689,462 @@ mod tests {
         assert_eq!(formal_meta2.turns.len(), 2);
         assert_eq!(formal_meta2.acp_provider_id.as_deref(), Some("acp-codex"));
         drop(conn);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learned_rules_and_expression_draft_dual_write_to_formal_tables_and_sync_tombstones() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-dual-write-learning-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 纯原生新建规则与表达偏好草稿，双写回 WebView v2.2.12 旧表 correction_rules 与 preference_profiles
+        let rule_a = LearnedRule {
+            id: uuid::Uuid::new_v4(),
+            record_id: None,
+            pairs: vec![("克劳德".into(), "Claude".into())],
+            app_name: "Cursor".into(),
+            scope: "app".into(),
+            scope_locked_app: false,
+            origin: "manual".into(),
+            active: true,
+            candidate: false,
+            evidence_count: 3,
+            confirmed_count: 2,
+            negative_count: 0,
+            created_at: 1_740_010_000,
+            last_used_at: Some(1_740_010_050),
+            seen_apps: vec!["Cursor".into()],
+        };
+        let rule_b = LearnedRule {
+            id: uuid::Uuid::new_v4(),
+            record_id: None,
+            pairs: vec![("帕森".into(), "Python".into())],
+            app_name: String::new(),
+            scope: "global".into(),
+            scope_locked_app: false,
+            origin: "observed".into(),
+            active: false,
+            candidate: true,
+            evidence_count: 1,
+            confirmed_count: 0,
+            negative_count: 0,
+            created_at: 1_740_010_100,
+            last_used_at: None,
+            seen_apps: Vec::new(),
+        };
+        save_all_rules(&dir, &[rule_a.clone(), rule_b.clone()]).unwrap();
+        save_expression_draft(&dir, "技术术语保留英文原词，输出简洁明确。").unwrap();
+        wal_checkpoint_truncate(&dir);
+
+        let conn = Connection::open(db_path_in(&dir)).unwrap();
+        assert!(!has_pending_formal_incremental_sync(&conn).unwrap());
+        let (a_before, a_after, a_app, a_scope, a_origin, a_status, a_ev, a_conf): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT before_text, after_text, app_name, scope, origin, status, evidence_count, confirmed_count
+                 FROM correction_rules WHERE id = ?1",
+                params![rule_a.id.to_string()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!((a_before.as_str(), a_after.as_str()), ("克劳德", "Claude"));
+        assert_eq!(a_app, "Cursor");
+        assert_eq!(a_scope, "app");
+        assert_eq!(a_origin, "manual");
+        assert_eq!(a_status, "active");
+        assert_eq!((a_ev, a_conf), (3, 2));
+
+        let b_status: String = conn
+            .query_row(
+                "SELECT status FROM correction_rules WHERE id = ?1",
+                params![rule_b.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(b_status, "candidate");
+
+        let (draft_summary, draft_json, draft_status): (String, String, String) = conn
+            .query_row(
+                "SELECT summary_text, profile_json, status FROM preference_profiles
+                 WHERE status = 'draft' ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(draft_summary, "技术术语保留英文原词，输出简洁明确。");
+        assert_eq!(draft_status, "draft");
+        assert!(serde_json::from_str::<serde_json::Value>(&draft_json).is_ok());
+        drop(conn);
+
+        // 2. 编辑规则 A（改为 global 且停用）并删除规则 B：验证旧表原位更新、删除同步旧表且写入 tombstone
+        let mut rule_a_edited = rule_a.clone();
+        rule_a_edited.scope = "global".into();
+        rule_a_edited.active = false;
+        rule_a_edited.candidate = false;
+        save_all_rules(&dir, &[rule_a_edited.clone()]).unwrap();
+        save_expression_draft(&dir, "").unwrap();
+        wal_checkpoint_truncate(&dir);
+
+        let conn2 = Connection::open(db_path_in(&dir)).unwrap();
+        let (edited_scope, edited_app, edited_status): (String, String, String) = conn2
+            .query_row(
+                "SELECT scope, app_name, status FROM correction_rules WHERE id = ?1",
+                params![rule_a.id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(edited_scope, "global");
+        assert_eq!(edited_app, "");
+        assert_eq!(edited_status, "disabled");
+
+        let b_count: i64 = conn2
+            .query_row(
+                "SELECT COUNT(*) FROM correction_rules WHERE id = ?1",
+                params![rule_b.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(b_count, 0, "删除原生规则必须同步移除旧表 correction_rules 中的对应行");
+
+        let tomb_exists: i64 = conn2
+            .query_row(
+                "SELECT COUNT(*) FROM nsh_formal_tombstones WHERE formal_id = ?1",
+                params![format!("rule:{}", rule_b.id)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tomb_exists, 1);
+
+        let native_draft_count: i64 = conn2
+            .query_row(
+                "SELECT COUNT(*) FROM preference_profiles WHERE id = ?1",
+                params![NSH_DRAFT_PROFILE_ID],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(native_draft_count, 0, "清空原生草稿应同步清理原生双写的草稿行");
+        drop(conn2);
+
+        // 3. 冷重开后闭环校验：规则 B 不复活，规则 A 保留最新编辑态，草稿为空
+        let reloaded = load_from(&dir);
+        assert_eq!(reloaded.learned.len(), 1);
+        assert_eq!(reloaded.learned[0].id, rule_a.id);
+        assert_eq!(reloaded.learned[0].scope, "global");
+        assert!(!reloaded.learned[0].active && !reloaded.learned[0].candidate);
+        assert!(reloaded.expression_draft.is_empty());
+
+        wal_checkpoint_truncate(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_migrated_native_db_backfills_learning_rules_draft_and_non_uuid_rule_map_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-legacy-learning-backfill-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let legacy_formal_id = "legacy-rule-nonuuid-1";
+        let derived_id = parse_or_derive_uuid(legacy_formal_id);
+        let native_only_rule = LearnedRule {
+            id: uuid::Uuid::new_v4(),
+            record_id: None,
+            pairs: vec![("帕森".into(), "Python".into())],
+            app_name: "Cursor".into(),
+            scope: "app".into(),
+            scope_locked_app: false,
+            origin: "manual".into(),
+            active: true,
+            candidate: false,
+            evidence_count: 2,
+            confirmed_count: 1,
+            negative_count: 0,
+            created_at: 1_740_020_100,
+            last_used_at: None,
+            seen_apps: vec!["Cursor".into()],
+        };
+        let legacy_migrated_rule = LearnedRule {
+            id: derived_id,
+            record_id: None,
+            pairs: vec![("开汇".into(), "开会".into())],
+            app_name: "WeChat".into(),
+            scope: "app".into(),
+            scope_locked_app: false,
+            origin: "manual".into(),
+            active: true,
+            candidate: false,
+            evidence_count: 5,
+            confirmed_count: 3,
+            negative_count: 0,
+            created_at: 1_740_020_000,
+            last_used_at: Some(1_740_020_050),
+            seen_apps: vec!["WeChat".into()],
+        };
+
+        // 构造已设置 formal_v2_migrated='1' 但尚未建立 nsh_formal_rule_id_map 且未回填学习数据的老原生库
+        let seed = Connection::open(db_path_in(&dir)).unwrap();
+        seed.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE nsh_schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO nsh_schema_meta (key, value) VALUES ('formal_v2_migrated', '1');
+             CREATE TABLE nsh_learned_rules (
+               id TEXT PRIMARY KEY,
+               created_at INTEGER NOT NULL,
+               payload_json TEXT NOT NULL
+             );
+             CREATE TABLE nsh_preference_draft (
+               id INTEGER PRIMARY KEY CHECK (id = 1),
+               draft_text TEXT NOT NULL DEFAULT ''
+             );
+             CREATE TABLE correction_rules (
+               id TEXT PRIMARY KEY,
+               pair_key TEXT NOT NULL,
+               rule_key TEXT NOT NULL UNIQUE,
+               before_text TEXT NOT NULL,
+               after_text TEXT NOT NULL,
+               app_name TEXT NOT NULL DEFAULT '',
+               scope TEXT NOT NULL DEFAULT 'app',
+               origin TEXT NOT NULL DEFAULT 'observed',
+               status TEXT NOT NULL DEFAULT 'candidate',
+               evidence_count INTEGER NOT NULL DEFAULT 0,
+               confirmed_count INTEGER NOT NULL DEFAULT 0,
+               negative_count INTEGER NOT NULL DEFAULT 0,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               last_used_at INTEGER
+             );
+             CREATE TABLE preference_profiles (
+               id TEXT PRIMARY KEY,
+               scope TEXT NOT NULL,
+               app_name TEXT NOT NULL DEFAULT '',
+               summary_text TEXT NOT NULL,
+               profile_json TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'draft',
+               sample_count INTEGER NOT NULL DEFAULT 0,
+               generation_method TEXT NOT NULL DEFAULT 'llm',
+               created_at INTEGER NOT NULL,
+               confirmed_at INTEGER
+             );",
+        )
+        .unwrap();
+        seed.execute(
+            "INSERT INTO correction_rules
+             (id, pair_key, rule_key, before_text, after_text, app_name, scope, origin, status,
+              evidence_count, confirmed_count, negative_count, created_at, updated_at, last_used_at)
+             VALUES (?1, 'legacy-pk', 'legacy-rk', '开汇', '开会', 'WeChat', 'app', 'manual', 'active',
+                     1, 1, 0, 1740020000, 1740020000, NULL)",
+            params![legacy_formal_id],
+        )
+        .unwrap();
+        seed.execute(
+            "INSERT INTO nsh_learned_rules (id, created_at, payload_json) VALUES (?1, ?2, ?3)",
+            params![
+                legacy_migrated_rule.id.to_string(),
+                legacy_migrated_rule.created_at,
+                serde_json::to_string(&legacy_migrated_rule).unwrap()
+            ],
+        )
+        .unwrap();
+        seed.execute(
+            "INSERT INTO nsh_learned_rules (id, created_at, payload_json) VALUES (?1, ?2, ?3)",
+            params![
+                native_only_rule.id.to_string(),
+                native_only_rule.created_at,
+                serde_json::to_string(&native_only_rule).unwrap()
+            ],
+        )
+        .unwrap();
+        seed.execute(
+            "INSERT INTO nsh_preference_draft (id, draft_text) VALUES (1, '老原生库待同步表达草稿。')",
+            [],
+        )
+        .unwrap();
+        drop(seed);
+
+        // 1. 升级打开后自动执行一次性补回填：补建非 UUID 映射、原位更新旧规则、回填纯原生规则与活跃草稿
+        let loaded = load_from(&dir);
+        assert!(loaded.writable);
+        assert_eq!(loaded.learned.len(), 2);
+        assert_eq!(loaded.expression_draft, "老原生库待同步表达草稿。");
+        wal_checkpoint_truncate(&dir);
+
+        let check = Connection::open(db_path_in(&dir)).unwrap();
+        assert!(is_formal_learning_backfilled(&check).unwrap());
+        let mapped_rule_id: String = check
+            .query_row(
+                "SELECT rule_id FROM nsh_formal_rule_id_map WHERE formal_id = ?1",
+                params![legacy_formal_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mapped_rule_id, derived_id.to_string());
+        let formal_rule_count: i64 = check
+            .query_row("SELECT COUNT(*) FROM correction_rules", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(formal_rule_count, 2, "旧非 UUID 规则应原位更新且纯原生规则已回填");
+        let legacy_ev: i64 = check
+            .query_row(
+                "SELECT evidence_count FROM correction_rules WHERE id = ?1",
+                params![legacy_formal_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_ev, 5);
+        let native_exists: i64 = check
+            .query_row(
+                "SELECT COUNT(*) FROM correction_rules WHERE id = ?1",
+                params![native_only_rule.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(native_exists, 1);
+        let draft_summary: String = check
+            .query_row(
+                "SELECT summary_text FROM preference_profiles WHERE status = 'draft' ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(draft_summary, "老原生库待同步表达草稿。");
+        drop(check);
+
+        // 2. 删除非 UUID 旧规则时，借助补建的映射同步删净 correction_rules 中的原始非 UUID 行且不再复活
+        save_all_rules(&dir, &[native_only_rule.clone()]).unwrap();
+        wal_checkpoint_truncate(&dir);
+
+        let check_after_del = Connection::open(db_path_in(&dir)).unwrap();
+        let legacy_remaining: i64 = check_after_del
+            .query_row(
+                "SELECT COUNT(*) FROM correction_rules WHERE id = ?1",
+                params![legacy_formal_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_remaining, 0, "删除非 UUID 旧规则必须同步删净旧表对应行");
+        let total_remaining: i64 = check_after_del
+            .query_row("SELECT COUNT(*) FROM correction_rules", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_remaining, 1);
+        drop(check_after_del);
+
+        let reloaded = load_from(&dir);
+        assert_eq!(reloaded.learned.len(), 1);
+        assert_eq!(reloaded.learned[0].id, native_only_rule.id);
+
+        wal_checkpoint_truncate(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_expression_draft_never_overwrites_confirmed_active_nsh_draft_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-draft-preserve-active-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 原生先保存草稿（落盘到 nsh-draft:global）
+        save_expression_draft(&dir, "已确认的正式表达偏好。").unwrap();
+        wal_checkpoint_truncate(&dir);
+
+        // 2. 模拟 WebView 正式版将该行确认为 status = 'active'
+        let conn = Connection::open(db_path_in(&dir)).unwrap();
+        conn.execute(
+            "UPDATE preference_profiles SET status = 'active', confirmed_at = 1740030000 WHERE id = ?1",
+            params![NSH_DRAFT_PROFILE_ID],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 3. 原生随后保存新草稿：绝不得覆写 nsh-draft:global，必须写入独立的 nsh-draft:<uuid> 草稿行
+        save_expression_draft(&dir, "第二版新草稿。").unwrap();
+        wal_checkpoint_truncate(&dir);
+
+        let check = Connection::open(db_path_in(&dir)).unwrap();
+        let (active_status, active_summary, active_confirmed): (String, String, Option<i64>) = check
+            .query_row(
+                "SELECT status, summary_text, confirmed_at FROM preference_profiles WHERE id = ?1",
+                params![NSH_DRAFT_PROFILE_ID],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(active_status, "active");
+        assert_eq!(active_summary, "已确认的正式表达偏好。");
+        assert_eq!(active_confirmed, Some(1_740_030_000));
+
+        let (draft_id, draft_summary): (String, String) = check
+            .query_row(
+                "SELECT id, summary_text FROM preference_profiles WHERE status = 'draft' AND id LIKE ?1",
+                params![format!("{NSH_DRAFT_PROFILE_PREFIX}%")],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(draft_id, NSH_DRAFT_PROFILE_ID);
+        assert_eq!(draft_summary, "第二版新草稿。");
+        drop(check);
+
+        // 4. 再次更新草稿应原位复用该 nsh-draft:<uuid> 行而非无限新建，且清空草稿时仅清理草稿行不动 active 行
+        save_expression_draft(&dir, "第三版修订草稿。").unwrap();
+        wal_checkpoint_truncate(&dir);
+
+        let check2 = Connection::open(db_path_in(&dir)).unwrap();
+        let draft_rows: Vec<(String, String)> = {
+            let mut stmt = check2
+                .prepare("SELECT id, summary_text FROM preference_profiles WHERE status = 'draft'")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(draft_rows, vec![(draft_id.clone(), "第三版修订草稿。".into())]);
+        drop(check2);
+
+        save_expression_draft(&dir, "").unwrap();
+        wal_checkpoint_truncate(&dir);
+
+        let check3 = Connection::open(db_path_in(&dir)).unwrap();
+        let remaining_drafts: i64 = check3
+            .query_row(
+                "SELECT COUNT(*) FROM preference_profiles WHERE status = 'draft'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_drafts, 0);
+        let active_still_intact: i64 = check3
+            .query_row(
+                "SELECT COUNT(*) FROM preference_profiles WHERE id = ?1 AND status = 'active' AND confirmed_at = 1740030000",
+                params![NSH_DRAFT_PROFILE_ID],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_still_intact, 1);
+        drop(check3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

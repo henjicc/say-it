@@ -2,7 +2,7 @@ use crate::application::{Preferences, Recognition};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
-const MARKER: &str = "formal_preferences_import_v20";
+pub(crate) const MARKER: &str = "formal_preferences_import_v20";
 const FORMAL_V20_BACKFILL: &str = "formal_preferences_import_v20_backfill";
 const FORMAL_V19_BACKFILL: &str = "formal_preferences_import_v19_backfill";
 const PRIVACY_POLISH_V18_IMPORTED: &str = "formal_preferences_import_privacy_polish_v18";
@@ -18,6 +18,9 @@ const BASE_IMPORTED: &str = "formal_preferences_import_v8";
 const PREVIOUS_MARKER: &str = "formal_preferences_import_v7";
 const PENDING_PLUGIN_ROUTES_KEY: &str = "formal_pending_plugin_routes_v1";
 const UPGRADE_NOTICE_KEY: &str = "native_upgrade_notice_pending_v1";
+/// 正式版 `app_settings.schemaVersion` v11 将麦克风保活默认从 60 秒提升至 10 分钟（600_000 ms），
+/// 并将此前旧配置中的 0（关闭）与 60_000 ms 一并归一化为 10 分钟。
+const MIC_KEEP_ALIVE_SCHEMA_VERSION: u64 = 11;
 
 static PENDING_UPGRADE_NOTICE_ON_COMMIT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -2527,6 +2530,23 @@ fn copy_v19_transcription(target: &mut Value, current: &Value, fresh: &Value, st
     }
 }
 
+fn resolve_formal_mic_hold(dict: &Value) -> Option<&'static str> {
+    if dict.get("micAlwaysOn").and_then(Value::as_bool) == Some(true) {
+        return Some("Always");
+    }
+    let ms = dict
+        .get("keepAliveMs")
+        .and_then(|v| json_to_clamped_u64(v, 0, u64::MAX))?;
+    Some(match ms {
+        0 => "Off",
+        1..=60_000 => "Minute",
+        60_001..=300_000 => "FiveMinutes",
+        300_001..=600_000 => "TenMinutes",
+        600_001..=1_800_000 => "HalfHour",
+        _ => "Hour",
+    })
+}
+
 fn copy_v19_ocr_and_misc(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
     let dict = state.pointer("/app_settings/dictationPrefs");
     let raw_ocr = dict
@@ -2565,21 +2585,7 @@ fn copy_v19_ocr_and_misc(target: &mut Value, current: &Value, fresh: &Value, sta
         }
     }
     if let Some(dict) = dict {
-        let mic_hold = if dict.get("micAlwaysOn").and_then(Value::as_bool) == Some(true) {
-            Some("Always")
-        } else {
-            dict.get("keepAliveMs")
-                .and_then(|v| json_to_clamped_u64(v, 0, u64::MAX))
-                .map(|ms| match ms {
-                    0 => "Off",
-                    1..=60_000 => "Minute",
-                    60_001..=300_000 => "FiveMinutes",
-                    300_001..=600_000 => "TenMinutes",
-                    600_001..=1_800_000 => "HalfHour",
-                    _ => "Hour",
-                })
-        };
-        if let Some(hold) = mic_hold {
+        if let Some(hold) = resolve_formal_mic_hold(dict) {
             set_if_default(
                 target,
                 current,
@@ -5838,14 +5844,29 @@ fn normalize_legacy_formal_state(state: &mut Value) {
         }
     }
 
-    // 2. 重写各处遗留 "funasr" LLM 引用与已下线 ASR 模型 ID
+    // 2. 重写各处遗留 "funasr" LLM 引用与已下线 ASR 模型 ID，并按设置 v11 规则归一化旧麦克风保活时长
     if let Some(app) = state.get_mut("app_settings").and_then(Value::as_object_mut) {
+        let settings_schema_version = app
+            .get("schemaVersion")
+            .or_else(|| app.get("schema_version"))
+            .and_then(|v| json_to_clamped_u64(v, 0, u64::MAX))
+            .unwrap_or(0);
         if let Some(dict) = app.get_mut("dictationPrefs").and_then(Value::as_object_mut) {
             if dict.get("smartLlmProviderId").and_then(Value::as_str) == Some("funasr") {
                 dict.insert("smartLlmProviderId".into(), Value::String("llm-groq".into()));
             }
             if let Some(m) = dict.get_mut("asrModel") {
                 normalize_asr_model_value(m);
+            }
+            if settings_schema_version < MIC_KEEP_ALIVE_SCHEMA_VERSION
+                && dict.get("micAlwaysOn").and_then(Value::as_bool) != Some(true)
+            {
+                let current_keep_alive = dict
+                    .get("keepAliveMs")
+                    .and_then(|v| json_to_clamped_u64(v, 0, u64::MAX));
+                if matches!(current_keep_alive, Some(0) | Some(60_000)) {
+                    dict.insert("keepAliveMs".into(), Value::from(600_000u64));
+                }
             }
         }
         if let Some(sub) = app.get_mut("subtitlePrefs").and_then(Value::as_object_mut)
@@ -9964,5 +9985,89 @@ mod tests {
         assert!(!should_arm_upgrade_notice(false, false, true, false, false));
         // 旧版未完成首次设置引导（仍需引导）不弹
         assert!(!should_arm_upgrade_notice(false, false, true, true, true));
+    }
+
+    #[test]
+    fn legacy_schema_version_normalizes_keep_alive_zero_and_60s_to_ten_minutes_without_affecting_v11() {
+        use crate::application::MicHold;
+
+        let migrate = |mut state: Value| -> MicHold {
+            normalize_legacy_formal_state(&mut state);
+            let fresh = crate::settings::fresh_install_preferences(true);
+            let fresh_val = serde_json::to_value(&fresh).unwrap();
+            let mut target = fresh_val.clone();
+            apply_mapping(&mut target, &fresh_val, &fresh_val, &state);
+            serde_json::from_value::<Preferences>(target)
+                .unwrap()
+                .mic_hold
+        };
+
+        // 1. schemaVersion < 11（含缺失 schemaVersion）时，旧值 0 与 60000 归一化为 TenMinutes
+        assert_eq!(
+            migrate(serde_json::json!({
+                "app_settings": {
+                    "schemaVersion": 10,
+                    "dictationPrefs": { "keepAliveMs": 0 }
+                }
+            })),
+            MicHold::TenMinutes
+        );
+        assert_eq!(
+            migrate(serde_json::json!({
+                "app_settings": {
+                    "schemaVersion": 10,
+                    "dictationPrefs": { "keepAliveMs": 60_000 }
+                }
+            })),
+            MicHold::TenMinutes
+        );
+        assert_eq!(
+            migrate(serde_json::json!({
+                "app_settings": {
+                    "dictationPrefs": { "keepAliveMs": 0 }
+                }
+            })),
+            MicHold::TenMinutes
+        );
+
+        // 2. schemaVersion < 11 的自定义时长与常开模式保持不变
+        assert_eq!(
+            migrate(serde_json::json!({
+                "app_settings": {
+                    "schemaVersion": 10,
+                    "dictationPrefs": { "keepAliveMs": 300_000 }
+                }
+            })),
+            MicHold::FiveMinutes
+        );
+        assert_eq!(
+            migrate(serde_json::json!({
+                "app_settings": {
+                    "schemaVersion": 10,
+                    "dictationPrefs": { "micAlwaysOn": true, "keepAliveMs": 0 }
+                }
+            })),
+            MicHold::Always
+        );
+
+        // 3. 已升至 schemaVersion >= 11 后用户主动选择的「关闭」(0) 与「1 分钟」(60000) 不受影响
+        assert_eq!(
+            migrate(serde_json::json!({
+                "app_settings": {
+                    "schemaVersion": 11,
+                    "dictationPrefs": { "keepAliveMs": 0 }
+                }
+            })),
+            MicHold::Off
+        );
+        assert_eq!(
+            migrate(serde_json::json!({
+                "app_settings": {
+                    "schemaVersion": 11,
+                    "dictationPrefs": { "keepAliveMs": 60_000 }
+                }
+            })),
+            MicHold::Minute
+        );
     }
 }
