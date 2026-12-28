@@ -1652,6 +1652,8 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
             || s.page.get() != Captions
             || s.tab.get() != tab
             || s.modal.get().is_some()
+            || s.system_alert_open.get()
+            || s.shortcut_conflict.get().is_some()
             || s.recording_key.get().is_some()
         {
             return;

@@ -121,8 +121,19 @@ fn navigation_motion(
 pub fn workspace(s: Studio) -> View {
     shortcuts::bind(s, false);
     about::observe_environment(s);
+    let alerts = init_alert_state(s);
     effect(move || {
-        if s.recording_key.get().is_some() || s.modal.get().is_some() {
+        s.system_alert_open.set(alerts.active_alert.get().is_some());
+    });
+    cleanup(move || {
+        let _ = s.system_alert_open.try_set(false);
+    });
+    effect(move || {
+        if s.recording_key.get().is_some()
+            || s.modal.get().is_some()
+            || s.system_alert_open.get()
+            || s.shortcut_conflict.get().is_some()
+        {
             return;
         }
         on_key("mod+shift+m", move |_| s.prefs.update(|p| p.pro = !p.pro));
@@ -140,6 +151,7 @@ pub fn workspace(s: Studio) -> View {
     let short = computed(move || s.width.get() < 820.);
     let drag_hint = signal(None::<DropHint>);
     let settings_btn_ref = element_ref();
+    let static_stack_h = signal(0f32);
     // 自动 3 秒消退普通提示，报错保留至手动关闭（对齐 ui/src/components/ui/Toast.tsx）。
     let toast_gen = stored(0u64);
     effect(move || {
@@ -207,6 +219,10 @@ pub fn workspace(s: Studio) -> View {
             }
         })
         .on_file_drag_enter(move |e: &FileDragEvent| {
+            if s.system_alert_open.get_untracked() {
+                drag_hint.set(None);
+                return;
+            }
             let paths = drag_paths(&e.uris);
             let hint = classify_window_drop(
                 s.page.get_untracked(),
@@ -224,6 +240,9 @@ pub fn workspace(s: Studio) -> View {
         .on_file_drag_leave(move || drag_hint.set(None))
         .on_file_drop(move |e: &FileDropEvent| {
             drag_hint.set(None);
+            if s.system_alert_open.get_untracked() {
+                return;
+            }
             let paths: Vec<std::path::PathBuf> = e
                 .uris
                 .iter()
@@ -303,145 +322,6 @@ pub fn workspace(s: Studio) -> View {
             } else {
                 rgb(t.bg)
             };
-            let mac_ax_ok = signal(if s.preview {
-                true
-            } else {
-                crate::onboarding::mac_perm::accessibility_granted()
-            });
-            let mac_mic_denied = signal(if s.preview {
-                false
-            } else {
-                crate::onboarding::microphone_permission_denied()
-            });
-            let mac_im_ok = signal(if s.preview {
-                true
-            } else {
-                crate::onboarding::mac_perm::input_monitoring_granted()
-            });
-            #[cfg(target_os = "macos")]
-            let mac_screen_ok = signal(if s.preview {
-                true
-            } else {
-                crate::onboarding::mac_perm::screen_recording_granted()
-            });
-            let mac_perm_busy = signal(false);
-            let mac_action_error = signal(String::new());
-            let mac_needs_im = computed(move || {
-                cfg!(target_os = "macos") && s.prefs.with(about::needs_macos_input_monitoring)
-            });
-            #[cfg(target_os = "macos")]
-            let mac_needs_screen = computed(move || {
-                s.prefs.with(|p| {
-                    p.context_enabled()
-                        || p.active_ask_vision_authorized()
-                        || p.assistant.screen_vision_enabled
-                })
-            });
-            let upgrade_banner_visible = computed(move || {
-                should_show_upgrade_banner(
-                    s.preview,
-                    s.can_save.get(),
-                    s.upgrade_notice.get(),
-                    s.modal.get() == Some(crate::onboarding::DIALOG),
-                )
-            });
-            #[cfg(target_os = "macos")]
-            if !s.preview {
-                effect(move || {
-                    let _ = s.foreground.get();
-                    let prev_ax = mac_ax_ok.get_untracked();
-                    let now_ax = crate::onboarding::mac_perm::accessibility_granted();
-                    let prev_im = mac_im_ok.get_untracked();
-                    let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
-                    let prev_screen = mac_screen_ok.get_untracked();
-                    let now_screen = crate::onboarding::mac_perm::screen_recording_granted();
-                    let now_mic_denied = crate::onboarding::microphone_permission_denied();
-                    let needs_im = mac_needs_im.get_untracked();
-                    let needs_screen = mac_needs_screen.get_untracked();
-                    mac_ax_ok.set(now_ax);
-                    mac_im_ok.set(now_im);
-                    mac_screen_ok.set(now_screen);
-                    mac_mic_denied.set(now_mic_denied);
-                    if now_ax
-                        && !now_mic_denied
-                        && (!needs_im || now_im)
-                        && (!needs_screen || now_screen)
-                    {
-                        mac_action_error.set(String::new());
-                    }
-                    if (!prev_ax && now_ax) || (!prev_im && now_im) {
-                        crate::shortcuts::refresh_macos_after_permission();
-                    }
-                    if (!prev_ax && now_ax)
-                        || (!prev_im && now_im)
-                        || (!prev_screen && now_screen)
-                    {
-                        s.recheck.update(|n| *n = n.wrapping_add(1));
-                    }
-                });
-                let poll_gen = stored(0u64);
-                cleanup(move || {
-                    poll_gen.with(|g| *g = g.wrapping_add(1));
-                });
-                effect(move || {
-                    let suppressed = s.modal.get() == Some(crate::onboarding::DIALOG);
-                    let needs_im = mac_needs_im.get();
-                    let needs_screen = upgrade_banner_visible.get() && mac_needs_screen.get();
-                    let missing = !suppressed
-                        && (!mac_ax_ok.get()
-                            || mac_mic_denied.get()
-                            || (needs_im && !mac_im_ok.get())
-                            || (needs_screen && !mac_screen_ok.get()));
-                    let epoch = poll_gen.with(|g| {
-                        *g = g.wrapping_add(1);
-                        *g
-                    });
-                    if missing {
-                        spawn(async move {
-                            while poll_gen.get() == epoch {
-                                timer(std::time::Duration::from_millis(1500)).await;
-                                if poll_gen.get() != epoch {
-                                    break;
-                                }
-                                let prev_ax = mac_ax_ok.try_get().unwrap_or(false);
-                                let now_ax = crate::onboarding::mac_perm::accessibility_granted();
-                                let prev_im = mac_im_ok.try_get().unwrap_or(false);
-                                let now_im =
-                                    crate::onboarding::mac_perm::input_monitoring_granted();
-                                let prev_screen = mac_screen_ok.try_get().unwrap_or(false);
-                                let now_screen =
-                                    crate::onboarding::mac_perm::screen_recording_granted();
-                                let _ = mac_ax_ok.try_set(now_ax);
-                                let _ = mac_im_ok.try_set(now_im);
-                                let _ = mac_screen_ok.try_set(now_screen);
-                                let _ = mac_mic_denied
-                                    .try_set(crate::onboarding::microphone_permission_denied());
-                                if (!prev_ax && now_ax) || (!prev_im && now_im) {
-                                    crate::shortcuts::refresh_macos_after_permission();
-                                }
-                                if (!prev_ax && now_ax)
-                                    || (!prev_im && now_im)
-                                    || (!prev_screen && now_screen)
-                                {
-                                    if let Some(n) = s.recheck.try_get() {
-                                        let _ = s.recheck.try_set(n.wrapping_add(1));
-                                    }
-                                }
-                            }
-                        });
-                    }
-                });
-            }
-            let mac_banner_visible = computed(move || {
-                cfg!(target_os = "macos")
-                    && s.modal.get() != Some(crate::onboarding::DIALOG)
-                    && !upgrade_banner_visible.get()
-                    && (!mac_ax_ok.get()
-                        || mac_mic_denied.get()
-                        || (mac_needs_im.get() && !mac_im_ok.get()))
-            });
-            let top_banner_visible =
-                computed(move || upgrade_banner_visible.get() || mac_banner_visible.get());
             view()
                 .flex_1()
                 .flex_col()
@@ -467,309 +347,61 @@ pub fn workspace(s: Studio) -> View {
                         view()
                             .flex_1()
                             .min_h(px(0.))
-                            .flex_col()
-                            .child(notice(s))
+                            .flex_row()
+                            .child(when(
+                                move || s.layout.get() == Layout::Pro,
+                                move || dynamic(move || rail(s, s.page.get())),
+                            ))
                             .child(
                                 view()
                                     .flex_1()
+                                    .min_w(px(0.))
                                     .min_h(px(0.))
-                                    .flex_row()
-                                    .child(when(
-                                        move || s.layout.get() == Layout::Pro,
-                                        move || dynamic(move || rail(s, s.page.get())),
-                                    ))
-                                    .child(
-                                        view()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .min_h(px(0.))
-                                            .flex_col()
-                                            .overflow_hidden()
-                                            .child(dynamic(move || {
-                                                if !top_banner_visible.get() {
-                                                    return view();
-                                                }
-                                                let mac_pro = cfg!(target_os = "macos")
-                                                    && s.layout.get() == Layout::Pro;
-                                                let show_upgrade = upgrade_banner_visible.get();
-                                                let show_mac = mac_banner_visible.get();
-                                                let ax_missing = !mac_ax_ok.get() && !show_upgrade;
-                                                let mic_blocked =
-                                                    mac_mic_denied.get() && !show_upgrade;
-                                                let im_missing = !ax_missing
-                                                    && !mic_blocked
-                                                    && mac_needs_im.get()
-                                                    && !mac_im_ok.get()
-                                                    && !show_upgrade;
-                                                let is_error = !ax_missing && mic_blocked;
-                                                let tone = if is_error { t.err } else { t.warn };
-                                                let busy = mac_perm_busy.get();
-                                                view()
-                                                    .flex_col()
-                                                    .flex_none()
-                                                    .when(mac_pro, |v| {
-                                                        v.child(
-                                                            view()
-                                                                .h(px(41.))
-                                                                .flex_none()
-                                                                .self_stretch()
-                                                                .window_drag(true),
-                                                        )
-                                                    })
-                                                    .when(show_upgrade, |v| {
-                                                        v.child(upgrade_notice_banner(
-                                                            s,
-                                                            mac_pro,
-                                                            #[cfg(target_os = "macos")]
-                                                            mac_ax_ok,
-                                                            #[cfg(target_os = "macos")]
-                                                            mac_im_ok,
-                                                            #[cfg(target_os = "macos")]
-                                                            mac_screen_ok,
-                                                            #[cfg(target_os = "macos")]
-                                                            mac_mic_denied,
-                                                            #[cfg(target_os = "macos")]
-                                                            mac_needs_im,
-                                                            #[cfg(target_os = "macos")]
-                                                            mac_needs_screen,
-                                                            #[cfg(target_os = "macos")]
-                                                            mac_perm_busy,
-                                                            #[cfg(target_os = "macos")]
-                                                            mac_action_error,
-                                                        ))
-                                                    })
-                                                    .when(show_mac, |v| {
-                                                        v.child(
-                                                            view()
-                                                                .flex_none()
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap(px(12.))
-                                                                .px(px(20.))
-                                                                .py(px(10.))
-                                                                .role(AccessibilityRole::Alert)
-                                                                .accessibility_live_region(|| {
-                                                                    LiveRegion::Assertive
-                                                                })
-                                                                .when(mac_pro && !show_upgrade, |b| {
-                                                                    b.border_t_1()
-                                                                })
-                                                                .border_b_1()
-                                                                .border_color(rgb(t.line))
-                                                                .bg(rgba((tone << 8) | 0x1a))
-                                                                .child(
-                                                                    view()
-                                                                        .flex_1()
-                                                                        .min_w(px(0.))
-                                                                        .flex_row()
-                                                                        .items_center()
-                                                                        .gap(px(10.))
-                                                                        .child(glyph(
-                                                                            "M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3m0 6v4m0 4h.01",
-                                                                            tone,
-                                                                            16.,
-                                                                        ))
-                                                                        .child(
-                                                                            view()
-                                                                                .flex_1()
-                                                                                .min_w(px(0.))
-                                                                                .gap(px(2.))
-                                                                                .child(
-                                                                                    line(
-                                                                                        if ax_missing {
-                                                                                            "缺少「辅助功能」权限，语音识别后将无法自动输入到输入框（仅复制到剪贴板）"
-                                                                                        } else if mic_blocked {
-                                                                                            "麦克风权限已被拒绝，语音输入暂时无法收音"
-                                                                                        } else {
-                                                                                            "缺少「输入监控」权限，Caps Lock 全局快捷键暂无法触发"
-                                                                                        },
-                                                                                        12.,
-                                                                                        t.fg,
-                                                                                    )
-                                                                                    .font_weight(
-                                                                                        FontWeight::MEDIUM,
-                                                                                    )
-                                                                                    .min_w(px(0.))
-                                                                                    .truncate(),
-                                                                                )
-                                                                                .child(dynamic(
-                                                                                    move || {
-                                                                                        let err = mac_action_error.get();
-                                                                                        view().when(
-                                                                                            !err.is_empty(),
-                                                                                            |v| {
-                                                                                                v.child(
-                                                                                                    line(
-                                                                                                        err,
-                                                                                                        11.5,
-                                                                                                        t.err,
-                                                                                                    ),
-                                                                                                )
-                                                                                            },
-                                                                                        )
-                                                                                    },
-                                                                                )),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    button(
-                                                                        if ax_missing {
-                                                                            if busy {
-                                                                                "请求中…"
-                                                                            } else {
-                                                                                "授予权限"
-                                                                            }
-                                                                        } else if busy {
-                                                                            "打开中…"
-                                                                        } else {
-                                                                            "打开系统设置"
-                                                                        },
-                                                                        true,
-                                                                        move || {
-                                                                            if mac_perm_busy
-                                                                                .get_untracked()
-                                                                            {
-                                                                                return;
-                                                                            }
-                                                                            mac_action_error
-                                                                                .set(String::new());
-                                                                            if ax_missing {
-                                                                                mac_perm_busy
-                                                                                    .set(true);
-                                                                                spawn(async move {
-                                                                                    let res = crate::onboarding::mac_perm::request_accessibility_result().await;
-                                                                                    match res {
-                                                                                        Ok(ok) => {
-                                                                                            let _ = mac_ax_ok.try_set(ok);
-                                                                                            if ok {
-                                                                                                crate::shortcuts::refresh_macos_after_permission();
-                                                                                                if let Some(n) = s.recheck.try_get() {
-                                                                                                    let _ = s.recheck.try_set(n.wrapping_add(1));
-                                                                                                }
-                                                                                            }
-                                                                                        }
-                                                                                        Err(err) => {
-                                                                                            let _ = mac_action_error.try_set(err);
-                                                                                        }
-                                                                                    }
-                                                                                    let _ = mac_perm_busy.try_set(false);
-                                                                                });
-                                                                            } else if mic_blocked {
-                                                                                mac_perm_busy
-                                                                                    .set(true);
-                                                                                spawn(async move {
-                                                                                    if let Err(err) = crate::onboarding::mac_perm::open_privacy_settings_async(
-                                                                                        "Privacy_Microphone",
-                                                                                    ).await {
-                                                                                        let _ = mac_action_error.try_set(err);
-                                                                                    } else {
-                                                                                        let _ = mac_mic_denied.try_set(
-                                                                                            crate::onboarding::microphone_permission_denied(),
-                                                                                        );
-                                                                                        if let Some(n) = s.recheck.try_get() {
-                                                                                            let _ = s.recheck.try_set(n.wrapping_add(1));
-                                                                                        }
-                                                                                    }
-                                                                                    let _ = mac_perm_busy.try_set(false);
-                                                                                });
-                                                                            } else if im_missing {
-                                                                                mac_perm_busy
-                                                                                    .set(true);
-                                                                                spawn(async move {
-                                                                                    #[cfg(target_os = "macos")]
-                                                                                    {
-                                                                                        let _ = nsh_core::element::blocking(|| {
-                                                                                            crate::macos_native::reset_stale_tcc_permission("ListenEvent")
-                                                                                        })
-                                                                                        .await;
-                                                                                        let _ = nsh_core::element::run_on_main_thread(|| {
-                                                                                            crate::macos_native::request_input_monitoring();
-                                                                                        })
-                                                                                        .await;
-                                                                                    }
-                                                                                    if let Err(err) = crate::onboarding::mac_perm::open_privacy_settings_async(
-                                                                                        "Privacy_ListenEvent",
-                                                                                    )
-                                                                                    .await
-                                                                                    {
-                                                                                        let _ = mac_action_error.try_set(err);
-                                                                                    } else {
-                                                                                        #[cfg(target_os = "macos")]
-                                                                                        crate::macos_native::show_permission_drag_helper(
-                                                                                            crate::macos_native::MacPermissionHelperKind::InputMonitoring,
-                                                                                        );
-                                                                                        let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
-                                                                                        let _ = mac_im_ok.try_set(now_im);
-                                                                                        if now_im {
-                                                                                            crate::shortcuts::refresh_macos_after_permission();
-                                                                                            if let Some(n) = s.recheck.try_get() {
-                                                                                                let _ = s.recheck.try_set(n.wrapping_add(1));
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                    let _ = mac_perm_busy.try_set(false);
-                                                                                });
-                                                                            }
-                                                                        },
-                                                                    )
-                                                                    .disabled(move || {
-                                                                        mac_perm_busy.get()
-                                                                    })
-                                                                    .h(px(26.)),
-                                                                ),
-                                                        )
-                                                    })
-                                            }))
-                                            .child(cross_slide(
-                                                true,
-                                                move || {
-                                                    let mode = s.layout.get();
-                                                    let page = s.page.get();
-                                                    (
-                                                        mode,
-                                                        page,
-                                                        page == Assistant
-                                                            && mode != Layout::Pro
-                                                            && s.more.get(),
-                                                    )
-                                                },
-                                                navigation_motion,
-                                                move |(mode, page, detail)| {
-                                                    let body = if page == Assistant
-                                                        && mode != Layout::Pro
-                                                        && !detail
-                                                    {
-                                                        panels::more(s)
-                                                    } else {
-                                                        workspace_body(
-                                                            s,
-                                                            page,
-                                                            mode,
-                                                            split,
-                                                            top_banner_visible,
-                                                        )
-                                                    };
-                                                    if glass_on {
-                                                        body.bg(rgba(0))
-                                                    } else {
-                                                        body.bg(rgb(t.bg))
-                                                    }
-                                                },
-                                            )),
-                                    ),
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .child(cross_slide(
+                                        true,
+                                        move || {
+                                            let mode = s.layout.get();
+                                            let page = s.page.get();
+                                            (
+                                                mode,
+                                                page,
+                                                page == Assistant
+                                                    && mode != Layout::Pro
+                                                    && s.more.get(),
+                                            )
+                                        },
+                                        navigation_motion,
+                                        move |(mode, page, detail)| {
+                                            let body = if page == Assistant
+                                                && mode != Layout::Pro
+                                                && !detail
+                                            {
+                                                panels::more(s)
+                                            } else {
+                                                workspace_body(s, page, mode, split)
+                                            };
+                                            if glass_on {
+                                                body.bg(rgba(0))
+                                            } else {
+                                                body.bg(rgb(t.bg))
+                                            }
+                                        },
+                                    )),
                             )
                     },
                 ))
         }))
-        // 弹窗、轻提示、更新浮卡与拖放遮罩独立挂载在调色板重建边界之外，避免调色时销毁已打开弹窗与提示。
+        // 弹窗、系统提醒、右下角提示栈与拖放遮罩独立挂载在调色板重建边界之外，避免调色时销毁已打开弹窗与提示。
         .child(dialog(s))
+        .child(system_alert_modal(s, alerts))
         .child(shortcut_conflict_overlay(s))
-        .child(pro_mode_tip(s, settings_btn_ref))
-        .child(toast_host(s))
-        .child(update_floating_card(s))
+        .child(pro_mode_tip(s, settings_btn_ref, alerts.active_alert))
+        .child(corner_static_cards(s, alerts, static_stack_h))
+        .child(corner_toast_overlay(s, static_stack_h))
         .child(when(
-            move || drag_hint.get().is_some(),
+            move || drag_hint.get().is_some() && !s.system_alert_open.get(),
             move || {
                 crate::i18n::set_active(locale.get());
                 let t = Theme::resolve_with_glass(palette.get(), dark(), s.prefs.with(|p| p.orb.glass_enabled));
@@ -860,7 +492,6 @@ fn workspace_body(
     page: Page,
     mode: Layout,
     split: Signal<f32>,
-    mac_banner_visible: Memo<bool>,
 ) -> View {
     let target = search::Target::new(s.search_hit);
     #[cfg(windows)]
@@ -1347,8 +978,7 @@ fn workspace_body(
                                 }),
                         )
                         .when(page == Dictation && selected == 0, |v| {
-                            v.child(dynamic(move || about::readiness(s)))
-                                .child(group("触发"))
+                            v.child(group("触发"))
                                 .child(demo::scene(s, move || selected))
                         })
                         .when(page == Dictation && matches!(selected, 1 | 2 | 6), |v| {
@@ -1394,10 +1024,7 @@ fn workspace_body(
         })
         .when(!dual, |v| v.flex_1())
         .when(cfg!(target_os = "macos") && pro, |v| {
-            v.child(when(
-                move || !mac_banner_visible.get(),
-                || view().h(px(41.)).flex_none().self_stretch().window_drag(true),
-            ))
+            v.child(view().h(px(41.)).flex_none().self_stretch().window_drag(true))
         })
         .child(scroll_fade_at(
             target.scroll,
@@ -1405,27 +1032,22 @@ fn workspace_body(
             s.preview,
             view().w_full().when(master_detail, |v| v.items_center()).child(form),
         ))
-        .when(dual, |v| {
-            v.child(
+        .when(dual && page != Dictation, |v| {
+            v.child(dynamic(move || {
+                let id = tab.get();
+                if page == Assistant
+                    && (id == 3 || (id < 3 && !s.composing.get() && s.busy.get().is_none()))
+                {
+                    return view().into_element();
+                }
                 view()
                     .flex_none()
                     .px(px(PAD))
                     .pt(px(14.))
                     .pb(px(18.))
-                    .child(dynamic(move || {
-                        if page == Assistant
-                            && tab.get() < 3
-                            && !s.composing.get()
-                            && s.busy.get().is_none()
-                            || page == Dictation
-                            || page == Assistant && tab.get() == 3
-                        {
-                            about::readiness(s).into_element()
-                        } else {
-                            primary(s, page, tab.get())
-                        }
-                    })),
-            )
+                    .child(primary(s, page, id))
+                    .into_element()
+            }))
         });
     view()
         .flex_1()
@@ -1434,7 +1056,7 @@ fn workspace_body(
         .overflow_hidden()
         .when(directory, |v| v.child(settings_nav(s, page)))
         .when(master_detail && !compact && page != History, |v| {
-            v.child(nodes(s, page, target, pro, show_directory, mac_banner_visible))
+            v.child(nodes(s, page, target, pro, show_directory))
         })
         .when(compact && model_directory, |v| {
             v.child(when(move || show_directory.get(), move || {
@@ -1461,7 +1083,7 @@ fn workspace_body(
                             .on_press(move || show_directory.set(false)),
                     )
                     .child(
-                        nodes(s, page, target, false, show_directory, mac_banner_visible)
+                        nodes(s, page, target, false, show_directory)
                             .h_full()
                             .bg(t.overlay_bg())
                             .when(t.glass, |v| v.backdrop_blur(px(12.))),
@@ -1703,105 +1325,973 @@ fn unified_update_counts(s: Studio) -> (bool, usize, usize) {
     (app_avail, model_n, plugin_n)
 }
 
-fn toast_host(s: Studio) -> AnyElement {
-    dynamic(move || {
-        let _seq = s.message_seq.get();
-        let msg = s.message.get();
-        if msg.is_empty() {
-            return view().into_element();
+const CORNER_CARD_WIDTH: f32 = 336.;
+const SYSTEM_ALERT_MODAL_WIDTH: f32 = 456.;
+const SHIELD_ALERT_ICON: &str =
+    "M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3m0 6v4m0 4h.01";
+const ALERT_CIRCLE_ICON: &str =
+    "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M12 8v4m0 4h.01";
+const CHECK_CIRCLE_ICON: &str =
+    "M22 11.08V12a10 10 0 1 1-5.93-9.14M22 4 12 14.01l-3-3";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SystemAlertKind {
+    ReadonlyProtection,
+    UpgradeNotice,
+    MacBlockingPermissions,
+}
+
+fn active_system_alert(
+    preview: bool,
+    modal_open: bool,
+    can_save: bool,
+    readonly_deferred: bool,
+    upgrade_notice: bool,
+    mac_blocking_missing: bool,
+    blocking_perm_deferred: bool,
+) -> Option<SystemAlertKind> {
+    if preview || modal_open {
+        return None;
+    }
+    if !can_save {
+        return (!readonly_deferred).then_some(SystemAlertKind::ReadonlyProtection);
+    }
+    if upgrade_notice {
+        return Some(SystemAlertKind::UpgradeNotice);
+    }
+    if mac_blocking_missing && !blocking_perm_deferred {
+        return Some(SystemAlertKind::MacBlockingPermissions);
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CornerStaticVisibility {
+    readonly_card: bool,
+    mac_perm_card: bool,
+    update_card: bool,
+    env_hint_card: bool,
+}
+
+impl CornerStaticVisibility {
+    fn any(self) -> bool {
+        self.readonly_card || self.mac_perm_card || self.update_card || self.env_hint_card
+    }
+}
+
+fn select_corner_static_cards(
+    preview: bool,
+    modal_open: bool,
+    system_alert_open: bool,
+    can_save: bool,
+    readonly_deferred: bool,
+    mac_blocking_missing: bool,
+    blocking_perm_deferred: bool,
+    has_update_card: bool,
+    has_env_hint: bool,
+    env_hint_dismissed: bool,
+) -> CornerStaticVisibility {
+    if preview || modal_open || system_alert_open {
+        return CornerStaticVisibility {
+            readonly_card: false,
+            mac_perm_card: false,
+            update_card: false,
+            env_hint_card: false,
+        };
+    }
+    let readonly_card = !can_save && readonly_deferred;
+    let mac_perm_card = can_save && mac_blocking_missing && blocking_perm_deferred;
+    let has_urgent = readonly_card || mac_perm_card;
+    let update_card = has_update_card;
+    let env_hint_card = !has_urgent && !update_card && has_env_hint && !env_hint_dismissed;
+    CornerStaticVisibility {
+        readonly_card,
+        mac_perm_card,
+        update_card,
+        env_hint_card,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AlertState {
+    readonly_deferred: Signal<bool>,
+    blocking_perm_deferred: Signal<bool>,
+    env_hint_dismissed: Signal<bool>,
+    mac_ax_ok: Signal<bool>,
+    mac_mic_denied: Signal<bool>,
+    mac_im_ok: Signal<bool>,
+    mac_screen_ok: Signal<bool>,
+    mac_perm_busy: Signal<bool>,
+    mac_action_error: Signal<String>,
+    mac_needs_im: Memo<bool>,
+    mac_needs_screen: Memo<bool>,
+    mac_blocking_missing: Memo<bool>,
+    active_alert: Memo<Option<SystemAlertKind>>,
+}
+
+fn init_alert_state(s: Studio) -> AlertState {
+    let readonly_deferred = signal(false);
+    let blocking_perm_deferred = signal(false);
+    let env_hint_dismissed = signal(false);
+    let mac_ax_ok = signal(if s.preview {
+        true
+    } else {
+        crate::onboarding::mac_perm::accessibility_granted()
+    });
+    let mac_mic_denied = signal(if cfg!(target_os = "macos") && !s.preview {
+        crate::onboarding::microphone_permission_denied()
+    } else {
+        false
+    });
+    let mac_im_ok = signal(if s.preview {
+        true
+    } else {
+        crate::onboarding::mac_perm::input_monitoring_granted()
+    });
+    let mac_screen_ok = signal(if s.preview {
+        true
+    } else {
+        crate::onboarding::mac_perm::screen_recording_granted()
+    });
+    let mac_perm_busy = signal(false);
+    let mac_action_error = signal(String::new());
+    let mac_needs_im = computed(move || {
+        cfg!(target_os = "macos") && s.prefs.with(about::needs_macos_input_monitoring)
+    });
+    let mac_needs_screen = computed(move || {
+        cfg!(target_os = "macos")
+            && s.prefs.with(|p| {
+                p.context_enabled()
+                    || p.active_ask_vision_authorized()
+                    || p.assistant.screen_vision_enabled
+            })
+    });
+    let mac_blocking_missing = computed(move || {
+        cfg!(target_os = "macos")
+            && !s.preview
+            && (!mac_ax_ok.get()
+                || mac_mic_denied.get()
+                || (mac_needs_im.get() && !mac_im_ok.get()))
+    });
+    let active_alert = computed(move || {
+        active_system_alert(
+            s.preview,
+            s.modal.get().is_some(),
+            s.can_save.get(),
+            readonly_deferred.get(),
+            s.upgrade_notice.get(),
+            mac_blocking_missing.get(),
+            blocking_perm_deferred.get(),
+        )
+    });
+
+    #[cfg(target_os = "macos")]
+    if !s.preview {
+        effect(move || {
+            let _ = s.foreground.get();
+            let prev_ax = mac_ax_ok.get_untracked();
+            let now_ax = crate::onboarding::mac_perm::accessibility_granted();
+            let prev_im = mac_im_ok.get_untracked();
+            let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
+            let prev_screen = mac_screen_ok.get_untracked();
+            let now_screen = crate::onboarding::mac_perm::screen_recording_granted();
+            let prev_mic_denied = mac_mic_denied.get_untracked();
+            let now_mic_denied = crate::onboarding::microphone_permission_denied();
+            let needs_im = mac_needs_im.get_untracked();
+            let needs_screen = mac_needs_screen.get_untracked();
+            mac_ax_ok.set(now_ax);
+            mac_im_ok.set(now_im);
+            mac_screen_ok.set(now_screen);
+            mac_mic_denied.set(now_mic_denied);
+            if now_ax
+                && !now_mic_denied
+                && (!needs_im || now_im)
+                && (!needs_screen || now_screen)
+            {
+                mac_action_error.set(String::new());
+            }
+            if (!prev_ax && now_ax) || (!prev_im && now_im) {
+                crate::shortcuts::refresh_macos_after_permission();
+            }
+            if (!prev_ax && now_ax)
+                || (!prev_im && now_im)
+                || (!prev_screen && now_screen)
+                || (prev_mic_denied && !now_mic_denied)
+            {
+                s.recheck.update(|n| *n = n.wrapping_add(1));
+            }
+        });
+        let poll_gen = stored(0u64);
+        cleanup(move || {
+            poll_gen.with(|g| *g = g.wrapping_add(1));
+        });
+        effect(move || {
+            let suppressed = s.modal.get() == Some(crate::onboarding::DIALOG);
+            let needs_im = mac_needs_im.get();
+            let needs_screen =
+                active_alert.get() == Some(SystemAlertKind::UpgradeNotice) && mac_needs_screen.get();
+            let missing = !suppressed
+                && (!mac_ax_ok.get()
+                    || mac_mic_denied.get()
+                    || (needs_im && !mac_im_ok.get())
+                    || (needs_screen && !mac_screen_ok.get()));
+            let epoch = poll_gen.with(|g| {
+                *g = g.wrapping_add(1);
+                *g
+            });
+            if missing {
+                spawn(async move {
+                    while poll_gen.get() == epoch {
+                        timer(std::time::Duration::from_millis(1500)).await;
+                        if poll_gen.get() != epoch {
+                            break;
+                        }
+                        let prev_ax = mac_ax_ok.try_get().unwrap_or(false);
+                        let now_ax = crate::onboarding::mac_perm::accessibility_granted();
+                        let prev_im = mac_im_ok.try_get().unwrap_or(false);
+                        let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
+                        let prev_screen = mac_screen_ok.try_get().unwrap_or(false);
+                        let now_screen = crate::onboarding::mac_perm::screen_recording_granted();
+                        let prev_mic_denied = mac_mic_denied.try_get().unwrap_or(false);
+                        let now_mic_denied = crate::onboarding::microphone_permission_denied();
+                        let _ = mac_ax_ok.try_set(now_ax);
+                        let _ = mac_im_ok.try_set(now_im);
+                        let _ = mac_screen_ok.try_set(now_screen);
+                        let _ = mac_mic_denied.try_set(now_mic_denied);
+                        if (!prev_ax && now_ax) || (!prev_im && now_im) {
+                            crate::shortcuts::refresh_macos_after_permission();
+                        }
+                        if (!prev_ax && now_ax)
+                            || (!prev_im && now_im)
+                            || (!prev_screen && now_screen)
+                            || (prev_mic_denied && !now_mic_denied)
+                        {
+                            if let Some(n) = s.recheck.try_get() {
+                                let _ = s.recheck.try_set(n.wrapping_add(1));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let prev_perm = stored((
+            mac_ax_ok.get_untracked(),
+            mac_mic_denied.get_untracked(),
+            mac_im_ok.get_untracked(),
+            mac_blocking_missing.get_untracked(),
+        ));
+        effect(move || {
+            let ax = mac_ax_ok.get();
+            let mic_denied = mac_mic_denied.get();
+            let im = mac_im_ok.get();
+            let blocking = mac_blocking_missing.get();
+            let (p_ax, p_mic_denied, p_im, p_blocking) =
+                prev_perm.replace((ax, mic_denied, im, blocking));
+            let perm_granted = (!p_ax && ax) || (p_mic_denied && !mic_denied) || (!p_im && im);
+            if p_blocking && !blocking {
+                blocking_perm_deferred.set(false);
+                mac_action_error.set(String::new());
+                let upgrade_still_needs_screen = active_alert.get_untracked()
+                    == Some(SystemAlertKind::UpgradeNotice)
+                    && mac_needs_screen.get_untracked()
+                    && !mac_screen_ok.get_untracked();
+                if perm_granted
+                    && !upgrade_still_needs_screen
+                    && s.modal.get_untracked() != Some(crate::onboarding::DIALOG)
+                {
+                    s.show_toast("权限已就绪", crate::state::ToastTone::Info);
+                }
+            }
+        });
+    }
+
+    AlertState {
+        readonly_deferred,
+        blocking_perm_deferred,
+        env_hint_dismissed,
+        mac_ax_ok,
+        mac_mic_denied,
+        mac_im_ok,
+        mac_screen_ok,
+        mac_perm_busy,
+        mac_action_error,
+        mac_needs_im,
+        mac_needs_screen,
+        mac_blocking_missing,
+        active_alert,
+    }
+}
+
+fn urgent_primary_face(v: View) -> View {
+    let t = theme();
+    let c = Control::new(0xdc2626);
+    let hover_bg = blend(c.bg, 0, 10);
+    let pressed_bg = blend(c.bg, 0, 18);
+    v.h(px(30.))
+        .px(px(12.))
+        .bg(rgb(c.bg))
+        .text_color(rgb(c.fg))
+        .border_1()
+        .border_color(rgb(blend(c.bg, 0, 18)))
+        .shadow(control_shadow())
+        .hover(move |v| v.bg(rgb(hover_bg)))
+        .active(move |v| v.opacity(1.).translate_y(px(0.5)).bg(rgb(pressed_bg)))
+        .disabled_style(move |v| {
+            v.opacity(1.)
+                .bg(t.strong_bg())
+                .text_color(rgb(t.faint))
+                .border_color(rgba(0))
+                .shadow_none()
+        })
+}
+
+fn urgent_primary_button(label: &str, f: impl Fn() + 'static) -> View {
+    let label_owned = crate::i18n::t(label).into_owned();
+    urgent_primary_face(action(label, f)).child(
+        text(label_owned)
+            .font_family(FONT)
+            .text_size(px(13.))
+            .line_height(nsh_core::LineHeight::Multiple(1.45))
+            .font_weight(FontWeight::MEDIUM),
+    )
+}
+
+fn urgent_primary_dynamic(
+    aria_label: &str,
+    label: impl Fn() -> &'static str + 'static,
+    f: impl Fn() + 'static,
+) -> View {
+    urgent_primary_face(action(aria_label, f)).child(
+        text(move || crate::i18n::t(label()).into_owned())
+            .font_family(FONT)
+            .text_size(px(13.))
+            .line_height(nsh_core::LineHeight::Multiple(1.45))
+            .font_weight(FontWeight::MEDIUM),
+    )
+}
+
+fn subtle_text_link(label: &str, f: impl Fn() + 'static) -> View {
+    let t = theme();
+    action(label, f)
+        .h(px(24.))
+        .px(px(6.))
+        .hover(move |v| v.bg(t.hover_bg()))
+        .child(line(label, 12., t.subtle))
+}
+
+fn open_data_dir(s: Studio) {
+    if let Some(dir) = crate::settings_ext::effective_data_dir() {
+        spawn(async move {
+            if let Err(e) = nsh_core::element::open_path(dir).await {
+                let msg = format!("无法打开数据目录：{e}");
+                let _ = s
+                    .toast_tone
+                    .try_set(Some((msg.clone(), crate::state::ToastTone::Err)));
+                let _ = s.message.try_set(msg);
+                if let Some(seq) = s.message_seq.try_get() {
+                    let _ = s.message_seq.try_set(seq.wrapping_add(1));
+                }
+            }
+        });
+    } else {
+        s.show_error("找不到数据目录");
+    }
+}
+
+fn missing_permission_row(name: &'static str, purpose: &'static str) -> View {
+    let t = theme();
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(px(6.))
+        .bg(rgb(blend(t.overlay, t.err, 7)))
+        .child(view().size(px(6.)).rounded_full().flex_none().bg(rgb(t.err)))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(line(name, 12.5, t.fg).font_weight(FontWeight::MEDIUM))
+                .child(raw_line("·", 12., t.faint))
+                .child(line(purpose, 12., t.subtle)),
+        )
+}
+
+fn collect_upgrade_missing_perms(alerts: AlertState) -> Vec<(&'static str, &'static str)> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    if !alerts.mac_ax_ok.get() {
+        rows.push(("辅助功能", "用于全局快捷键与文字自动上屏"));
+    }
+    if alerts.mac_mic_denied.get() {
+        rows.push(("麦克风", "用于语音听写"));
+    }
+    if alerts.mac_needs_im.get() && !alerts.mac_im_ok.get() {
+        rows.push(("输入监控", "用于 Caps Lock 快捷键"));
+    }
+    if alerts.mac_needs_screen.get() && !alerts.mac_screen_ok.get() {
+        rows.push(("屏幕录制", "用于看屏识词与系统音频字幕"));
+    }
+    rows
+}
+
+fn collect_core_missing_perms(alerts: AlertState) -> Vec<(&'static str, &'static str)> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    if !alerts.mac_ax_ok.get() {
+        rows.push(("辅助功能", "用于全局快捷键与文字自动上屏"));
+    }
+    if alerts.mac_mic_denied.get() {
+        rows.push(("麦克风", "用于语音听写"));
+    }
+    if alerts.mac_needs_im.get() && !alerts.mac_im_ok.get() {
+        rows.push(("输入监控", "用于 Caps Lock 快捷键"));
+    }
+    rows
+}
+
+fn spawn_upgrade_reauthorize(s: Studio, alerts: AlertState) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (s, alerts);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if alerts.mac_perm_busy.get_untracked() {
+            return;
         }
+        alerts.mac_action_error.set(String::new());
+        alerts.mac_perm_busy.set(true);
+        let mic_denied = alerts.mac_mic_denied.get_untracked();
+        let im_missing =
+            alerts.mac_needs_im.get_untracked() && !alerts.mac_im_ok.get_untracked();
+        let screen_missing =
+            alerts.mac_needs_screen.get_untracked() && !alerts.mac_screen_ok.get_untracked();
+        spawn(async move {
+            let reset_res = nsh_core::element::blocking(
+                crate::macos_native::reset_all_stale_tcc_permissions,
+            )
+            .await
+            .map_err(|e| format!("重置权限失败：{e}"))
+            .and_then(|r| r);
+            let reset_err = match reset_res {
+                Ok(_) => None,
+                Err(err) => {
+                    crate::dlog!(
+                        "[macos-permission] reset_all_stale_tcc_permissions failed: {err}"
+                    );
+                    let _ = alerts.mac_action_error.try_set(err.clone());
+                    Some(err)
+                }
+            };
+            // 上方已批量尝试清理旧签名 TCC 记录，这里直接请求辅助功能避免二次 reset。
+            let step_res: Result<(), String> =
+                if !crate::onboarding::mac_perm::accessibility_granted() {
+                    match nsh_core::element::run_on_main_thread(|| {
+                        crate::macos_native::prepare_accessibility_permission(true).is_ok()
+                    })
+                    .await
+                    .map_err(|e| format!("请求辅助功能权限失败：{e}"))
+                    {
+                        Ok(ok) => {
+                            let _ = alerts.mac_ax_ok.try_set(ok);
+                            if !ok {
+                                let open_res =
+                                    crate::onboarding::mac_perm::open_privacy_settings_async(
+                                        "Privacy_Accessibility",
+                                    )
+                                    .await;
+                                if open_res.is_ok() {
+                                    crate::macos_native::show_permission_drag_helper(
+                                        crate::macos_native::MacPermissionHelperKind::Accessibility,
+                                    );
+                                }
+                                open_res
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else if mic_denied {
+                    crate::onboarding::mac_perm::open_privacy_settings_async("Privacy_Microphone")
+                        .await
+                } else if im_missing {
+                    let _ = nsh_core::element::run_on_main_thread(|| {
+                        crate::macos_native::request_input_monitoring();
+                    })
+                    .await;
+                    let open_res = crate::onboarding::mac_perm::open_privacy_settings_async(
+                        "Privacy_ListenEvent",
+                    )
+                    .await;
+                    if open_res.is_ok() {
+                        crate::macos_native::show_permission_drag_helper(
+                            crate::macos_native::MacPermissionHelperKind::InputMonitoring,
+                        );
+                    }
+                    open_res
+                } else if screen_missing {
+                    let _ = nsh_core::element::run_on_main_thread(|| {
+                        crate::macos_native::request_screen_capture();
+                    })
+                    .await;
+                    let open_res = crate::onboarding::mac_perm::open_privacy_settings_async(
+                        "Privacy_ScreenCapture",
+                    )
+                    .await;
+                    if open_res.is_ok() {
+                        crate::macos_native::show_permission_drag_helper(
+                            crate::macos_native::MacPermissionHelperKind::ScreenRecording,
+                        );
+                    }
+                    open_res
+                } else {
+                    Ok(())
+                };
+            let now_ax = crate::onboarding::mac_perm::accessibility_granted();
+            let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
+            let now_screen = crate::onboarding::mac_perm::screen_recording_granted();
+            let _ = alerts.mac_ax_ok.try_set(now_ax);
+            let _ = alerts.mac_im_ok.try_set(now_im);
+            let _ = alerts.mac_screen_ok.try_set(now_screen);
+            let _ = alerts
+                .mac_mic_denied
+                .try_set(crate::onboarding::microphone_permission_denied());
+            if now_ax || now_im {
+                crate::shortcuts::refresh_macos_after_permission();
+            }
+            if let Some(n) = s.recheck.try_get() {
+                let _ = s.recheck.try_set(n.wrapping_add(1));
+            }
+            if let Err(err) = step_res {
+                let _ = alerts.mac_action_error.try_set(err);
+            } else if let Some(err) = reset_err {
+                let _ = alerts.mac_action_error.try_set(err);
+            }
+            let _ = alerts.mac_perm_busy.try_set(false);
+        });
+    }
+}
+
+fn spawn_core_permission_grant(s: Studio, alerts: AlertState) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (s, alerts);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if alerts.mac_perm_busy.get_untracked() {
+            return;
+        }
+        alerts.mac_action_error.set(String::new());
+        alerts.mac_perm_busy.set(true);
+        let ax_missing = !alerts.mac_ax_ok.get_untracked();
+        let mic_blocked = alerts.mac_mic_denied.get_untracked();
+        let im_missing =
+            alerts.mac_needs_im.get_untracked() && !alerts.mac_im_ok.get_untracked();
+        spawn(async move {
+            if ax_missing {
+                match crate::onboarding::mac_perm::request_accessibility_result().await {
+                    Ok(ok) => {
+                        let _ = alerts.mac_ax_ok.try_set(ok);
+                        if ok {
+                            crate::shortcuts::refresh_macos_after_permission();
+                            if let Some(n) = s.recheck.try_get() {
+                                let _ = s.recheck.try_set(n.wrapping_add(1));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = alerts.mac_action_error.try_set(err);
+                    }
+                }
+            } else if mic_blocked {
+                if let Err(err) =
+                    crate::onboarding::mac_perm::open_privacy_settings_async("Privacy_Microphone")
+                        .await
+                {
+                    let _ = alerts.mac_action_error.try_set(err);
+                } else {
+                    let _ = alerts
+                        .mac_mic_denied
+                        .try_set(crate::onboarding::microphone_permission_denied());
+                    if let Some(n) = s.recheck.try_get() {
+                        let _ = s.recheck.try_set(n.wrapping_add(1));
+                    }
+                }
+            } else if im_missing {
+                let _ = nsh_core::element::blocking(|| {
+                    crate::macos_native::reset_stale_tcc_permission("ListenEvent")
+                })
+                .await;
+                let _ = nsh_core::element::run_on_main_thread(|| {
+                    crate::macos_native::request_input_monitoring();
+                })
+                .await;
+                if let Err(err) =
+                    crate::onboarding::mac_perm::open_privacy_settings_async("Privacy_ListenEvent")
+                        .await
+                {
+                    let _ = alerts.mac_action_error.try_set(err);
+                } else {
+                    crate::macos_native::show_permission_drag_helper(
+                        crate::macos_native::MacPermissionHelperKind::InputMonitoring,
+                    );
+                    let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
+                    let _ = alerts.mac_im_ok.try_set(now_im);
+                    if now_im {
+                        crate::shortcuts::refresh_macos_after_permission();
+                        if let Some(n) = s.recheck.try_get() {
+                            let _ = s.recheck.try_set(n.wrapping_add(1));
+                        }
+                    }
+                }
+            }
+            let _ = alerts.mac_perm_busy.try_set(false);
+        });
+    }
+}
+
+fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
+    dynamic(move || {
+        let Some(kind) = alerts.active_alert.get() else {
+            return view().into_element();
+        };
         let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
         crate::i18n::set_active(loc);
-        let colors = s.prefs.with(|p| p.colors);
         let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
-        let t = Theme::resolve_with_glass(colors, dark(), glass_on);
+        let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
         nsh_core::element::provide_context(t);
-        let err = match s.toast_tone.get() {
-            Some((ref m, crate::state::ToastTone::Err)) if m == &msg => true,
-            Some((ref m, crate::state::ToastTone::Info)) if m == &msg => false,
-            _ => is_error_toast(&msg),
+
+        let close_alert = move || match kind {
+            SystemAlertKind::ReadonlyProtection => alerts.readonly_deferred.set(true),
+            SystemAlertKind::UpgradeNotice => {
+                crate::formal_migration::dismiss_upgrade_notice();
+                s.upgrade_notice.set(false);
+                if alerts.mac_blocking_missing.get_untracked() {
+                    alerts.blocking_perm_deferred.set(true);
+                }
+            }
+            SystemAlertKind::MacBlockingPermissions => alerts.blocking_perm_deferred.set(true),
         };
-        let custom_action = s
-            .toast_action
-            .get()
-            .filter(|(m, _, _)| m == &msg)
-            .map(|(_, label, cb)| (label, cb));
+
+        let (title, role) = match kind {
+            SystemAlertKind::ReadonlyProtection => (
+                "应用设置加载失败，已进入只读保护",
+                AccessibilityRole::AlertDialog,
+            ),
+            SystemAlertKind::UpgradeNotice => {
+                ("已升级至全新原生版「说吧！」", AccessibilityRole::Dialog)
+            }
+            SystemAlertKind::MacBlockingPermissions => (
+                "缺少核心权限，暂无法正常使用",
+                AccessibilityRole::AlertDialog,
+            ),
+        };
+
+        let header_icon: AnyElement = match kind {
+            SystemAlertKind::ReadonlyProtection => {
+                glyph(ALERT_CIRCLE_ICON, t.err, 18.).into_element()
+            }
+            SystemAlertKind::UpgradeNotice => dynamic(move || {
+                let has_stale = !collect_upgrade_missing_perms(alerts).is_empty();
+                glyph(
+                    if has_stale {
+                        SHIELD_ALERT_ICON
+                    } else {
+                        CHECK_CIRCLE_ICON
+                    },
+                    if has_stale { t.err } else { t.accent },
+                    18.,
+                )
+            })
+            .into_element(),
+            SystemAlertKind::MacBlockingPermissions => {
+                glyph(SHIELD_ALERT_ICON, t.err, 18.).into_element()
+            }
+        };
+
+        let body: View = match kind {
+            SystemAlertKind::ReadonlyProtection => {
+                let err_detail = s.init_error.get();
+                view()
+                    .p(px(20.))
+                    .gap(px(10.))
+                    .child(
+                        line(
+                            "当前显示的可能不是真实配置，本次会话暂停写入以免覆盖磁盘文件。",
+                            13.,
+                            t.muted,
+                        )
+                        .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                    )
+                    .when_some(err_detail, |v, detail| {
+                        v.child(
+                            text(crate::i18n::t(&detail).into_owned())
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.5))
+                                .text_color(rgb(t.err))
+                                .number_of_lines(3u32)
+                                .text_overflow(nsh_core::EllipsizeMode::Tail),
+                        )
+                    })
+            }
+            SystemAlertKind::UpgradeNotice => view()
+                .p(px(20.))
+                .gap(px(14.))
+                .child(
+                    line(
+                        "你的设置、密钥、历史与模型已全部自动迁移保留。全新原生架构带来更低的内存占用与更顺滑的响应体验。",
+                        13.,
+                        t.muted,
+                    )
+                    .line_height(nsh_core::LineHeight::Multiple(1.6)),
+                )
+                .child(dynamic(move || {
+                    let rows = collect_upgrade_missing_perms(alerts);
+                    let err = alerts.mac_action_error.get();
+                    if rows.is_empty() && err.is_empty() {
+                        return view();
+                    }
+                    view()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(
+                            rows.into_iter()
+                                .map(|(name, purpose)| missing_permission_row(name, purpose)),
+                        )
+                        .when(!err.is_empty(), |v| {
+                            v.child(
+                                line(err, 12., t.err)
+                                    .number_of_lines(2u32)
+                                    .text_overflow(nsh_core::EllipsizeMode::Tail),
+                            )
+                        })
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .ml(px(-6.))
+                        .child(subtle_text_link("打开备份目录", move || open_data_dir(s)))
+                        .child(subtle_text_link("反馈与诊断", move || {
+                            close_alert();
+                            if s.try_go(Page::Settings) {
+                                s.tab.set(2);
+                            } else {
+                                s.modal.set(Some((Page::Settings, 0)));
+                            }
+                        })),
+                ),
+            SystemAlertKind::MacBlockingPermissions => view()
+                .p(px(20.))
+                .gap(px(10.))
+                .child(dynamic(move || {
+                    let rows = collect_core_missing_perms(alerts);
+                    let err = alerts.mac_action_error.get();
+                    view()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(
+                            rows.into_iter()
+                                .map(|(name, purpose)| missing_permission_row(name, purpose)),
+                        )
+                        .when(!err.is_empty(), |v| {
+                            v.child(
+                                line(err, 12., t.err)
+                                    .number_of_lines(2u32)
+                                    .text_overflow(nsh_core::EllipsizeMode::Tail),
+                            )
+                        })
+                })),
+        };
+
+        let initial_focus_ref = element_ref();
+        let pending_focus = stored(!s.preview);
+        let focus_on_mount = move |btn: View| {
+            btn.element_ref(&initial_focus_ref)
+                .on_layout(move |_: &Bounds<Points>| {
+                    if pending_focus.replace(false) {
+                        initial_focus_ref.focus();
+                    }
+                })
+        };
+
+        let footer: View = match kind {
+            SystemAlertKind::ReadonlyProtection => view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .px(px(20.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .child(
+                    subtle_text_link("打开数据目录", move || open_data_dir(s)).ml(px(-6.)),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(focus_on_mount(secondary("稍后处理", close_alert).h(px(30.))))
+                        .child(urgent_primary_button("立即重启", move || s.relaunch()).h(px(30.))),
+                ),
+            SystemAlertKind::UpgradeNotice => view()
+                .px(px(20.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .child(dynamic(move || {
+                    let has_stale = !collect_upgrade_missing_perms(alerts).is_empty();
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.))
+                        .when(has_stale, |v| {
+                            v.child(focus_on_mount(secondary("稍后处理", close_alert).h(px(30.))))
+                                .child(
+                                    urgent_primary_dynamic(
+                                        "重置并重新授权",
+                                        move || {
+                                            if alerts.mac_perm_busy.get() {
+                                                "请求中…"
+                                            } else {
+                                                "重置并重新授权"
+                                            }
+                                        },
+                                        move || spawn_upgrade_reauthorize(s, alerts),
+                                    )
+                                    .disabled(move || alerts.mac_perm_busy.get())
+                                    .h(px(30.)),
+                                )
+                        })
+                        .when(!has_stale, |v| {
+                            v.child(focus_on_mount(button("知道了", true, close_alert).h(px(30.))))
+                        })
+                })),
+            SystemAlertKind::MacBlockingPermissions => view()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(20.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .child(focus_on_mount(secondary("稍后处理", close_alert).h(px(30.))))
+                .child(
+                    urgent_primary_dynamic(
+                        "前往授权",
+                        move || {
+                            if alerts.mac_perm_busy.get() {
+                                "请求中…"
+                            } else {
+                                "前往授权"
+                            }
+                        },
+                        move || spawn_core_permission_grant(s, alerts),
+                    )
+                    .disabled(move || alerts.mac_perm_busy.get())
+                    .h(px(30.)),
+                ),
+        };
+
+        let prev_focus = capture_focus_origin();
+        let modal_overlay_ref = element_ref();
+        restore_focus_on_unmount(modal_overlay_ref, prev_focus);
         let start = if s.preview || reduce_motion() { 1. } else { 0. };
-        let opacity = animated_value(start);
-        let dy = animated_value((1. - start) * 8.);
+        let scrim = animated_value(start);
+        let phase = animated_value(start);
+        let scale = animated_value(0.975 + 0.025 * start);
+        let offset = animated_value((1. - start) * 8.);
         if start < 1. {
             let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
-            let _ = opacity.timing(1., duration(160.), ease);
-            let _ = dy.timing(0., duration(160.), ease);
+            let _ = scrim.timing(1., duration(160.), ease);
+            let _ = phase.timing(1., duration(180.), ease);
+            let _ = scale.timing(1., duration(180.), ease);
+            let _ = offset.timing(0., duration(180.), ease);
         }
+
         overlay()
+            .element_ref(&modal_overlay_ref)
+            .on_cancel(close_alert)
             .absolute()
-            .bottom(px(24.))
-            .left(px(0.))
-            .right(px(0.))
-            .px(px(24.))
+            .inset(px(0.))
+            .z_index(55)
             .items_center()
-            .pointer_events(PointerEvents::BoxNone)
-            .role(AccessibilityRole::Summary)
-            .accessibility_live_region(|| LiveRegion::Polite)
+            .justify_center()
+            .p(px(20.))
             .child(
                 view()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(8.))
-                    .max_w(px(480.))
-                    .pl(px(14.))
-                    .pr(px(if err { 6. } else { 14. }))
-                    .py(px(8.))
-                    .rounded(px(8.))
+                    .absolute()
+                    .inset(px(0.))
+                    .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                    .bind_opacity(&scrim)
+                    .on_press(close_alert),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .max_w(px(SYSTEM_ALERT_MODAL_WIDTH))
+                    .rounded(px(10.))
                     .border_1()
-                    .border_color(if err { rgb(t.err) } else { rgb(t.edge) })
-                    .bg(rgb(t.overlay))
+                    .border_color(rgb(t.edge))
+                    .bg(t.overlay_bg())
+                    .when(t.glass, |v| v.backdrop_blur(px(12.)))
                     .shadow(menu_shadow())
-                    .role(if err {
-                        AccessibilityRole::Alert
-                    } else {
-                        AccessibilityRole::Summary
-                    })
-                    .accessibility_live_region(move || {
-                        if err {
-                            LiveRegion::Assertive
-                        } else {
-                            LiveRegion::Polite
-                        }
-                    })
-                    .bind_opacity(&opacity)
-                    .bind_translate_y(&dy)
+                    .role(role)
+                    .label(crate::i18n::t(title).into_owned())
+                    .bind_opacity(&phase)
+                    .bind_scale(&scale)
+                    .bind_translate_y(&offset)
                     .child(
-                        scroll()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .max_h(px(128.))
-                            .child(line(msg, 13., if err { t.err } else { t.fg })),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .px(px(20.))
+                            .py(px(14.))
+                            .border_b_1()
+                            .border_color(rgb(t.line))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(header_icon)
+                                    .child(
+                                        line(title, 15., t.fg)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(tool("关闭", CLOSE, close_alert).w(px(26.)).h(px(26.))),
                     )
-                    .when_some(custom_action, |v, (act_label, cb)| {
-                        v.child(link_button(&act_label, move || {
-                            s.toast_action.replace(None);
-                            s.toast_tone.set(None);
-                            s.message.set(String::new());
-                            cb();
-                        }))
-                    })
-                    .when(err, |v| {
-                        v.child(
-                            tool("关闭提示", CLOSE, move || {
-                                s.toast_tone.set(None);
-                                s.toast_action.replace(None);
-                                s.message.set(String::new());
-                            })
-                            .w(px(24.))
-                            .h(px(24.)),
-                        )
-                    }),
+                    .child(body)
+                    .child(footer),
             )
             .into_element()
     })
-    .into_element()
 }
 
 fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
@@ -1914,7 +2404,11 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
     })
 }
 
-fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
+fn pro_mode_tip(
+    s: Studio,
+    settings_anchor: ElementRef,
+    active_alert: Memo<Option<SystemAlertKind>>,
+) -> AnyElement {
     // 进入设置页或切换到专业模式时自动关闭并清零挂起的提示，避免切回简洁模式后再次弹出。
     effect(move || {
         let on_settings = s.page.get() == Settings;
@@ -1932,6 +2426,7 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
         if s.preview
             || s.layout.get() == Layout::Pro
             || s.modal.get().is_some()
+            || active_alert.get().is_some()
             || s.prefs.with(|p| {
                 p.needs_setup || !p.pro_mode_tip_pending || p.pro_mode_tip_dismissed || p.pro
             })
@@ -2038,681 +2533,746 @@ fn pro_mode_tip(s: Studio, settings_anchor: ElementRef) -> AnyElement {
     })
 }
 
-fn update_floating_card(s: Studio) -> AnyElement {
-    dynamic(move || {
-        if s.preview
-            || s.modal.get() == Some(crate::onboarding::DIALOG)
-            || s.modal.get() == Some(crate::settings_ext::UPDATE_DIALOG)
-        {
-            return view().into_element();
-        }
-        let snap = s.update_check.get();
-        let installed = s.installed.get();
-        let (auto_check, dismissed_sig, app_rel, model_updates, extra_updates, plugin_updates) =
-            s.prefs.with(|p| {
-                let rel = snap.available.clone().filter(|r| {
-                    p.updater.ignored_app_version != r.version
-                        || snap.downloading
-                        || snap.ready_path.is_some()
-                });
-                let models = s.downloads.visible_updates(p, installed);
-                let extras = s.downloads.visible_extra_updates(p);
-                let plugins = s.plugins.available_updates(p);
-                (
-                    p.updater.auto_check,
-                    p.updater.dismissed_update_signature.clone(),
-                    rel,
-                    models,
-                    extras,
-                    plugins,
-                )
+struct UpdateCardData {
+    signature: String,
+    title: String,
+    description: String,
+}
+
+fn build_update_card_data(s: Studio, loc: crate::i18n::Locale) -> Option<UpdateCardData> {
+    let snap = s.update_check.get();
+    let installed = s.installed.get();
+    let (auto_check, dismissed_sig, app_rel, model_updates, extra_updates, plugin_updates) =
+        s.prefs.with(|p| {
+            let rel = snap.available.clone().filter(|r| {
+                p.updater.ignored_app_version != r.version
+                    || snap.downloading
+                    || snap.ready_path.is_some()
             });
-        if !auto_check {
-            return view().into_element();
+            let models = s.downloads.visible_updates(p, installed);
+            let extras = s.downloads.visible_extra_updates(p);
+            let plugins = s.plugins.available_updates(p);
+            (
+                p.updater.auto_check,
+                p.updater.dismissed_update_signature.clone(),
+                rel,
+                models,
+                extras,
+                plugins,
+            )
+        });
+    if !auto_check {
+        return None;
+    }
+    let model_n = model_updates.len() + extra_updates.len();
+    let plugin_n = plugin_updates.len();
+    if app_rel.is_none() && model_n == 0 && plugin_n == 0 {
+        return None;
+    }
+    let mut sig_parts = Vec::new();
+    if let Some(ref rel) = app_rel {
+        sig_parts.push(format!("app:{}", rel.version));
+    }
+    for (pack, upd) in &model_updates {
+        sig_parts.push(format!("m:{}:{}", pack.manifest().id, upd.version));
+    }
+    for (_, upd) in &extra_updates {
+        sig_parts.push(format!("m:{}:{}", upd.id, upd.version));
+    }
+    for (_, next) in &plugin_updates {
+        sig_parts.push(format!("p:{}:{}", next.id, next.version));
+    }
+    let signature = sig_parts.join("|");
+    if signature.is_empty() || dismissed_sig == signature {
+        return None;
+    }
+    let list_sep = if loc == crate::i18n::Locale::En {
+        ", "
+    } else {
+        "、"
+    };
+    let fmt_v = |v: &str| {
+        let trimmed = v.trim();
+        if trimmed.starts_with('v') || trimmed.starts_with('V') {
+            trimmed.to_owned()
+        } else {
+            format!("v{trimmed}")
         }
-        let model_n = model_updates.len() + extra_updates.len();
-        let plugin_n = plugin_updates.len();
-        if app_rel.is_none() && model_n == 0 && plugin_n == 0 {
-            return view().into_element();
+    };
+    let (title, description) = if let Some(ref rel) = app_rel {
+        let v = fmt_v(&rel.version);
+        if model_n > 0 || plugin_n > 0 {
+            let mut extras = Vec::new();
+            if model_n > 0 {
+                extras.push(format!("{model_n} 个模型"));
+            }
+            if plugin_n > 0 {
+                extras.push(format!("{plugin_n} 个插件"));
+            }
+            let mut names = Vec::new();
+            for (pack, _) in &model_updates {
+                names.push(pack.manifest().name.clone());
+            }
+            for (_, upd) in &extra_updates {
+                names.push(upd.name.clone());
+            }
+            for (inst, _) in &plugin_updates {
+                names.push(inst.name.clone());
+            }
+            (
+                format!("发现软件 {v} 及 {}更新", extras.join("、")),
+                format!("{} 也有新版本可升级", names.join("、")),
+            )
+        } else if snap.ready_path.is_some() {
+            (
+                format!("软件 {v} 已就绪"),
+                "安装包已下载并校验通过，随时可以安装".to_owned(),
+            )
+        } else {
+            let size_str = snap
+                .wire_available
+                .as_ref()
+                .filter(|w| w.size_bytes > 0)
+                .map(|w| crate::model_list::bytes(w.size_bytes));
+            let desc = match size_str {
+                Some(sz) => format!("{sz} · 点击查看更新内容并下载"),
+                None => "点击查看更新内容与下载方式".to_owned(),
+            };
+            (format!("发现软件新版本 {v}"), desc)
         }
-        let mut sig_parts = Vec::new();
-        if let Some(ref rel) = app_rel {
-            sig_parts.push(format!("app:{}", rel.version));
+    } else if model_n == 1 && plugin_n == 0 {
+        if let Some((pack, upd)) = model_updates.first() {
+            let cur = s.prefs.with_untracked(|p| pack.manifest_for(p).version);
+            let note = upd.notes.trim();
+            let desc = if !note.is_empty() {
+                note.to_owned()
+            } else if upd.size_bytes > 0 {
+                format!(
+                    "当前 {} · {}",
+                    fmt_v(&cur),
+                    crate::model_list::bytes(upd.size_bytes)
+                )
+            } else {
+                format!("当前 {}", fmt_v(&cur))
+            };
+            (
+                format!("{} 可更新至 {}", pack.manifest().name, fmt_v(&upd.version)),
+                desc,
+            )
+        } else {
+            let (cur, upd) = &extra_updates[0];
+            let note = upd.notes.trim();
+            let desc = if !note.is_empty() {
+                note.to_owned()
+            } else if upd.size_bytes > 0 {
+                format!(
+                    "当前 {} · {}",
+                    fmt_v(cur),
+                    crate::model_list::bytes(upd.size_bytes)
+                )
+            } else {
+                format!("当前 {}", fmt_v(cur))
+            };
+            (
+                format!("{} 可更新至 {}", upd.name, fmt_v(&upd.version)),
+                desc,
+            )
         }
+    } else if plugin_n == 1 && model_n == 0 {
+        let (inst, next) = &plugin_updates[0];
+        let note = next.notes.trim();
+        let desc = if !note.is_empty() {
+            note.to_owned()
+        } else if next.bytes > 0 {
+            format!(
+                "当前 {} · {}",
+                fmt_v(&inst.version),
+                crate::model_list::bytes(next.bytes)
+            )
+        } else {
+            format!("当前 {}", fmt_v(&inst.version))
+        };
+        (
+            format!("{} 可更新至 {}", inst.name, fmt_v(&next.version)),
+            desc,
+        )
+    } else if model_n > 0 && plugin_n > 0 {
+        let mut names = Vec::new();
         for (pack, upd) in &model_updates {
-            sig_parts.push(format!("m:{}:{}", pack.manifest().id, upd.version));
+            names.push(format!(
+                "{} ({})",
+                crate::i18n::t(&pack.manifest().name),
+                fmt_v(&upd.version)
+            ));
         }
         for (_, upd) in &extra_updates {
-            sig_parts.push(format!("m:{}:{}", upd.id, upd.version));
+            names.push(format!(
+                "{} ({})",
+                crate::i18n::t(&upd.name),
+                fmt_v(&upd.version)
+            ));
         }
-        for (_, next) in &plugin_updates {
-            sig_parts.push(format!("p:{}:{}", next.id, next.version));
+        for (inst, next) in &plugin_updates {
+            names.push(format!(
+                "{} ({})",
+                crate::i18n::t(&inst.name),
+                fmt_v(&next.version)
+            ));
         }
-        let signature = sig_parts.join("|");
-        if signature.is_empty() || dismissed_sig == signature {
+        (
+            format!("{model_n} 个本地模型与 {plugin_n} 个插件有更新"),
+            names.join(list_sep),
+        )
+    } else if plugin_n > 0 {
+        let names: Vec<String> = plugin_updates
+            .iter()
+            .map(|(inst, next)| {
+                format!(
+                    "{} ({})",
+                    crate::i18n::t(&inst.name),
+                    fmt_v(&next.version)
+                )
+            })
+            .collect();
+        (format!("{plugin_n} 个官方插件有更新"), names.join(list_sep))
+    } else {
+        let mut names = Vec::new();
+        for (pack, upd) in &model_updates {
+            names.push(format!(
+                "{} ({})",
+                crate::i18n::t(&pack.manifest().name),
+                fmt_v(&upd.version)
+            ));
+        }
+        for (_, upd) in &extra_updates {
+            names.push(format!(
+                "{} ({})",
+                crate::i18n::t(&upd.name),
+                fmt_v(&upd.version)
+            ));
+        }
+        (format!("{model_n} 个本地模型有更新"), names.join(list_sep))
+    };
+
+    Some(UpdateCardData {
+        signature,
+        title,
+        description,
+    })
+}
+
+fn corner_card_shell(t: Theme, urgent: bool) -> View {
+    view()
+        .w(px(CORNER_CARD_WIDTH))
+        .max_w(relative(1.))
+        .p(px(14.))
+        .gap(px(10.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(if urgent {
+            rgba((t.err << 8) | 0x66)
+        } else {
+            rgb(t.edge)
+        })
+        .bg(rgb(t.overlay))
+        .shadow(menu_shadow())
+}
+
+fn animate_corner_card(v: View, newly_shown: bool, preview: bool) -> AnyElement {
+    if !newly_shown || preview || reduce_motion() {
+        return v.into_element();
+    }
+    let opacity = animated_value(0.);
+    let dy = animated_value(8.);
+    let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
+    let _ = opacity.timing(1., duration(170.), ease);
+    let _ = dy.timing(0., duration(170.), ease);
+    v.bind_opacity(&opacity)
+        .bind_translate_y(&dy)
+        .into_element()
+}
+
+fn corner_static_cards(
+    s: Studio,
+    alerts: AlertState,
+    static_stack_h: Signal<f32>,
+) -> AnyElement {
+    let readonly_shown = stored(false);
+    let mac_perm_shown = stored(false);
+    let update_shown = stored(false);
+    let env_hint_shown = stored(false);
+    cleanup(move || {
+        let _ = static_stack_h.try_set(0.);
+    });
+
+    dynamic(move || {
+        #[cfg(target_os = "macos")]
+        let _ = (alerts.mac_screen_ok.get(), alerts.mac_im_ok.get());
+
+        let modal_open = s.modal.get().is_some();
+        let system_alert_open = alerts.active_alert.get().is_some();
+        let can_save = s.can_save.get();
+        let readonly_deferred = alerts.readonly_deferred.get();
+        let mac_blocking_missing = alerts.mac_blocking_missing.get();
+        let blocking_perm_deferred = alerts.blocking_perm_deferred.get();
+        let env_hint_dismissed = alerts.env_hint_dismissed.get();
+
+        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        crate::i18n::set_active(loc);
+
+        let update_payload = if !s.preview && !modal_open && !system_alert_open {
+            build_update_card_data(s, loc)
+        } else {
+            None
+        };
+        let env_summary = if !s.preview
+            && !modal_open
+            && !system_alert_open
+            && !env_hint_dismissed
+            && can_save
+            && !mac_blocking_missing
+            && update_payload.is_none()
+        {
+            about::pending_summary(s)
+        } else {
+            None
+        };
+
+        let vis = select_corner_static_cards(
+            s.preview,
+            modal_open,
+            system_alert_open,
+            can_save,
+            readonly_deferred,
+            mac_blocking_missing,
+            blocking_perm_deferred,
+            update_payload.is_some(),
+            env_summary.is_some(),
+            env_hint_dismissed,
+        );
+
+        if !vis.readonly_card {
+            readonly_shown.replace(false);
+        }
+        if !vis.mac_perm_card {
+            mac_perm_shown.replace(false);
+        }
+        if !vis.update_card {
+            update_shown.replace(false);
+        }
+        if !vis.env_hint_card {
+            env_hint_shown.replace(false);
+        }
+        if !vis.any() {
+            if static_stack_h.get_untracked() != 0. {
+                static_stack_h.set(0.);
+            }
+            return view().into_element();
+        }
+
+        let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
+        let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
+        nsh_core::element::provide_context(t);
+
+        let mut cards: Vec<AnyElement> = Vec::new();
+
+        // 1a. 只读保护降级收口卡（紧急红）
+        if vis.readonly_card {
+            let newly = !readonly_shown.replace(true);
+            let card = corner_card_shell(t, true)
+                .role(AccessibilityRole::Alert)
+                .accessibility_live_region(|| LiveRegion::Assertive)
+                .label(crate::i18n::t("只读保护").into_owned())
+                .child(
+                    view()
+                        .gap(px(4.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(view().size(px(8.)).rounded_full().bg(rgb(t.err)))
+                                .child(
+                                    line("只读保护", 12., t.err)
+                                        .font_weight(FontWeight::MEDIUM),
+                                ),
+                        )
+                        .child(
+                            line("设置加载失败，修改不会保存", 13., t.fg)
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                )
+                .child(
+                    view().flex_row().justify_end().child(
+                        urgent_primary_button("查看详情", move || {
+                            alerts.readonly_deferred.set(false);
+                        })
+                        .h(px(26.)),
+                    ),
+                );
+            cards.push(animate_corner_card(card, newly, s.preview));
+        }
+
+        // 1b. macOS 核心权限降级收口卡（紧急红）
+        if vis.mac_perm_card {
+            let newly = !mac_perm_shown.replace(true);
+            let mut missing_names = Vec::new();
+            if !alerts.mac_ax_ok.get() {
+                missing_names.push(crate::i18n::t("辅助功能").into_owned());
+            }
+            if alerts.mac_mic_denied.get() {
+                missing_names.push(crate::i18n::t("麦克风").into_owned());
+            }
+            if alerts.mac_needs_im.get() && !alerts.mac_im_ok.get() {
+                missing_names.push(crate::i18n::t("输入监控").into_owned());
+            }
+            let count = missing_names.len().max(1);
+            let sep = if loc == crate::i18n::Locale::En {
+                ", "
+            } else {
+                "、"
+            };
+            let joined = missing_names.join(sep);
+            let card = corner_card_shell(t, true)
+                .role(AccessibilityRole::Alert)
+                .accessibility_live_region(|| LiveRegion::Assertive)
+                .label(crate::i18n::t("核心权限未就绪").into_owned())
+                .child(
+                    view()
+                        .gap(px(4.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(view().size(px(8.)).rounded_full().bg(rgb(t.err)))
+                                .child(
+                                    line("核心权限未就绪", 12., t.err)
+                                        .font_weight(FontWeight::MEDIUM),
+                                ),
+                        )
+                        .child(
+                            line(format!("{count} 项核心权限待授权"), 13., t.fg)
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .when(!joined.is_empty(), |v| {
+                            v.child(raw_line(joined, 12., t.subtle).truncate())
+                        }),
+                )
+                .child(
+                    view().flex_row().justify_end().child(
+                        urgent_primary_button("立即授权", move || {
+                            alerts.blocking_perm_deferred.set(false);
+                        })
+                        .h(px(26.)),
+                    ),
+                );
+            cards.push(animate_corner_card(card, newly, s.preview));
+        }
+
+        // 2a. 软件 / 模型 / 插件更新提醒卡（强调蓝）
+        if vis.update_card
+            && let Some(upd) = update_payload
+        {
+            let newly = !update_shown.replace(true);
+            let sig_close = upd.signature.clone();
+            let sig_later = upd.signature.clone();
+            let sig_view = upd.signature;
+            let card = corner_card_shell(t, false)
+                .role(AccessibilityRole::Summary)
+                .accessibility_live_region(|| LiveRegion::Polite)
+                .label(crate::i18n::t("发现可用更新").into_owned())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(4.))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            view().size(px(8.)).rounded_full().bg(rgb(t.accent)),
+                                        )
+                                        .child(
+                                            line("发现可用更新", 12., t.accent)
+                                                .font_weight(FontWeight::MEDIUM),
+                                        ),
+                                )
+                                .child(
+                                    line(upd.title, 13., t.fg).font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(
+                                    line(upd.description, 12., t.subtle)
+                                        .line_height(nsh_core::LineHeight::Multiple(1.5))
+                                        .number_of_lines(2u32)
+                                        .text_overflow(nsh_core::EllipsizeMode::Tail),
+                                ),
+                        )
+                        .child(
+                            tool("稍后提醒", CLOSE, move || {
+                                let sig = sig_close.clone();
+                                s.prefs
+                                    .update(|p| p.updater.dismissed_update_signature = sig);
+                            })
+                            .w(px(24.))
+                            .h(px(24.)),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            button("稍后再说", false, move || {
+                                let sig = sig_later.clone();
+                                s.prefs
+                                    .update(|p| p.updater.dismissed_update_signature = sig);
+                            })
+                            .h(px(26.)),
+                        )
+                        .child(
+                            button("查看更新", true, move || {
+                                let sig = sig_view.clone();
+                                s.prefs
+                                    .update(|p| p.updater.dismissed_update_signature = sig);
+                                s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
+                            })
+                            .h(px(26.)),
+                        ),
+                );
+            cards.push(animate_corner_card(card, newly, s.preview));
+        }
+
+        // 2b. 次要环境建议卡（强调蓝，全部就绪或存在紧急卡/更新卡时不显示）
+        if vis.env_hint_card
+            && let Some(summary) = env_summary
+        {
+            let newly = !env_hint_shown.replace(true);
+            let action_target = summary.action;
+            let card = corner_card_shell(t, false)
+                .role(AccessibilityRole::Summary)
+                .accessibility_live_region(|| LiveRegion::Polite)
+                .label(crate::i18n::t("环境提醒").into_owned())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(4.))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            view().size(px(8.)).rounded_full().bg(rgb(t.accent)),
+                                        )
+                                        .child(
+                                            line("环境提醒", 12., t.accent)
+                                                .font_weight(FontWeight::MEDIUM),
+                                        ),
+                                )
+                                .child(
+                                    line(summary.message, 13., t.fg)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .number_of_lines(1u32)
+                                        .text_overflow(nsh_core::EllipsizeMode::Tail),
+                                ),
+                        )
+                        .child(
+                            tool("暂不提醒", CLOSE, move || {
+                                alerts.env_hint_dismissed.set(true);
+                            })
+                            .w(px(24.))
+                            .h(px(24.)),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            button("暂不提醒", false, move || {
+                                alerts.env_hint_dismissed.set(true);
+                            })
+                            .h(px(26.)),
+                        )
+                        .child(
+                            button("查看", true, move || match &action_target {
+                                about::PendingAction::Environment => {
+                                    s.modal.set(Some((Page::Settings, 1)));
+                                }
+                                about::PendingAction::Models {
+                                    tab,
+                                    custom_provider,
+                                } => {
+                                    if s.try_go(Page::Models) {
+                                        s.active_custom_provider.set(custom_provider.clone());
+                                        s.tab.set(*tab);
+                                    }
+                                }
+                            })
+                            .h(px(26.)),
+                        ),
+                );
+            cards.push(animate_corner_card(card, newly, s.preview));
+        }
+
+        overlay()
+            .absolute()
+            .bottom(px(16.))
+            .left(px(16.))
+            .right(px(16.))
+            .z_index(60)
+            .flex_col()
+            .items_end()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(
+                view()
+                    .w(px(CORNER_CARD_WIDTH))
+                    .max_w(relative(1.))
+                    .flex_col()
+                    .gap(px(10.))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .on_layout(move |b: &Bounds<Points>| {
+                        let h = b.size.height.0.max(0.);
+                        if (static_stack_h.get_untracked() - h).abs() > 0.5 {
+                            static_stack_h.set(h);
+                        }
+                    })
+                    .children(cards),
+            )
+            .into_element()
+    })
+}
+
+fn corner_toast_overlay(s: Studio, static_stack_h: Signal<f32>) -> AnyElement {
+    let last_toast = stored(None::<(u64, String)>);
+
+    dynamic(move || {
+        let seq = s.message_seq.get();
+        let msg = s.message.get();
+        if msg.is_empty() {
+            last_toast.replace(None);
             return view().into_element();
         }
 
         let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
         crate::i18n::set_active(loc);
-        let list_sep = if loc == crate::i18n::Locale::En {
-            ", "
-        } else {
-            "、"
-        };
-        let badge = match (app_rel.is_some(), model_n > 0, plugin_n > 0) {
-            (true, true, true) => "软件 + 模型与插件",
-            (true, false, true) => "软件 + 插件",
-            (true, true, false) => "软件 + 模型",
-            (true, false, false) => "软件更新",
-            (false, true, true) => "模型与插件更新",
-            (false, false, true) => "插件更新",
-            (false, true, false) => "模型更新",
-            _ => "软件更新",
-        };
-        let fmt_v = |v: &str| {
-            let trimmed = v.trim();
-            if trimmed.starts_with('v') || trimmed.starts_with('V') {
-                trimmed.to_owned()
-            } else {
-                format!("v{trimmed}")
-            }
-        };
-        let (title, description) = if let Some(ref rel) = app_rel {
-            let v = fmt_v(&rel.version);
-            if model_n > 0 || plugin_n > 0 {
-                let mut extras = Vec::new();
-                if model_n > 0 {
-                    extras.push(format!("{model_n} 个模型"));
-                }
-                if plugin_n > 0 {
-                    extras.push(format!("{plugin_n} 个插件"));
-                }
-                let mut names = Vec::new();
-                for (pack, _) in &model_updates {
-                    names.push(pack.manifest().name.clone());
-                }
-                for (_, upd) in &extra_updates {
-                    names.push(upd.name.clone());
-                }
-                for (inst, _) in &plugin_updates {
-                    names.push(inst.name.clone());
-                }
-                (
-                    format!("发现软件 {v} 及 {}更新", extras.join("、")),
-                    format!("{} 也有新版本可升级", names.join("、")),
-                )
-            } else if snap.ready_path.is_some() {
-                (
-                    format!("软件 {v} 已就绪"),
-                    "安装包已下载并校验通过，随时可以安装".to_owned(),
-                )
-            } else {
-                let size_str = snap
-                    .wire_available
-                    .as_ref()
-                    .filter(|w| w.size_bytes > 0)
-                    .map(|w| crate::model_list::bytes(w.size_bytes));
-                let desc = match size_str {
-                    Some(sz) => format!("{sz} · 点击查看更新内容并下载"),
-                    None => "点击查看更新内容与下载方式".to_owned(),
-                };
-                (format!("发现软件新版本 {v}"), desc)
-            }
-        } else if model_n == 1 && plugin_n == 0 {
-            if let Some((pack, upd)) = model_updates.first() {
-                let cur = s.prefs.with_untracked(|p| pack.manifest_for(p).version);
-                let note = upd.notes.trim();
-                let desc = if !note.is_empty() {
-                    note.to_owned()
-                } else if upd.size_bytes > 0 {
-                    format!(
-                        "当前 {} · {}",
-                        fmt_v(&cur),
-                        crate::model_list::bytes(upd.size_bytes)
-                    )
-                } else {
-                    format!("当前 {}", fmt_v(&cur))
-                };
-                (
-                    format!("{} 可更新至 {}", pack.manifest().name, fmt_v(&upd.version)),
-                    desc,
-                )
-            } else {
-                let (cur, upd) = &extra_updates[0];
-                let note = upd.notes.trim();
-                let desc = if !note.is_empty() {
-                    note.to_owned()
-                } else if upd.size_bytes > 0 {
-                    format!(
-                        "当前 {} · {}",
-                        fmt_v(cur),
-                        crate::model_list::bytes(upd.size_bytes)
-                    )
-                } else {
-                    format!("当前 {}", fmt_v(cur))
-                };
-                (
-                    format!("{} 可更新至 {}", upd.name, fmt_v(&upd.version)),
-                    desc,
-                )
-            }
-        } else if plugin_n == 1 && model_n == 0 {
-            let (inst, next) = &plugin_updates[0];
-            let note = next.notes.trim();
-            let desc = if !note.is_empty() {
-                note.to_owned()
-            } else if next.bytes > 0 {
-                format!(
-                    "当前 {} · {}",
-                    fmt_v(&inst.version),
-                    crate::model_list::bytes(next.bytes)
-                )
-            } else {
-                format!("当前 {}", fmt_v(&inst.version))
-            };
-            (
-                format!("{} 可更新至 {}", inst.name, fmt_v(&next.version)),
-                desc,
-            )
-        } else if model_n > 0 && plugin_n > 0 {
-            let mut names = Vec::new();
-            for (pack, upd) in &model_updates {
-                names.push(format!(
-                    "{} ({})",
-                    crate::i18n::t(&pack.manifest().name),
-                    fmt_v(&upd.version)
-                ));
-            }
-            for (_, upd) in &extra_updates {
-                names.push(format!(
-                    "{} ({})",
-                    crate::i18n::t(&upd.name),
-                    fmt_v(&upd.version)
-                ));
-            }
-            for (inst, next) in &plugin_updates {
-                names.push(format!(
-                    "{} ({})",
-                    crate::i18n::t(&inst.name),
-                    fmt_v(&next.version)
-                ));
-            }
-            (
-                format!("{model_n} 个本地模型与 {plugin_n} 个插件有更新"),
-                names.join(list_sep),
-            )
-        } else if plugin_n > 0 {
-            let names: Vec<String> = plugin_updates
-                .iter()
-                .map(|(inst, next)| {
-                    format!(
-                        "{} ({})",
-                        crate::i18n::t(&inst.name),
-                        fmt_v(&next.version)
-                    )
-                })
-                .collect();
-            (format!("{plugin_n} 个官方插件有更新"), names.join(list_sep))
-        } else {
-            let mut names = Vec::new();
-            for (pack, upd) in &model_updates {
-                names.push(format!(
-                    "{} ({})",
-                    crate::i18n::t(&pack.manifest().name),
-                    fmt_v(&upd.version)
-                ));
-            }
-            for (_, upd) in &extra_updates {
-                names.push(format!(
-                    "{} ({})",
-                    crate::i18n::t(&upd.name),
-                    fmt_v(&upd.version)
-                ));
-            }
-            (format!("{model_n} 个本地模型有更新"), names.join(list_sep))
-        };
-
         let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
         let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
         nsh_core::element::provide_context(t);
-        let sig_close = signature.clone();
-        let sig_later = signature.clone();
-        let sig_view = signature;
-        let start = if s.preview || reduce_motion() { 1. } else { 0. };
-        let phase = animated_value(start);
-        let dy = animated_value((1. - start) * 8.);
-        if start < 1. {
-            let ease = Easing::Bezier(0.22, 1., 0.36, 1.);
-            let _ = phase.timing(1., duration(180.), ease);
-            let _ = dy.timing(0., duration(180.), ease);
-        }
-        view()
-            .absolute()
-            .bottom(px(16.))
-            .right(px(16.))
-            .z_index(60)
-            .w(px(328.))
-            .max_w(relative(0.92))
-            .p(px(14.))
-            .gap(px(10.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(t.edge))
-            .bg(rgb(t.overlay))
-            .shadow(menu_shadow())
-            .role(AccessibilityRole::Summary)
-            .accessibility_live_region(|| LiveRegion::Polite)
-            .label(crate::i18n::t("发现可用更新").into_owned())
-            .bind_opacity(&phase)
-            .bind_translate_y(&dy)
+
+        let err = match s.toast_tone.get() {
+            Some((ref m, crate::state::ToastTone::Err)) if m == &msg => true,
+            Some((ref m, crate::state::ToastTone::Info)) if m == &msg => false,
+            _ => is_error_toast(&msg),
+        };
+        let custom_action = s
+            .toast_action
+            .get()
+            .filter(|(m, _, _)| m == &msg)
+            .map(|(_, label, cb)| (label, cb));
+        let newly = last_toast.with(|prev| {
+            !matches!(prev.as_ref(), Some((p_seq, p_msg)) if *p_seq == seq && p_msg == &msg)
+        });
+        last_toast.replace(Some((seq, msg.clone())));
+
+        let card = corner_card_shell(t, err)
+            .gap(px(8.))
+            .role(if err {
+                AccessibilityRole::Alert
+            } else {
+                AccessibilityRole::Summary
+            })
+            .accessibility_live_region(move || {
+                if err {
+                    LiveRegion::Assertive
+                } else {
+                    LiveRegion::Polite
+                }
+            })
             .child(
                 view()
+                    .w_full()
                     .flex_row()
                     .items_start()
-                    .justify_between()
-                    .gap(px(8.))
+                    .gap(px(10.))
                     .child(
                         view()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(4.))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(view().size(px(8.)).rounded_full().bg(rgb(t.accent)))
-                                    .child(
-                                        line(badge, 12., t.accent)
-                                            .font_weight(FontWeight::MEDIUM),
-                                    ),
-                            )
-                            .child(
-                                line(title, 13., t.fg).font_weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                line(description, 12., t.subtle)
-                                    .line_height(nsh_core::LineHeight::Multiple(1.5))
-                                    .number_of_lines(2u32)
-                                    .text_overflow(nsh_core::EllipsizeMode::Tail),
-                            ),
+                            .mt(px(5.))
+                            .size(px(8.))
+                            .rounded_full()
+                            .flex_none()
+                            .bg(rgb(if err { t.err } else { t.accent })),
                     )
                     .child(
-                        tool("稍后提醒", CLOSE, move || {
-                            let sig = sig_close.clone();
-                            s.prefs.update(|p| p.updater.dismissed_update_signature = sig);
+                        view().flex_1().min_w(px(0.)).child(
+                            scroll().w_full().max_h(px(120.)).child(
+                                line(msg, 12.5, t.fg)
+                                    .w_full()
+                                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                            ),
+                        ),
+                    )
+                    .child(
+                        tool("关闭提示", CLOSE, move || {
+                            s.toast_tone.set(None);
+                            s.toast_action.replace(None);
+                            s.message.set(String::new());
                         })
                         .w(px(24.))
-                        .h(px(24.)),
+                        .h(px(24.))
+                        .flex_none(),
                     ),
             )
-            .child(
-                view()
-                    .flex_row()
-                    .justify_end()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        button("稍后再说", false, move || {
-                            let sig = sig_later.clone();
-                            s.prefs.update(|p| p.updater.dismissed_update_signature = sig);
-                        })
-                        .h(px(26.)),
-                    )
-                    .child(
-                        button("查看更新", true, move || {
-                            let sig = sig_view.clone();
-                            s.prefs
-                                .update(|p| p.updater.dismissed_update_signature = sig);
-                            s.modal.set(Some(crate::settings_ext::UPDATE_DIALOG));
-                        })
-                        .h(px(26.)),
-                    ),
-            )
-            .into_element()
-    })
-}
-
-fn should_show_upgrade_banner(
-    preview: bool,
-    can_save: bool,
-    upgrade_notice: bool,
-    onboarding_open: bool,
-) -> bool {
-    !preview && can_save && upgrade_notice && !onboarding_open
-}
-
-fn upgrade_notice_banner(
-    s: Studio,
-    mac_pro: bool,
-    #[cfg(target_os = "macos")] mac_ax_ok: Signal<bool>,
-    #[cfg(target_os = "macos")] mac_im_ok: Signal<bool>,
-    #[cfg(target_os = "macos")] mac_screen_ok: Signal<bool>,
-    #[cfg(target_os = "macos")] mac_mic_denied: Signal<bool>,
-    #[cfg(target_os = "macos")] mac_needs_im: Memo<bool>,
-    #[cfg(target_os = "macos")] mac_needs_screen: Memo<bool>,
-    #[cfg(target_os = "macos")] mac_perm_busy: Signal<bool>,
-    #[cfg(target_os = "macos")] mac_action_error: Signal<String>,
-) -> View {
-    let t = theme();
-    let banner_bg = if t.glass {
-        rgba((t.accent << 8) | 0x18)
-    } else {
-        rgb(blend(t.bg, t.accent, 6))
-    };
-    let card = view()
-        .flex_none()
-        .flex_col()
-        .px(px(20.))
-        .py(px(12.))
-        .role(AccessibilityRole::Alert)
-        .accessibility_live_region(|| LiveRegion::Polite)
-        .when(mac_pro, |b| b.border_t_1())
-        .border_b_1()
-        .border_color(rgb(t.line))
-        .bg(banner_bg)
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(
+            .when_some(custom_action, |v, (act_label, cb)| {
+                v.child(
                     view()
-                        .flex_1()
-                        .min_w(px(220.))
+                        .w_full()
                         .flex_row()
-                        .items_start()
-                        .gap(px(10.))
-                        .child(view().mt(px(1.)).child(glyph(
-                            "M22 11.08V12a10 10 0 1 1-5.93-9.14M22 4 12 14.01l-3-3",
-                            t.accent,
-                            16.,
-                        )))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .gap(px(2.))
-                                .child(
-                                    line("已无损升级至全新原生版「说吧！」", 13., t.fg)
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(
-                                    line(
-                                        "你的设置、密钥与历史记录已自动承接，并在升级前保留了完整备份。若遇到任何异常，欢迎随时反馈。",
-                                        12.,
-                                        t.muted,
-                                    )
-                                    .line_height(nsh_core::LineHeight::Multiple(1.5)),
-                                ),
-                        ),
+                        .justify_end()
+                        .child(link_button(&act_label, move || {
+                            s.toast_action.replace(None);
+                            s.toast_tone.set(None);
+                            s.message.set(String::new());
+                            cb();
+                        })),
                 )
-                .child(
-                    view()
-                        .flex_none()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(button("打开备份目录", false, move || {
-                            if let Some(dir) = crate::settings_ext::effective_data_dir() {
-                                spawn(async move {
-                                    if let Err(e) = nsh_core::element::open_path(dir).await {
-                                        let _ = s.message.try_set(format!("无法打开数据目录：{e}"));
-                                    }
-                                });
-                            } else {
-                                s.message.set("找不到数据目录".into());
-                            }
-                        }))
-                        .child(button("反馈与诊断", false, move || {
-                            if s.try_go(Page::Settings) {
-                                s.tab.set(2);
-                            } else {
-                                s.modal.set(Some((Page::Settings, 0)));
-                            }
-                        }))
-                        .child(
-                            button("知道了", true, move || {
-                                crate::formal_migration::dismiss_upgrade_notice();
-                                s.upgrade_notice.set(false);
-                            })
-                            .h(px(26.)),
-                        ),
-                ),
-        );
-    #[cfg(target_os = "macos")]
-    let card = {
-        let ax_missing = !mac_ax_ok.get() || !crate::onboarding::mac_perm::accessibility_granted();
-        let im_missing = mac_needs_im.get() && !mac_im_ok.get();
-        let screen_missing = mac_needs_screen.get() && !mac_screen_ok.get();
-        let mic_denied = mac_mic_denied.get();
-        if ax_missing || im_missing || screen_missing || mic_denied {
-            let busy = mac_perm_busy.get();
-            card.child(
-                view()
-                    .mt(px(10.))
-                    .pt(px(10.))
-                    .border_t_1()
-                    .border_color(rgb(t.line))
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(200.))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(glyph(
-                                "M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3m0 6v4m0 4h.01",
-                                t.warn,
-                                15.,
-                            ))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .gap(px(2.))
-                                    .child(
-                                        line(
-                                            "升级为原生应用后，macOS 需重新确认失效权限；如使用看屏、Caps Lock 或麦克风，重置后请按需重新允许",
-                                            12.,
-                                            t.fg,
-                                        )
-                                        .font_weight(FontWeight::MEDIUM),
-                                    )
-                                    .child(dynamic(move || {
-                                        let err = mac_action_error.get();
-                                        view().when(!err.is_empty(), |v| {
-                                            v.child(line(err, 11.5, t.err))
-                                        })
-                                    })),
-                            ),
-                    )
-                    .child(
-                        secondary(
-                            if busy { "请求中…" } else { "重置并重新授权" },
-                            move || {
-                                if mac_perm_busy.get_untracked() {
-                                    return;
-                                }
-                                mac_action_error.set(String::new());
-                                mac_perm_busy.set(true);
-                                spawn(async move {
-                                    let reset_res = nsh_core::element::blocking(
-                                        crate::macos_native::reset_all_stale_tcc_permissions,
-                                    )
-                                    .await
-                                    .map_err(|e| format!("重置权限失败：{e}"))
-                                    .and_then(|r| r);
-                                    let reset_err = match reset_res {
-                                        Ok(_) => None,
-                                        Err(err) => {
-                                            crate::dlog!(
-                                                "[macos-permission] reset_all_stale_tcc_permissions failed: {err}"
-                                            );
-                                            let _ = mac_action_error.try_set(err.clone());
-                                            Some(err)
-                                        }
-                                    };
-                                    // 上方已批量尝试清理旧签名 TCC 记录，这里直接请求辅助功能避免二次 reset。
-                                    let step_res: Result<(), String> =
-                                        if !crate::onboarding::mac_perm::accessibility_granted() {
-                                            match nsh_core::element::run_on_main_thread(|| {
-                                                crate::macos_native::prepare_accessibility_permission(true)
-                                                    .is_ok()
-                                            })
-                                            .await
-                                            .map_err(|e| format!("请求辅助功能权限失败：{e}"))
-                                            {
-                                                Ok(ok) => {
-                                                    let _ = mac_ax_ok.try_set(ok);
-                                                    if !ok {
-                                                        let open_res = crate::onboarding::mac_perm::open_privacy_settings_async(
-                                                            "Privacy_Accessibility",
-                                                        )
-                                                        .await;
-                                                        if open_res.is_ok() {
-                                                            crate::macos_native::show_permission_drag_helper(
-                                                                crate::macos_native::MacPermissionHelperKind::Accessibility,
-                                                            );
-                                                        }
-                                                        open_res
-                                                    } else {
-                                                        Ok(())
-                                                    }
-                                                }
-                                                Err(err) => Err(err),
-                                            }
-                                        } else if im_missing {
-                                            let _ = nsh_core::element::run_on_main_thread(|| {
-                                                crate::macos_native::request_input_monitoring();
-                                            })
-                                            .await;
-                                            let open_res = crate::onboarding::mac_perm::open_privacy_settings_async(
-                                                "Privacy_ListenEvent",
-                                            )
-                                            .await;
-                                            if open_res.is_ok() {
-                                                crate::macos_native::show_permission_drag_helper(
-                                                    crate::macos_native::MacPermissionHelperKind::InputMonitoring,
-                                                );
-                                            }
-                                            open_res
-                                        } else if screen_missing {
-                                            let _ = nsh_core::element::run_on_main_thread(|| {
-                                                crate::macos_native::request_screen_capture();
-                                            })
-                                            .await;
-                                            let open_res = crate::onboarding::mac_perm::open_privacy_settings_async(
-                                                "Privacy_ScreenCapture",
-                                            )
-                                            .await;
-                                            if open_res.is_ok() {
-                                                crate::macos_native::show_permission_drag_helper(
-                                                    crate::macos_native::MacPermissionHelperKind::ScreenRecording,
-                                                );
-                                            }
-                                            open_res
-                                        } else if mic_denied {
-                                            crate::onboarding::mac_perm::open_privacy_settings_async(
-                                                "Privacy_Microphone",
-                                            )
-                                            .await
-                                        } else {
-                                            Ok(())
-                                        };
-                                    let now_ax =
-                                        crate::onboarding::mac_perm::accessibility_granted();
-                                    let now_im =
-                                        crate::onboarding::mac_perm::input_monitoring_granted();
-                                    let now_screen =
-                                        crate::onboarding::mac_perm::screen_recording_granted();
-                                    let _ = mac_ax_ok.try_set(now_ax);
-                                    let _ = mac_im_ok.try_set(now_im);
-                                    let _ = mac_screen_ok.try_set(now_screen);
-                                    let _ = mac_mic_denied.try_set(
-                                        crate::onboarding::microphone_permission_denied(),
-                                    );
-                                    if now_ax || now_im {
-                                        crate::shortcuts::refresh_macos_after_permission();
-                                    }
-                                    if let Some(n) = s.recheck.try_get() {
-                                        let _ = s.recheck.try_set(n.wrapping_add(1));
-                                    }
-                                    if let Err(err) = step_res {
-                                        let _ = mac_action_error.try_set(err);
-                                    } else if let Some(err) = reset_err {
-                                        let _ = mac_action_error.try_set(err);
-                                    }
-                                    let _ = mac_perm_busy.try_set(false);
-                                });
-                            },
-                        )
-                        .disabled(move || mac_perm_busy.get())
-                        .h(px(26.)),
-                    ),
-            )
-        } else {
-            card
-        }
-    };
-    card
-}
+            });
 
-fn notice(s: Studio) -> AnyElement {
-    dynamic(move || {
-        if s.preview || s.can_save.get() {
-            return view().into_element();
-        }
-        let t = theme();
-        let err_detail = s.init_error.get();
-        view()
-            .flex_none()
-            .flex_row()
-            .items_start()
-            .justify_between()
-            .gap(px(12.))
-            .px(px(24.))
-            .py(px(10.))
-            .bg(rgba((t.err << 8) | 0x1a))
-            .border_b_1()
-            .border_color(rgb(t.line))
-            .role(AccessibilityRole::Alert)
-            .accessibility_live_region(|| LiveRegion::Assertive)
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .gap(px(4.))
-                    .child(
-                        line(
-                            "应用设置加载失败，当前显示的可能不是你的真实配置。请先重启应用；在此之前请勿修改设置，以免覆盖磁盘上的配置。",
-                            12.,
-                            t.err,
-                        )
-                        .line_height(nsh_core::LineHeight::Multiple(1.5)),
-                    )
-                    .when_some(err_detail, |v, detail| {
-                        v.child(
-                            text(crate::i18n::t(&detail).into_owned())
-                                .font_family(MONO_FONT)
-                                .text_size(px(11.5))
-                                .text_color(rgba((t.err << 8) | 0xb3)),
-                        )
-                    }),
-            )
-            .child(button("立即重启", true, move || s.relaunch()).h(px(26.)))
+        overlay()
+            .absolute()
+            .bottom(move || {
+                let static_h = static_stack_h.get();
+                Length::from(px(16. + if static_h > 0. { static_h + 10. } else { 0. }))
+            })
+            .left(px(16.))
+            .right(px(16.))
+            .z_index(100)
+            .flex_col()
+            .items_end()
+            .pointer_events(PointerEvents::BoxNone)
+            .child(animate_corner_card(card, newly, s.preview))
             .into_element()
     })
-    .into_element()
 }
 
 pub(crate) fn show_history(s: Studio) {
@@ -3090,7 +3650,7 @@ pub(super) fn node(label: &str, active: bool, graphic: impl IntoElement, go: imp
                 .truncate(),
         )
 }
-fn catalog(title: &str, pro: bool, mac_banner_visible: Memo<bool>) -> View {
+fn catalog(title: &str, pro: bool) -> View {
     let t = theme();
     let en = crate::i18n::current() == crate::i18n::Locale::En;
     view()
@@ -3101,10 +3661,7 @@ fn catalog(title: &str, pro: bool, mac_banner_visible: Memo<bool>) -> View {
         .border_color(rgb(t.line))
         .px(px(12.))
         .when(cfg!(target_os = "macos") && pro, |v| {
-            v.child(when(
-                move || !mac_banner_visible.get(),
-                || view().h(px(41.)).flex_none().self_stretch().window_drag(true),
-            ))
+            v.child(view().h(px(41.)).flex_none().self_stretch().window_drag(true))
         })
         .child(
             view()
@@ -3121,7 +3678,6 @@ fn nodes(
     target: search::Target,
     pro: bool,
     open: Signal<bool>,
-    mac_banner_visible: Memo<bool>,
 ) -> View {
     let t = theme();
     let select = move |id| {
@@ -3137,7 +3693,6 @@ fn nodes(
             _ => page.name(),
         },
         pro,
-        mac_banner_visible,
     )
     .when(page == Settings, |v| v.child(search::field(s, target)))
     .child(
@@ -3856,8 +4411,9 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
 #[cfg(test)]
 mod tests {
     use super::{
-        Layout, Page, SlideMotion, WindowDrop, clamp_width, classify_window_drop,
-        divider_accessibility_value, navigation_motion, should_show_upgrade_banner,
+        CornerStaticVisibility, Layout, Page, SlideMotion, SystemAlertKind, WindowDrop,
+        active_system_alert, clamp_width, classify_window_drop, divider_accessibility_value,
+        navigation_motion, select_corner_static_cards,
     };
     use std::path::PathBuf;
 
@@ -3953,12 +4509,111 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_banner_visibility_gates_preview_readonly_and_onboarding() {
-        assert!(should_show_upgrade_banner(false, true, true, false));
-        assert!(!should_show_upgrade_banner(true, true, true, false));
-        assert!(!should_show_upgrade_banner(false, false, true, false));
-        assert!(!should_show_upgrade_banner(false, true, false, false));
-        assert!(!should_show_upgrade_banner(false, true, true, true));
+    fn system_alert_modal_enforces_priority_and_defer_transitions() {
+        // 优先级 1：只读保护压过升级与权限弹窗
+        assert_eq!(
+            active_system_alert(false, false, false, false, true, true, false),
+            Some(SystemAlertKind::ReadonlyProtection)
+        );
+        // 只读保护延后后不弹出依赖写入的升级或权限弹窗
+        assert_eq!(
+            active_system_alert(false, false, false, true, true, true, false),
+            None
+        );
+        // 优先级 2：升级通知压过核心权限弹窗
+        assert_eq!(
+            active_system_alert(false, false, true, false, true, true, false),
+            Some(SystemAlertKind::UpgradeNotice)
+        );
+        // 升级通知关闭且同步置位 blocking_perm_deferred 时不连环弹第二个弹窗
+        assert_eq!(
+            active_system_alert(false, false, true, false, false, true, true),
+            None
+        );
+        // 优先级 3：常规会话缺失核心权限时弹阻塞弹窗，点「稍后处理」后消失
+        assert_eq!(
+            active_system_alert(false, false, true, false, false, true, false),
+            Some(SystemAlertKind::MacBlockingPermissions)
+        );
+        assert_eq!(
+            active_system_alert(false, false, true, false, false, false, false),
+            None
+        );
+        // 业务弹窗或预览模式下静音
+        assert_eq!(
+            active_system_alert(false, true, false, false, true, true, false),
+            None
+        );
+        assert_eq!(
+            active_system_alert(false, true, true, false, true, false, false),
+            None
+        );
+        assert_eq!(
+            active_system_alert(true, false, true, false, true, true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn corner_static_cards_downgrade_urgent_alerts_and_cap_density() {
+        // 只读保护降级收口为红卡，并压制次要环境提醒，允许同屏最多再展示 1 张更新卡
+        assert_eq!(
+            select_corner_static_cards(false, false, false, false, true, false, false, true, true, false),
+            CornerStaticVisibility {
+                readonly_card: true,
+                mac_perm_card: false,
+                update_card: true,
+                env_hint_card: false,
+            }
+        );
+        // 核心权限降级收口为红卡，压制次要环境提醒
+        assert_eq!(
+            select_corner_static_cards(false, false, false, true, false, true, true, false, true, false),
+            CornerStaticVisibility {
+                readonly_card: false,
+                mac_perm_card: true,
+                update_card: false,
+                env_hint_card: false,
+            }
+        );
+        // 有更新卡时不再叠加次要环境建议卡
+        assert_eq!(
+            select_corner_static_cards(false, false, false, true, false, false, false, true, true, false),
+            CornerStaticVisibility {
+                readonly_card: false,
+                mac_perm_card: false,
+                update_card: true,
+                env_hint_card: false,
+            }
+        );
+        // 无紧急卡与更新卡时才展示次要环境提醒；用户关闭后静默
+        assert_eq!(
+            select_corner_static_cards(false, false, false, true, false, false, false, false, true, false),
+            CornerStaticVisibility {
+                readonly_card: false,
+                mac_perm_card: false,
+                update_card: false,
+                env_hint_card: true,
+            }
+        );
+        assert_eq!(
+            select_corner_static_cards(false, false, false, true, false, false, false, false, true, true),
+            CornerStaticVisibility {
+                readonly_card: false,
+                mac_perm_card: false,
+                update_card: false,
+                env_hint_card: false,
+            }
+        );
+        // 任意业务弹窗或居中系统弹窗打开时收起全部静态角卡避免遮挡与竞态
+        assert!(!select_corner_static_cards(
+            false, true, false, false, true, true, true, true, true, false
+        )
+        .any());
+        assert!(!select_corner_static_cards(
+            false, false, true, true, false, true, true, true, true, false
+        )
+        .any());
     }
 }
 

@@ -719,6 +719,7 @@ pub fn field(s: Studio, target: Target) -> View {
             || s.layout.get() != Layout::Pro
             || s.page.get() != Settings
             || s.modal.get().is_some()
+            || s.system_alert_open.get()
             || s.shortcut_conflict.get().is_some()
             || s.recording_key.get().is_some()
         {

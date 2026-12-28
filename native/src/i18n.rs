@@ -355,6 +355,17 @@ fn translate_formatted(locale: Locale, s: &str) -> Option<String> {
             },
         ));
     }
+    if let Some(n) = s.strip_suffix(" 项核心权限待授权") && is_number_token(n) {
+        return Some(pick(
+            locale,
+            format!("{n} 項核心權限待授權"),
+            if is_one(n) {
+                "1 core permission needed".into()
+            } else {
+                format!("{n} core permissions needed")
+            },
+        ));
+    }
     if let Some((a, b)) = split_pattern(s, "", " / ", " 字符") {
         return Some(pick(
             locale,
@@ -4035,41 +4046,73 @@ mod tests {
             "An older version of SayIt is still running. Please quit it from the menu bar before launching the new version to avoid data conflicts."
         );
         assert_eq!(
-            t_for(Locale::ZhHant, "已无损升级至全新原生版「说吧！」"),
-            "已無損升級至全新原生版「說吧！」"
+            t_for(Locale::ZhHant, "已升级至全新原生版「说吧！」"),
+            "已升級至全新原生版「說吧！」"
         );
         assert_eq!(
-            t_for(Locale::En, "已无损升级至全新原生版「说吧！」"),
-            "Seamlessly upgraded to the new native SayIt"
-        );
-        assert_eq!(
-            t_for(
-                Locale::ZhHant,
-                "你的设置、密钥与历史记录已自动承接，并在升级前保留了完整备份。若遇到任何异常，欢迎随时反馈。"
-            ),
-            "你的設定、金鑰與歷史紀錄已自動承接，並在升級前保留了完整備份。若遇到任何異常，歡迎隨時回饋。"
-        );
-        assert_eq!(
-            t_for(
-                Locale::En,
-                "你的设置、密钥与历史记录已自动承接，并在升级前保留了完整备份。若遇到任何异常，欢迎随时反馈。"
-            ),
-            "Your settings, API keys, and history have been carried over with a full pre-upgrade backup. Let us know if anything looks off."
+            t_for(Locale::En, "已升级至全新原生版「说吧！」"),
+            "Upgraded to the new native SayIt"
         );
         assert_eq!(
             t_for(
                 Locale::ZhHant,
-                "升级为原生应用后，macOS 需重新确认一次辅助功能权限"
+                "你的设置、密钥、历史与模型已全部自动迁移保留。全新原生架构带来更低的内存占用与更顺滑的响应体验。"
             ),
-            "升級為原生應用後，macOS 需重新確認一次輔助使用權限"
+            "你的設定、金鑰、歷史與模型已全部自動遷移保留。全新原生架構帶來更低的記憶體佔用與更順滑的回應體驗。"
         );
         assert_eq!(
             t_for(
                 Locale::En,
-                "升级为原生应用后，macOS 需重新确认一次辅助功能权限"
+                "你的设置、密钥、历史与模型已全部自动迁移保留。全新原生架构带来更低的内存占用与更顺滑的响应体验。"
             ),
-            "After upgrading to the native app, macOS requires re-confirming Accessibility permission once"
+            "Your settings, API keys, history, and models have all been migrated automatically. The new native architecture uses less memory and responds faster."
         );
+        assert_eq!(
+            t_for(Locale::ZhHant, "应用设置加载失败，已进入只读保护"),
+            "應用設定載入失敗，已進入唯讀保護"
+        );
+        assert_eq!(
+            t_for(Locale::En, "应用设置加载失败，已进入只读保护"),
+            "Settings failed to load (Read-Only)"
+        );
+        assert_eq!(
+            t_for(Locale::ZhHant, "用于全局快捷键与文字自动上屏"),
+            "用於全域快捷鍵與文字自動輸入"
+        );
+        assert_eq!(
+            t_for(Locale::En, "用于全局快捷键与文字自动上屏"),
+            "For global shortcuts and auto-typing text"
+        );
+        assert_eq!(
+            t_for(Locale::ZhHant, "用于看屏识词与系统音频字幕"),
+            "用於看螢幕識詞與系統音訊字幕"
+        );
+        assert_eq!(
+            t_for(Locale::En, "用于看屏识词与系统音频字幕"),
+            "For Screen Context and system audio captions"
+        );
+        assert_eq!(
+            t_for(Locale::ZhHant, "缺少核心权限，暂无法正常使用"),
+            "缺少核心權限，暫無法正常使用"
+        );
+        assert_eq!(
+            t_for(Locale::En, "缺少核心权限，暂无法正常使用"),
+            "Core permissions required"
+        );
+        assert_eq!(
+            t_for(Locale::ZhHant, "1 项核心权限待授权"),
+            "1 項核心權限待授權"
+        );
+        assert_eq!(
+            t_for(Locale::En, "1 项核心权限待授权"),
+            "1 core permission needed"
+        );
+        assert_eq!(
+            t_for(Locale::En, "2 项核心权限待授权"),
+            "2 core permissions needed"
+        );
+        assert_eq!(t_for(Locale::ZhHant, "权限已就绪"), "權限已就緒");
+        assert_eq!(t_for(Locale::En, "权限已就绪"), "Permissions ready");
         assert_eq!(t_for(Locale::ZhHant, "重置并重新授权"), "重設並重新授權");
         assert_eq!(t_for(Locale::En, "重置并重新授权"), "Reset & Re-authorize");
         assert_eq!(t_for(Locale::ZhHant, "打开备份目录"), "開啟備份目錄");

@@ -589,88 +589,100 @@ fn summary(list: &[Check]) -> String {
         format!("{pending} 项需要处理")
     }
 }
-pub fn readiness(s: Studio) -> View {
-    let t = theme();
-    let pro = s.layout.get() == Layout::Pro;
-    if s.mic_status.get().is_none() {
-        return view();
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingAction {
+    Environment,
+    Models {
+        tab: usize,
+        custom_provider: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingSummary {
+    pub message: String,
+    pub action: PendingAction,
+}
+
+fn non_blocking_pending_message(title: &str) -> &'static str {
+    match title {
+        "麦克风" => match crate::onboarding::microphone_permission_status() {
+            crate::onboarding::MicPermission::NotDetermined => "尚未授予系统麦克风权限",
+            crate::onboarding::MicPermission::Restricted => "麦克风被系统策略禁用",
+            crate::onboarding::MicPermission::Denied => "系统麦克风权限未开启",
+            crate::onboarding::MicPermission::Allowed => "未检测到可用麦克风",
+        },
+        "语音识别" => "语音识别模型未就绪",
+        "快捷键" => "尚未设置全局听写快捷键",
+        "屏幕录制权限" => "看屏功能需要屏幕录制权限",
+        "输入监控权限" => "鼠标手势需要输入监控权限",
+        _ => "1 项需要处理",
     }
-    let pending = checks(s).iter().filter(|item| !item.ok).count();
-    let installed = s.installed.get();
-    let model_issue = if pro && pending == 0 {
-        s.prefs
+}
+
+pub(crate) fn pending_summary(s: Studio) -> Option<PendingSummary> {
+    let _ = (s.foreground.get(), s.recheck.get());
+    if s.preview || s.mic_status.get().is_none() || !s.can_save.get() {
+        return None;
+    }
+    let needs_im = cfg!(target_os = "macos") && s.prefs.with(needs_macos_input_monitoring);
+    let needs_screen = cfg!(target_os = "macos")
+        && s.prefs.with(|p| {
+            p.context_enabled()
+                || p.active_ask_vision_authorized()
+                || p.assistant.screen_vision_enabled
+        });
+    let mac_mic_denied =
+        cfg!(target_os = "macos") && crate::onboarding::microphone_permission_denied();
+    let list = checks(s);
+    let pending: Vec<&Check> = list
+        .iter()
+        .filter(|item| {
+            if item.ok || item.title == "偏好设置" {
+                return false;
+            }
+            if cfg!(target_os = "macos") {
+                match item.title {
+                    "辅助功能权限" => return false,
+                    "麦克风" if mac_mic_denied => return false,
+                    "输入监控权限" if needs_im => return false,
+                    "屏幕录制权限" if !needs_screen => return false,
+                    _ => {}
+                }
+            }
+            true
+        })
+        .collect();
+    if pending.is_empty() {
+        return None;
+    }
+    if pending.len() == 1 && pending[0].title == "语音识别" {
+        let installed = s.installed.get();
+        let action = s
+            .prefs
             .with(|p| crate::panels::asr_usage_issue(p, installed, Recognition::Dictation))
-    } else {
-        None
-    };
-    if pending == 0 && model_issue.is_none() {
-        if pro {
-            return view();
-        }
-        return view()
-            .h(px(24.))
-            .flex_row()
-            .items_center()
-            .gap(px(8.))
-            .child(view().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(t.success)))
-            .child(line("已就绪", 12., t.subtle));
+            .and_then(|issue| issue.action)
+            .map_or(PendingAction::Environment, |(_, tab, custom_provider)| {
+                PendingAction::Models {
+                    tab,
+                    custom_provider,
+                }
+            });
+        return Some(PendingSummary {
+            message: non_blocking_pending_message("语音识别").to_owned(),
+            action,
+        });
     }
-    let msg = if pending > 0 {
-        format!("{pending} 项需要处理")
+    let count = pending.len();
+    let message = if count == 1 {
+        non_blocking_pending_message(pending[0].title).to_owned()
     } else {
-        model_issue
-            .as_ref()
-            .map(|i| i.text.clone())
-            .unwrap_or_default()
+        format!("{count} 项需要处理")
     };
-    let model_action = if pending == 0 {
-        model_issue.and_then(|i| i.action)
-    } else {
-        None
-    };
-    view()
-        .flex_row()
-        .items_center()
-        .gap(px(if pro { 10. } else { 6. }))
-        .min_h(px(if pro { 42. } else { 24. }))
-        .when(pro, |v| {
-            v.mb(px(8.))
-                .px(px(14.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(t.edge))
-                .bg(t.surface_bg())
-        })
-        .child(glyph(
-            "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M12 7v6m0 3v1",
-            t.warn,
-            if pro { 16. } else { 14. },
-        ))
-        .child(
-            line(
-                msg,
-                if pro { 13. } else { 12. },
-                t.fg,
-            )
-            .accessibility_live_region(move || nsh_core::LiveRegion::Polite)
-            .flex_1()
-            .min_w(px(0.))
-            .truncate(),
-        )
-        .when(pending > 0, |v| {
-            v.child(secondary("查看", move || s.modal.set(Some((Page::Settings, 1)))).h(px(26.)))
-        })
-        .when_some(model_action, |v, (label, tab, custom)| {
-            v.child(
-                secondary(label, move || {
-                    if s.try_go(Page::Models) {
-                        s.active_custom_provider.set(custom.clone());
-                        s.tab.set(tab);
-                    }
-                })
-                .h(px(26.)),
-            )
-        })
+    Some(PendingSummary {
+        message,
+        action: PendingAction::Environment,
+    })
 }
 
 pub fn environment(s: Studio) -> View {

@@ -474,6 +474,7 @@ pub struct Studio {
     pub trials: [crate::template_panel::Trial; 3],
     pub trial: Signal<Option<usize>>,
     pub pending_screen_notice: Signal<Option<crate::context_panel::PendingScreenNotice>>,
+    pub system_alert_open: Signal<bool>,
     pub shortcut_conflict: Signal<Option<String>>,
     /// 显式 Toast 样式，按当前消息文本匹配，避免旧状态串扰直接写入 `s.message` 的普通提示。
     pub toast_tone: Signal<Option<(String, ToastTone)>>,
@@ -1537,6 +1538,7 @@ impl Studio {
             trials: std::array::from_fn(crate::template_panel::Trial::new),
             trial: signal(None),
             pending_screen_notice: signal(None),
+            system_alert_open: signal(false),
             shortcut_conflict: signal(None),
             toast_tone: signal(None),
             message_seq: signal(0),

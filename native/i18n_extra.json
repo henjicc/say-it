@@ -4043,10 +4043,6 @@
     "該句未在文稿中匹配到，已按語音辨識結果補入",
     "Not matched in script; filled from speech recognition"
   ],
-  "应用设置加载失败，当前显示的可能不是你的真实配置。请先重启应用；在此之前请勿修改设置，以免覆盖磁盘上的配置。": [
-    "應用設定載入失敗，目前顯示的可能不是你的真實設定。請先重啟應用；在此之前請勿修改設定，以免覆蓋磁碟上的設定。",
-    "Failed to load app settings; what is shown may not reflect your saved configuration. Restart the app before changing settings to avoid overwriting your file."
-  ],
   "模型 · 轮次": [
     "模型 · 輪次",
     "Model · Run"
@@ -5895,18 +5891,6 @@
     "偵測到舊版「說吧！」仍在執行，請先從狀態列結束舊版後再啟動新版，以避免資料衝突。",
     "An older version of SayIt is still running. Please quit it from the menu bar before launching the new version to avoid data conflicts."
   ],
-  "已无损升级至全新原生版「说吧！」": [
-    "已無損升級至全新原生版「說吧！」",
-    "Seamlessly upgraded to the new native SayIt"
-  ],
-  "你的设置、密钥与历史记录已自动承接，并在升级前保留了完整备份。若遇到任何异常，欢迎随时反馈。": [
-    "你的設定、金鑰與歷史紀錄已自動承接，並在升級前保留了完整備份。若遇到任何異常，歡迎隨時回饋。",
-    "Your settings, API keys, and history have been carried over with a full pre-upgrade backup. Let us know if anything looks off."
-  ],
-  "升级为原生应用后，macOS 需重新确认一次辅助功能权限": [
-    "升級為原生應用後，macOS 需重新確認一次輔助使用權限",
-    "After upgrading to the native app, macOS requires re-confirming Accessibility permission once"
-  ],
   "重置并重新授权": [
     "重設並重新授權",
     "Reset & Re-authorize"
@@ -6135,21 +6119,9 @@
     "目前使用 Spout2 輸出，字幕位置請在 OBS 畫布中調整，其他樣式會自動同步。",
     "Using Spout2 output. Adjust subtitle position on the OBS canvas; other styles sync automatically."
   ],
-  "缺少「输入监控」权限，Caps Lock 全局快捷键暂无法触发": [
-    "缺少「輸入監控」權限，Caps Lock 全域快捷鍵暫無法觸發",
-    "Input Monitoring permission is missing; Caps Lock global shortcut cannot trigger"
-  ],
-  "打开中…": [
-    "開啟中…",
-    "Opening…"
-  ],
   "退出以方便替换": [
     "結束以方便替換",
     "Quit to Replace App"
-  ],
-  "升级为原生应用后，macOS 需重新确认失效权限；如使用看屏、Caps Lock 或麦克风，重置后请按需重新允许": [
-    "升級為原生應用後，macOS 需重新確認失效權限；如使用看螢幕、Caps Lock 或麥克風，重設後請按需重新允許",
-    "After upgrading to the native app, macOS requires re-confirming stale permissions; re-allow Screen Recording, Caps Lock, or Microphone as needed after reset"
   ],
   "已启用鼠标手势，授权辅助功能或输入监控任一项即可生效。": [
     "已啟用滑鼠手勢，授權輔助使用或輸入監控任一項即可生效。",
@@ -6206,5 +6178,121 @@
   "macOS 暂不支持 Caps Lock 按住说话，请切换为按一下模式": [
     "macOS 暫不支援 Caps Lock 按住說話，請切換為按一下模式",
     "macOS does not support hold-to-talk with Caps Lock. Please switch to press-to-toggle mode."
+  ],
+  "应用设置加载失败，已进入只读保护": [
+    "應用設定載入失敗，已進入唯讀保護",
+    "Settings failed to load (Read-Only)"
+  ],
+  "当前显示的可能不是真实配置，本次会话暂停写入以免覆盖磁盘文件。": [
+    "目前顯示的可能不是真實設定，本次工作階段暫停寫入以免覆蓋磁碟檔案。",
+    "What is shown may not match your saved settings. Writing is paused for this session to avoid overwriting files on disk."
+  ],
+  "打开数据目录": [
+    "開啟資料目錄",
+    "Open Data Folder"
+  ],
+  "稍后处理": [
+    "稍後處理",
+    "Later"
+  ],
+  "已升级至全新原生版「说吧！」": [
+    "已升級至全新原生版「說吧！」",
+    "Upgraded to the new native SayIt"
+  ],
+  "你的设置、密钥、历史与模型已全部自动迁移保留。全新原生架构带来更低的内存占用与更顺滑的响应体验。": [
+    "你的設定、金鑰、歷史與模型已全部自動遷移保留。全新原生架構帶來更低的記憶體佔用與更順滑的回應體驗。",
+    "Your settings, API keys, history, and models have all been migrated automatically. The new native architecture uses less memory and responds faster."
+  ],
+  "用于全局快捷键与文字自动上屏": [
+    "用於全域快捷鍵與文字自動輸入",
+    "For global shortcuts and auto-typing text"
+  ],
+  "用于语音听写": [
+    "用於語音聽寫",
+    "For voice dictation"
+  ],
+  "输入监控": [
+    "輸入監控",
+    "Input Monitoring"
+  ],
+  "用于 Caps Lock 快捷键": [
+    "用於 Caps Lock 快捷鍵",
+    "For Caps Lock shortcut"
+  ],
+  "屏幕录制": [
+    "螢幕錄製",
+    "Screen Recording"
+  ],
+  "用于看屏识词与系统音频字幕": [
+    "用於看螢幕識詞與系統音訊字幕",
+    "For Screen Context and system audio captions"
+  ],
+  "缺少核心权限，暂无法正常使用": [
+    "缺少核心權限，暫無法正常使用",
+    "Core permissions required"
+  ],
+  "前往授权": [
+    "前往授權",
+    "Grant Access"
+  ],
+  "权限已就绪": [
+    "權限已就緒",
+    "Permissions ready"
+  ],
+  "只读保护": [
+    "唯讀保護",
+    "Read-Only Protection"
+  ],
+  "设置加载失败，修改不会保存": [
+    "設定載入失敗，修改不會儲存",
+    "Failed to load settings; changes won't be saved"
+  ],
+  "核心权限未就绪": [
+    "核心權限未就緒",
+    "Core permissions missing"
+  ],
+  "立即授权": [
+    "立即授權",
+    "Authorize Now"
+  ],
+  "环境提醒": [
+    "環境提醒",
+    "Environment Notice"
+  ],
+  "暂不提醒": [
+    "暫不提醒",
+    "Dismiss"
+  ],
+  "尚未授予系统麦克风权限": [
+    "尚未授予系統麥克風權限",
+    "System microphone permission not granted"
+  ],
+  "麦克风被系统策略禁用": [
+    "麥克風被系統原則停用",
+    "Microphone disabled by system policy"
+  ],
+  "系统麦克风权限未开启": [
+    "系統麥克風權限未開啟",
+    "System microphone permission is off"
+  ],
+  "未检测到可用麦克风": [
+    "未偵測到可用麥克風",
+    "No available microphone detected"
+  ],
+  "语音识别模型未就绪": [
+    "語音辨識模型未就緒",
+    "Speech recognition model not ready"
+  ],
+  "尚未设置全局听写快捷键": [
+    "尚未設定全域聽寫快捷鍵",
+    "Global dictation shortcut not set"
+  ],
+  "看屏功能需要屏幕录制权限": [
+    "看螢幕功能需要螢幕錄製權限",
+    "Screen features require Screen Recording permission"
+  ],
+  "鼠标手势需要输入监控权限": [
+    "滑鼠手勢需要輸入監控權限",
+    "Mouse gestures require Input Monitoring permission"
   ]
 }
