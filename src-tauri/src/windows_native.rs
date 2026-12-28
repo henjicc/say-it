@@ -1,10 +1,13 @@
 use std::cell::RefCell;
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::collections::VecDeque;
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{
-    GetLastError, GlobalFree, SetLastError, BOOL, HANDLE, HWND, LPARAM, LRESULT, WIN32_ERROR, WPARAM,
+    CloseHandle, GetLastError, GlobalFree, SetLastError, HANDLE, HWND, LPARAM, LRESULT,
+    WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{HBITMAP, HENHMETAFILE};
 use windows::Win32::System::Com::{
@@ -19,17 +22,20 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Ole::{
     OleDuplicateData, OleInitialize, OleUninitialize, ReleaseStgMedium, CF_BITMAP, CF_DSPBITMAP,
     CF_DSPENHMETAFILE, CF_DSPMETAFILEPICT, CF_ENHMETAFILE, CF_GDIOBJFIRST, CF_GDIOBJLAST,
-    CF_METAFILEPICT, CF_PALETTE, CF_UNICODETEXT, CLIPBOARD_FORMAT,
+    CF_METAFILEPICT, CF_OWNERDISPLAY, CF_PALETTE, CF_PRIVATEFIRST, CF_PRIVATELAST,
+    CF_UNICODETEXT, CLIPBOARD_FORMAT,
 };
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
     VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW,
-    RegisterClassW, HMENU, HWND_MESSAGE, MSG, PM_REMOVE, QS_ALLINPUT, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    RegisterClassW, HMENU, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS, WM_RENDERFORMAT,
+    WNDCLASSW,
 };
 
 /// 本应用自行注入的按键标记（关闭已开启的锁定键、长按模式短按补发、屏蔽修饰键抬起、模拟粘贴/键入）。
@@ -220,14 +226,14 @@ impl ClipboardSnapshot {
             }
             available.push(format);
         }
-        let transient = transient_marker_formats();
-        let capturable = exclude_formats(&available, &transient);
+        let excluded = non_restorable_registered_formats();
+        let capturable = exclude_formats(&available, &excluded);
         let formats = duplicate_available(&capturable, |format| {
             let source = unsafe { GetClipboardData(format) }
                 .map_err(|error| format!("读取 Windows 剪贴板格式 {format} 失败：{error}"))?;
             OwnedClipboardFormat::duplicate(format, source)
         });
-        if !available.is_empty() && formats.is_empty() {
+        if !capturable.is_empty() && formats.is_empty() {
             return Err("无法备份当前剪贴板，请使用逐字输入".into());
         }
         Ok(Self { formats })
@@ -306,6 +312,7 @@ struct OfferedText {
     keys_sent: bool,
     rendered_before_keys: bool,
     rendered_after_keys: bool,
+    ownership_lost: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,15 +347,34 @@ const TRANSIENT_MARKERS: [(windows::core::PCWSTR, &[u8]); 3] = [
     (w!("CanUploadToCloudClipboard"), &[0, 0, 0, 0]),
 ];
 
-fn transient_marker_formats() -> [u32; 3] {
-    TRANSIENT_MARKERS.map(|(name, _)| unsafe { RegisterClipboardFormatW(name) })
+/// 绑定到源进程 OLE 窗口句柄或 COM 代理的内部格式，不得跨所有者复制回填。
+const OLE_INTERNAL_FORMATS: [windows::core::PCWSTR; 2] = [
+    w!("DataObject"),
+    w!("Ole Private Data"),
+];
+
+fn non_restorable_registered_formats() -> [u32; 5] {
+    [
+        unsafe { RegisterClipboardFormatW(TRANSIENT_MARKERS[0].0) },
+        unsafe { RegisterClipboardFormatW(TRANSIENT_MARKERS[1].0) },
+        unsafe { RegisterClipboardFormatW(TRANSIENT_MARKERS[2].0) },
+        unsafe { RegisterClipboardFormatW(OLE_INTERNAL_FORMATS[0]) },
+        unsafe { RegisterClipboardFormatW(OLE_INTERNAL_FORMATS[1]) },
+    ]
+}
+
+fn is_owner_bound_format(format: u32) -> bool {
+    let fmt = format as u16;
+    fmt == CF_OWNERDISPLAY.0 || (CF_PRIVATEFIRST.0..=CF_PRIVATELAST.0).contains(&fmt)
 }
 
 fn exclude_formats(formats: &[u32], excluded: &[u32]) -> Vec<u32> {
     formats
         .iter()
         .copied()
-        .filter(|format| *format != 0 && !excluded.contains(format))
+        .filter(|format| {
+            *format != 0 && !is_owner_bound_format(*format) && !excluded.contains(format)
+        })
         .collect()
 }
 
@@ -381,6 +407,14 @@ unsafe extern "system" fn paste_window_proc(
     if message == WM_RENDERALLFORMATS {
         // 粘贴窗口销毁时文字还没交出：放上剪贴板，免得留下读不出的格式。
         hand_over_offered_text(hwnd);
+        return LRESULT(0);
+    }
+    if message == WM_DESTROYCLIPBOARD {
+        OFFERED.with_borrow_mut(|offered| {
+            if let Some(offered) = offered {
+                offered.ownership_lost = true;
+            }
+        });
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -437,7 +471,8 @@ fn materialize_unread_text(window: HWND) -> Result<bool, String> {
     else {
         return Ok(false);
     };
-    let _clipboard = ClipboardGuard::open(window)?;
+    // 用空所有者打开并清空剪贴板，实体化文字后立即释放 SayItClipboardPaste 的剪贴板所有权。
+    let _clipboard = ClipboardGuard::open(HWND::default())?;
     if unsafe { GetClipboardOwner() }.ok() != Some(window) {
         return Ok(false);
     }
@@ -461,6 +496,14 @@ fn offered_text_read() -> bool {
         offered
             .as_ref()
             .is_some_and(|offered| offered.rendered_after_keys)
+    })
+}
+
+fn offered_ownership_lost() -> bool {
+    OFFERED.with_borrow(|offered| {
+        offered
+            .as_ref()
+            .is_some_and(|offered| offered.ownership_lost)
     })
 }
 
@@ -528,19 +571,24 @@ fn create_paste_window() -> Result<HWND, String> {
     }
 }
 
+/// 立即分发当前线程已到达的所有待处理消息（含跨进程同步 SendMessage）。
+fn pump_pending_messages() {
+    let mut message = MSG::default();
+    while unsafe { PeekMessageW(&mut message, HWND::default(), 0, 0, PM_REMOVE) }.as_bool() {
+        unsafe { DispatchMessageW(&message) };
+    }
+}
+
 /// 处理本线程的消息（包括其他进程同步发来的读取请求），直到 `done` 成立或到期。
 fn pump_messages_until(deadline: Instant, done: impl Fn() -> bool) {
     loop {
-        let mut message = MSG::default();
-        while unsafe { PeekMessageW(&mut message, HWND::default(), 0, 0, PM_REMOVE) }.as_bool() {
-            unsafe { DispatchMessageW(&message) };
-        }
+        pump_pending_messages();
         let now = Instant::now();
         if done() || now >= deadline {
             return;
         }
         let wait = (deadline - now).as_millis().try_into().unwrap_or(u32::MAX);
-        unsafe { MsgWaitForMultipleObjects(None, BOOL(0), wait, QS_ALLINPUT) };
+        unsafe { MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
     }
 }
 
@@ -593,28 +641,130 @@ pub(crate) fn write_clipboard_text(text: &str) -> Check {
     set_clipboard_bytes(CF_UNICODETEXT.0.into(), &bytes)
 }
 
+struct WakeEvent(HANDLE);
+
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+
+impl WakeEvent {
+    fn new() -> Result<Self, String> {
+        let handle = unsafe { CreateEventW(None, false, false, None) }
+            .map_err(|error| format!("创建粘贴唤醒事件失败：{error}"))?;
+        Ok(Self(handle))
+    }
+
+    fn signal(&self) -> Result<(), String> {
+        unsafe { SetEvent(self.0) }.map_err(|error| format!("唤醒粘贴线程失败：{error}"))
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { CloseHandle(self.0) };
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+struct PasteQueue {
+    alive: bool,
+    jobs: VecDeque<PasteJob>,
+}
+
+struct WorkerExitGuard {
+    queue: Arc<Mutex<PasteQueue>>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut q = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        q.alive = false;
+        q.jobs.clear();
+    }
+}
+
+#[derive(Clone)]
+struct PasteWorkerHandle {
+    queue: Arc<Mutex<PasteQueue>>,
+    wake: Arc<WakeEvent>,
+    #[cfg(test)]
+    window: usize,
+}
+
+impl PasteWorkerHandle {
+    fn is_alive(&self) -> bool {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .alive
+    }
+}
+
+fn start_paste_worker() -> Result<PasteWorkerHandle, String> {
+    let queue = Arc::new(Mutex::new(PasteQueue {
+        alive: true,
+        jobs: VecDeque::new(),
+    }));
+    let wake = Arc::new(WakeEvent::new()?);
+    let (ready_tx, ready_rx) = sync_channel(1);
+    let worker_queue = Arc::clone(&queue);
+    let worker_wake = Arc::clone(&wake);
+    std::thread::Builder::new()
+        .name("clipboard-paste".into())
+        .spawn(move || run_paste_worker(worker_queue, worker_wake, ready_tx))
+        .map_err(|error| format!("创建粘贴线程失败：{error}"))?;
+    let window = ready_rx
+        .recv()
+        .map_err(|_| "粘贴线程初始化中断".to_string())??;
+    #[cfg(not(test))]
+    let _ = window;
+    Ok(PasteWorkerHandle {
+        queue,
+        wake,
+        #[cfg(test)]
+        window,
+    })
+}
+
+fn get_or_start_paste_worker() -> Result<PasteWorkerHandle, String> {
+    static WORKER: Mutex<Option<PasteWorkerHandle>> = Mutex::new(None);
+    let mut guard = WORKER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(worker) = guard.as_ref().filter(|worker| worker.is_alive()) {
+        return Ok(worker.clone());
+    }
+    let worker = start_paste_worker()?;
+    *guard = Some(worker.clone());
+    Ok(worker)
+}
+
 /// 传入校验时，调用方持有任务和目标，直到还原剪贴板。未读时调用方自己保留结果。
 pub(crate) fn paste_text_checked(text: &str, verify: Option<&dyn Fn() -> Check>) -> Check {
     if text.contains('\0') {
         return Err("待粘贴文本包含空字符".into());
     }
-    static WORKER: std::sync::OnceLock<Result<std::sync::mpsc::Sender<PasteJob>, String>> =
-        std::sync::OnceLock::new();
-    let worker = WORKER
-        .get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<PasteJob>();
-            std::thread::Builder::new()
-                .name("clipboard-paste".into())
-                .spawn(move || run_paste_worker(rx))
-                .map(|_| tx)
-                .map_err(|error| format!("创建粘贴线程失败：{error}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)?;
+    let worker = get_or_start_paste_worker()?;
     let (reply, steps) = channel();
-    worker
-        .send(PasteJob { text: text.to_string(), checked: verify.is_some(), reply })
-        .map_err(|_| "粘贴线程已退出".to_string())?;
+    {
+        let mut q = worker
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !q.alive {
+            return Err("粘贴线程已退出".into());
+        }
+        q.jobs.push_back(PasteJob {
+            text: text.to_string(),
+            checked: verify.is_some(),
+            reply,
+        });
+    }
+    worker.wake.signal()?;
     loop {
         match steps.recv().map_err(|_| "粘贴线程已退出")? {
             PasteStep::Verify(reply) => {
@@ -625,47 +775,85 @@ pub(crate) fn paste_text_checked(text: &str, verify: Option<&dyn Fn() -> Check>)
     }
 }
 
-fn run_paste_worker(jobs: std::sync::mpsc::Receiver<PasteJob>) {
-    let mut window = create_paste_window();
-    for job in jobs {
-        if window.is_err() {
-            window = create_paste_window();
+fn run_paste_worker(
+    queue: Arc<Mutex<PasteQueue>>,
+    wake: Arc<WakeEvent>,
+    ready: SyncSender<Result<usize, String>>,
+) {
+    let _exit_guard = WorkerExitGuard {
+        queue: Arc::clone(&queue),
+    };
+    let window = match create_paste_window() {
+        Ok(window) => {
+            let _ = ready.send(Ok(window.0 as usize));
+            window
         }
-        let _restoring = CLIPBOARD_RESTORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // 每次粘贴各自初始化、还原后释放 OLE，不常驻单线程套间。
-        let ole = unsafe { OleInitialize(None) }
-            .map(|()| OleGuard)
-            .map_err(|error| format!("初始化 Windows OLE 剪贴板失败：{error}"));
-        let pasted = match (&ole, &window) {
-            (Ok(_), Ok(window)) => paste_once(*window, &job).map(|backup| (*window, backup)),
-            (Err(error), _) | (_, Err(error)) => Err(error.clone()),
-        };
-        let result = pasted.and_then(|(window, backup)| {
-            if !job.checked {
-                let _ = job.reply.send(PasteStep::Done(Ok(())));
-            }
-            finish_paste(window, backup, job.checked)
-        });
-        OFFERED.set(None);
-        if job.checked || result.is_err() {
-            let _ = job.reply.send(PasteStep::Done(result));
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let handles = [wake.0];
+    loop {
+        pump_pending_messages();
+        let job = queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .jobs
+            .pop_front();
+        if let Some(job) = job {
+            process_paste_job(window, job);
+            continue;
+        }
+        // 闲置等待新任务时必须同步泵消息，确保跨进程同步发往 SayItClipboardPaste 的
+        // WM_DESTROYCLIPBOARD / WM_RENDERFORMAT / 系统广播消息能即时返回，不造成其他软件 Ctrl+C 未响应。
+        unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
 }
 
+fn process_paste_job(window: HWND, job: PasteJob) {
+    let _restoring = CLIPBOARD_RESTORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // 每次粘贴各自初始化、还原后释放 OLE，不常驻单线程套间。
+    let ole = unsafe { OleInitialize(None) }
+        .map(|()| OleGuard)
+        .map_err(|error| format!("初始化 Windows OLE 剪贴板失败：{error}"));
+    let pasted = match &ole {
+        Ok(_) => paste_once(window, &job).map(|backup| (window, backup)),
+        Err(error) => Err(error.clone()),
+    };
+    let result = pasted.and_then(|(window, backup)| {
+        if !job.checked {
+            let _ = job.reply.send(PasteStep::Done(Ok(())));
+        }
+        finish_paste(window, backup, job.checked)
+    });
+    OFFERED.set(None);
+    if job.checked || result.is_err() {
+        let _ = job.reply.send(PasteStep::Done(result));
+    }
+}
+
 fn finish_paste(window: HWND, backup: ClipboardSnapshot, checked: bool) -> Check {
-    pump_messages_until(Instant::now() + PASTE_READ_TIMEOUT, offered_text_read);
+    pump_messages_until(Instant::now() + PASTE_READ_TIMEOUT, || {
+        offered_text_read() || offered_ownership_lost()
+    });
     let outcome = offered_render_outcome();
     match outcome {
         PasteRenderOutcome::ReadAfterKeys => {
-            pump_messages_until(Instant::now() + PASTE_SETTLE, || false);
+            if !offered_ownership_lost() {
+                pump_messages_until(Instant::now() + PASTE_SETTLE, offered_ownership_lost);
+            }
         }
         PasteRenderOutcome::PreRenderedBeforeKeys => {
-            crate::application::diagnostics::event(
-                "info",
-                "clipboard.pasteReadTimeout",
-                serde_json::json!({ "renderedBeforeKeys": true }),
-            );
+            if !offered_ownership_lost() {
+                crate::application::diagnostics::event(
+                    "info",
+                    "clipboard.pasteReadTimeout",
+                    serde_json::json!({ "renderedBeforeKeys": true }),
+                );
+            }
         }
         PasteRenderOutcome::NeverRendered if !checked => {
             // 全程没有任何进程读取过文字，说明粘贴确定未生效：若本窗口仍是剪贴板所有者，
@@ -810,22 +998,30 @@ fn press_paste_keys() -> Result<(), String> {
 /// 剪贴板上只登记文字格式，数据等读取时再交出；临时标记直接写入。
 fn offer_text(_clipboard: &ClipboardGuard, text: &str) -> Result<(), String> {
     let utf16 = text.encode_utf16().chain(std::iter::once(0)).collect();
-    OFFERED.set(Some(OfferedText {
-        utf16,
-        keys_sent: false,
-        rendered_before_keys: false,
-        rendered_after_keys: false,
-    }));
+    // 先清空旧 OFFERED 再调 EmptyClipboard：若上次异常后 SayItClipboardPaste 仍为剪贴板所有者，
+    // EmptyClipboard 会同线程同步触发 WM_DESTROYCLIPBOARD，先置 None 可防止误伤本次新任务的 ownership_lost。
+    OFFERED.set(None);
     unsafe {
         EmptyClipboard().map_err(|error| format!("清空 Windows 剪贴板失败：{error}"))?;
+        OFFERED.set(Some(OfferedText {
+            utf16,
+            keys_sent: false,
+            rendered_before_keys: false,
+            rendered_after_keys: false,
+            ownership_lost: false,
+        }));
         // 延迟渲染成功时返回空句柄，windows 库会把它当作失败，所以按错误码判断。
         SetLastError(WIN32_ERROR(0));
         if let Err(error) = SetClipboardData(CF_UNICODETEXT.0.into(), HANDLE::default()) {
             if error.code().is_err() {
+                OFFERED.set(None);
                 return Err(format!("写入 Windows 剪贴板失败：{error}"));
             }
         }
-        write_transient_markers()?;
+        if let Err(error) = write_transient_markers() {
+            OFFERED.set(None);
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -835,7 +1031,8 @@ fn restore_if_owned(backup: ClipboardSnapshot, window: HWND) -> Result<(), Strin
     if unsafe { GetClipboardOwner() }.ok() != Some(window) {
         return Ok(());
     }
-    let clipboard = ClipboardGuard::open(window)?;
+    // 还原的全部是实体副本（无延迟渲染），用空所有者打开再清空，顺便让 SayItClipboardPaste 退出剪贴板所有权。
+    let clipboard = ClipboardGuard::open(HWND::default())?;
     if unsafe { GetClipboardOwner() }.ok() != Some(window) {
         return Ok(());
     }
@@ -939,8 +1136,49 @@ mod tests {
     }
 
     #[test]
-    fn exclude_formats_strips_transient_markers_without_dropping_user_formats() {
-        let kept = exclude_formats(&[13, 49200, 15, 49201, 49202], &[49200, 49201, 49202]);
+    fn exclude_formats_strips_transient_markers_and_owner_bound_formats() {
+        let kept = exclude_formats(
+            &[
+                13,
+                49200,
+                15,
+                49201,
+                49202,
+                u32::from(CF_OWNERDISPLAY.0),
+                u32::from(CF_PRIVATEFIRST.0),
+                u32::from(CF_PRIVATELAST.0),
+            ],
+            &[49200, 49201, 49202],
+        );
         assert_eq!(kept, vec![13, 15]);
+    }
+
+    #[test]
+    fn idle_paste_worker_pumps_synchronous_window_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsHungAppWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_DESTROYCLIPBOARD, WM_NULL,
+        };
+
+        let worker = get_or_start_paste_worker().expect("start clipboard paste worker");
+        let hwnd = HWND(worker.window as *mut _);
+        for message in [WM_NULL, WM_DESTROYCLIPBOARD] {
+            let mut result = 0usize;
+            let delivered = unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    message,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    500,
+                    Some(&mut result),
+                )
+            };
+            assert_ne!(
+                delivered.0, 0,
+                "空闲粘贴线程必须即时响应同步消息 {message:#x}，否则会卡死外部软件的 EmptyClipboard"
+            );
+        }
+        assert!(!unsafe { IsHungAppWindow(hwnd).as_bool() });
     }
 }
