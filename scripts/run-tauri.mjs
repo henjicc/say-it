@@ -81,9 +81,12 @@ if (
       signLocalAppBundle(localAppPath);
     }
   }
+  const validateArgs = existsSync(localAppPath)
+    ? ["scripts/validate-macos-bundle.mjs", localAppPath]
+    : ["scripts/validate-macos-bundle.mjs"];
   const validation = spawnSync(
     process.execPath,
-    ["scripts/validate-macos-bundle.mjs"],
+    validateArgs,
     { stdio: "inherit", env },
   );
   if (validation.error) throw validation.error;
