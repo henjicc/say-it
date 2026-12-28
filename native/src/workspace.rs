@@ -1326,7 +1326,7 @@ fn unified_update_counts(s: Studio) -> (bool, usize, usize) {
 }
 
 const CORNER_CARD_WIDTH: f32 = 336.;
-const SYSTEM_ALERT_MODAL_WIDTH: f32 = 456.;
+const SYSTEM_ALERT_MODAL_WIDTH: f32 = 480.;
 const SHIELD_ALERT_ICON: &str =
     "M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3m0 6v4m0 4h.01";
 const ALERT_CIRCLE_ICON: &str =
@@ -1412,6 +1412,25 @@ fn select_corner_static_cards(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacPermKind {
+    Accessibility,
+    Microphone,
+    InputMonitoring,
+    ScreenRecording,
+}
+
+impl MacPermKind {
+    fn meta(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Accessibility => ("辅助功能", "用于全局快捷键与文字自动上屏"),
+            Self::Microphone => ("麦克风", "用于语音听写"),
+            Self::InputMonitoring => ("输入监控", "用于 Caps Lock 快捷键"),
+            Self::ScreenRecording => ("屏幕录制", "用于看屏识词与系统音频字幕"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AlertState {
     readonly_deferred: Signal<bool>,
@@ -1421,7 +1440,7 @@ struct AlertState {
     mac_mic_denied: Signal<bool>,
     mac_im_ok: Signal<bool>,
     mac_screen_ok: Signal<bool>,
-    mac_perm_busy: Signal<bool>,
+    mac_perm_busy: Signal<Option<MacPermKind>>,
     mac_action_error: Signal<String>,
     mac_needs_im: Memo<bool>,
     mac_needs_screen: Memo<bool>,
@@ -1453,7 +1472,7 @@ fn init_alert_state(s: Studio) -> AlertState {
     } else {
         crate::onboarding::mac_perm::screen_recording_granted()
     });
-    let mac_perm_busy = signal(false);
+    let mac_perm_busy = signal(None::<MacPermKind>);
     let mac_action_error = signal(String::new());
     let mac_needs_im = computed(move || {
         cfg!(target_os = "macos") && s.prefs.with(about::needs_macos_input_monitoring)
@@ -1656,20 +1675,6 @@ fn urgent_primary_button(label: &str, f: impl Fn() + 'static) -> View {
     )
 }
 
-fn urgent_primary_dynamic(
-    aria_label: &str,
-    label: impl Fn() -> &'static str + 'static,
-    f: impl Fn() + 'static,
-) -> View {
-    urgent_primary_face(action(aria_label, f)).child(
-        text(move || crate::i18n::t(label()).into_owned())
-            .font_family(FONT)
-            .text_size(px(13.))
-            .line_height(nsh_core::LineHeight::Multiple(1.45))
-            .font_weight(FontWeight::MEDIUM),
-    )
-}
-
 fn subtle_text_link(label: &str, f: impl Fn() + 'static) -> View {
     let t = theme();
     action(label, f)
@@ -1698,135 +1703,133 @@ fn open_data_dir(s: Studio) {
     }
 }
 
-fn missing_permission_row(name: &'static str, purpose: &'static str) -> View {
+fn missing_permission_row(s: Studio, alerts: AlertState, perm: MacPermKind) -> View {
     let t = theme();
+    let (name, purpose) = perm.meta();
     view()
         .flex_row()
         .items_center()
-        .gap(px(8.))
+        .justify_between()
+        .gap(px(10.))
         .px(px(10.))
         .py(px(7.))
         .rounded(px(6.))
         .bg(rgb(blend(t.overlay, t.err, 7)))
-        .child(view().size(px(6.)).rounded_full().flex_none().bg(rgb(t.err)))
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.))
                 .flex_row()
-                .flex_wrap()
                 .items_center()
-                .gap(px(6.))
-                .child(line(name, 12.5, t.fg).font_weight(FontWeight::MEDIUM))
-                .child(raw_line("·", 12., t.faint))
-                .child(line(purpose, 12., t.subtle)),
+                .gap(px(8.))
+                .child(view().size(px(6.)).rounded_full().flex_none().bg(rgb(t.err)))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(line(name, 12.5, t.fg).font_weight(FontWeight::MEDIUM))
+                        .child(raw_line("·", 12., t.faint))
+                        .child(line(purpose, 12., t.subtle)),
+                ),
+        )
+        .child(
+            secondary_face(
+                action("授权", move || {
+                    spawn_single_permission_grant(s, alerts, perm)
+                })
+                .h(px(26.))
+                .px(px(10.))
+                .flex_none(),
+            )
+            .disabled(move || alerts.mac_perm_busy.get().is_some())
+            .child(
+                text(move || {
+                    let label = if alerts.mac_perm_busy.get() == Some(perm) {
+                        "请求中…"
+                    } else {
+                        "授权"
+                    };
+                    crate::i18n::t(label).into_owned()
+                })
+                .font_family(FONT)
+                .text_size(px(12.))
+                .line_height(nsh_core::LineHeight::Multiple(1.4))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(t.fg)),
+            ),
         )
 }
 
-fn collect_upgrade_missing_perms(alerts: AlertState) -> Vec<(&'static str, &'static str)> {
+fn collect_upgrade_missing_perms(alerts: AlertState) -> Vec<MacPermKind> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
     let mut rows = Vec::new();
     if !alerts.mac_ax_ok.get() {
-        rows.push(("辅助功能", "用于全局快捷键与文字自动上屏"));
+        rows.push(MacPermKind::Accessibility);
     }
     if alerts.mac_mic_denied.get() {
-        rows.push(("麦克风", "用于语音听写"));
+        rows.push(MacPermKind::Microphone);
     }
     if alerts.mac_needs_im.get() && !alerts.mac_im_ok.get() {
-        rows.push(("输入监控", "用于 Caps Lock 快捷键"));
+        rows.push(MacPermKind::InputMonitoring);
     }
     if alerts.mac_needs_screen.get() && !alerts.mac_screen_ok.get() {
-        rows.push(("屏幕录制", "用于看屏识词与系统音频字幕"));
+        rows.push(MacPermKind::ScreenRecording);
     }
     rows
 }
 
-fn collect_core_missing_perms(alerts: AlertState) -> Vec<(&'static str, &'static str)> {
+fn collect_core_missing_perms(alerts: AlertState) -> Vec<MacPermKind> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
     let mut rows = Vec::new();
     if !alerts.mac_ax_ok.get() {
-        rows.push(("辅助功能", "用于全局快捷键与文字自动上屏"));
+        rows.push(MacPermKind::Accessibility);
     }
     if alerts.mac_mic_denied.get() {
-        rows.push(("麦克风", "用于语音听写"));
+        rows.push(MacPermKind::Microphone);
     }
     if alerts.mac_needs_im.get() && !alerts.mac_im_ok.get() {
-        rows.push(("输入监控", "用于 Caps Lock 快捷键"));
+        rows.push(MacPermKind::InputMonitoring);
     }
     rows
 }
 
-fn spawn_upgrade_reauthorize(s: Studio, alerts: AlertState) {
+/// 逐项请求单个 macOS 权限：只清理该权限自身失效的旧签名记录并打开对应系统设置页，避免一次性弹出多项系统窗口。
+fn spawn_single_permission_grant(s: Studio, alerts: AlertState, perm: MacPermKind) {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (s, alerts);
+        let _ = (s, alerts, perm);
     }
     #[cfg(target_os = "macos")]
     {
-        if alerts.mac_perm_busy.get_untracked() {
+        if alerts.mac_perm_busy.get_untracked().is_some() {
             return;
         }
         alerts.mac_action_error.set(String::new());
-        alerts.mac_perm_busy.set(true);
-        let mic_denied = alerts.mac_mic_denied.get_untracked();
-        let im_missing =
-            alerts.mac_needs_im.get_untracked() && !alerts.mac_im_ok.get_untracked();
-        let screen_missing =
-            alerts.mac_needs_screen.get_untracked() && !alerts.mac_screen_ok.get_untracked();
+        alerts.mac_perm_busy.set(Some(perm));
         spawn(async move {
-            let reset_res = nsh_core::element::blocking(
-                crate::macos_native::reset_all_stale_tcc_permissions,
-            )
-            .await
-            .map_err(|e| format!("重置权限失败：{e}"))
-            .and_then(|r| r);
-            let reset_err = match reset_res {
-                Ok(_) => None,
-                Err(err) => {
-                    crate::dlog!(
-                        "[macos-permission] reset_all_stale_tcc_permissions failed: {err}"
-                    );
-                    let _ = alerts.mac_action_error.try_set(err.clone());
-                    Some(err)
+            let step_res: Result<(), String> = match perm {
+                MacPermKind::Accessibility => {
+                    crate::onboarding::mac_perm::request_accessibility_result()
+                        .await
+                        .map(|_| ())
                 }
-            };
-            // 上方已批量尝试清理旧签名 TCC 记录，这里直接请求辅助功能避免二次 reset。
-            let step_res: Result<(), String> =
-                if !crate::onboarding::mac_perm::accessibility_granted() {
-                    match nsh_core::element::run_on_main_thread(|| {
-                        crate::macos_native::prepare_accessibility_permission(true).is_ok()
-                    })
-                    .await
-                    .map_err(|e| format!("请求辅助功能权限失败：{e}"))
-                    {
-                        Ok(ok) => {
-                            let _ = alerts.mac_ax_ok.try_set(ok);
-                            if !ok {
-                                let open_res =
-                                    crate::onboarding::mac_perm::open_privacy_settings_async(
-                                        "Privacy_Accessibility",
-                                    )
-                                    .await;
-                                if open_res.is_ok() {
-                                    crate::macos_native::show_permission_drag_helper(
-                                        crate::macos_native::MacPermissionHelperKind::Accessibility,
-                                    );
-                                }
-                                open_res
-                            } else {
-                                Ok(())
-                            }
-                        }
-                        Err(err) => Err(err),
-                    }
-                } else if mic_denied {
+                MacPermKind::Microphone => {
                     crate::onboarding::mac_perm::open_privacy_settings_async("Privacy_Microphone")
                         .await
-                } else if im_missing {
+                }
+                MacPermKind::InputMonitoring => {
+                    let _ = nsh_core::element::blocking(|| {
+                        crate::macos_native::reset_stale_tcc_permission("ListenEvent")
+                    })
+                    .await;
                     let _ = nsh_core::element::run_on_main_thread(|| {
                         crate::macos_native::request_input_monitoring();
                     })
@@ -1841,7 +1844,12 @@ fn spawn_upgrade_reauthorize(s: Studio, alerts: AlertState) {
                         );
                     }
                     open_res
-                } else if screen_missing {
+                }
+                MacPermKind::ScreenRecording => {
+                    let _ = nsh_core::element::blocking(|| {
+                        crate::macos_native::reset_stale_tcc_permission("ScreenCapture")
+                    })
+                    .await;
                     let _ = nsh_core::element::run_on_main_thread(|| {
                         crate::macos_native::request_screen_capture();
                     })
@@ -1856,9 +1864,8 @@ fn spawn_upgrade_reauthorize(s: Studio, alerts: AlertState) {
                         );
                     }
                     open_res
-                } else {
-                    Ok(())
-                };
+                }
+            };
             let now_ax = crate::onboarding::mac_perm::accessibility_granted();
             let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
             let now_screen = crate::onboarding::mac_perm::screen_recording_granted();
@@ -1876,89 +1883,8 @@ fn spawn_upgrade_reauthorize(s: Studio, alerts: AlertState) {
             }
             if let Err(err) = step_res {
                 let _ = alerts.mac_action_error.try_set(err);
-            } else if let Some(err) = reset_err {
-                let _ = alerts.mac_action_error.try_set(err);
             }
-            let _ = alerts.mac_perm_busy.try_set(false);
-        });
-    }
-}
-
-fn spawn_core_permission_grant(s: Studio, alerts: AlertState) {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (s, alerts);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if alerts.mac_perm_busy.get_untracked() {
-            return;
-        }
-        alerts.mac_action_error.set(String::new());
-        alerts.mac_perm_busy.set(true);
-        let ax_missing = !alerts.mac_ax_ok.get_untracked();
-        let mic_blocked = alerts.mac_mic_denied.get_untracked();
-        let im_missing =
-            alerts.mac_needs_im.get_untracked() && !alerts.mac_im_ok.get_untracked();
-        spawn(async move {
-            if ax_missing {
-                match crate::onboarding::mac_perm::request_accessibility_result().await {
-                    Ok(ok) => {
-                        let _ = alerts.mac_ax_ok.try_set(ok);
-                        if ok {
-                            crate::shortcuts::refresh_macos_after_permission();
-                            if let Some(n) = s.recheck.try_get() {
-                                let _ = s.recheck.try_set(n.wrapping_add(1));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let _ = alerts.mac_action_error.try_set(err);
-                    }
-                }
-            } else if mic_blocked {
-                if let Err(err) =
-                    crate::onboarding::mac_perm::open_privacy_settings_async("Privacy_Microphone")
-                        .await
-                {
-                    let _ = alerts.mac_action_error.try_set(err);
-                } else {
-                    let _ = alerts
-                        .mac_mic_denied
-                        .try_set(crate::onboarding::microphone_permission_denied());
-                    if let Some(n) = s.recheck.try_get() {
-                        let _ = s.recheck.try_set(n.wrapping_add(1));
-                    }
-                }
-            } else if im_missing {
-                let _ = nsh_core::element::blocking(|| {
-                    crate::macos_native::reset_stale_tcc_permission("ListenEvent")
-                })
-                .await;
-                let _ = nsh_core::element::run_on_main_thread(|| {
-                    crate::macos_native::request_input_monitoring();
-                })
-                .await;
-                if let Err(err) =
-                    crate::onboarding::mac_perm::open_privacy_settings_async("Privacy_ListenEvent")
-                        .await
-                {
-                    let _ = alerts.mac_action_error.try_set(err);
-                } else {
-                    crate::macos_native::show_permission_drag_helper(
-                        crate::macos_native::MacPermissionHelperKind::InputMonitoring,
-                    );
-                    let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
-                    let _ = alerts.mac_im_ok.try_set(now_im);
-                    if now_im {
-                        crate::shortcuts::refresh_macos_after_permission();
-                        if let Some(n) = s.recheck.try_get() {
-                            let _ = s.recheck.try_set(n.wrapping_add(1));
-                        }
-                    }
-                }
-            }
-            let _ = alerts.mac_perm_busy.try_set(false);
+            let _ = alerts.mac_perm_busy.try_set(None);
         });
     }
 }
@@ -2082,9 +2008,8 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                         .when(has_rows, |v| {
                             v.child(
                                 view().flex_col().gap(px(6.)).children(
-                                    rows.into_iter().map(|(name, purpose)| {
-                                        missing_permission_row(name, purpose)
-                                    }),
+                                    rows.into_iter()
+                                        .map(|perm| missing_permission_row(s, alerts, perm)),
                                 ),
                             )
                         })
@@ -2123,7 +2048,7 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                         .gap(px(6.))
                         .children(
                             rows.into_iter()
-                                .map(|(name, purpose)| missing_permission_row(name, purpose)),
+                                .map(|perm| missing_permission_row(s, alerts, perm)),
                         )
                         .when(!err.is_empty(), |v| {
                             v.child(
@@ -2181,21 +2106,6 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                         .gap(px(8.))
                         .when(has_stale, |v| {
                             v.child(focus_on_mount(secondary("稍后处理", close_alert).h(px(30.))))
-                                .child(
-                                    urgent_primary_dynamic(
-                                        "重新授权",
-                                        move || {
-                                            if alerts.mac_perm_busy.get() {
-                                                "请求中…"
-                                            } else {
-                                                "重新授权"
-                                            }
-                                        },
-                                        move || spawn_upgrade_reauthorize(s, alerts),
-                                    )
-                                    .disabled(move || alerts.mac_perm_busy.get())
-                                    .h(px(30.)),
-                                )
                         })
                         .when(!has_stale, |v| {
                             v.child(focus_on_mount(button("知道了", true, close_alert).h(px(30.))))
@@ -2210,22 +2120,7 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                 .py(px(12.))
                 .border_t_1()
                 .border_color(rgb(t.line))
-                .child(focus_on_mount(secondary("稍后处理", close_alert).h(px(30.))))
-                .child(
-                    urgent_primary_dynamic(
-                        "前往授权",
-                        move || {
-                            if alerts.mac_perm_busy.get() {
-                                "请求中…"
-                            } else {
-                                "前往授权"
-                            }
-                        },
-                        move || spawn_core_permission_grant(s, alerts),
-                    )
-                    .disabled(move || alerts.mac_perm_busy.get())
-                    .h(px(30.)),
-                ),
+                .child(focus_on_mount(secondary("稍后处理", close_alert).h(px(30.)))),
         };
 
         let prev_focus = capture_focus_origin();

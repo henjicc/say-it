@@ -6203,9 +6203,9 @@
     "由於原生版變更了程式簽名，macOS 需重新確認以下權限（後續更新不再需要）：",
     "Because the native edition uses a new code signature, macOS needs you to confirm these permissions once (future updates will keep them):"
   ],
-  "重新授权": [
-    "重新授權",
-    "Re-authorize"
+  "授权": [
+    "授權",
+    "Authorize"
   ],
   "用于全局快捷键与文字自动上屏": [
     "用於全域快捷鍵與文字自動輸入",
@@ -6234,10 +6234,6 @@
   "缺少核心权限，暂无法正常使用": [
     "缺少核心權限，暫無法正常使用",
     "Core permissions required"
-  ],
-  "前往授权": [
-    "前往授權",
-    "Grant Access"
   ],
   "权限已就绪": [
     "權限已就緒",
