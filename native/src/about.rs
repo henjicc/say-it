@@ -621,7 +621,7 @@ fn non_blocking_pending_message(title: &str) -> &'static str {
 }
 
 pub(crate) fn pending_summary(s: Studio) -> Option<PendingSummary> {
-    let _ = (s.foreground.get(), s.recheck.get());
+    let _ = (s.foreground.get(), lifecycle(), s.recheck.get());
     if s.preview || s.mic_status.get().is_none() || !s.can_save.get() {
         return None;
     }

@@ -4680,7 +4680,7 @@ pub fn show(s: Studio) -> AnyElement {
             mic_heard.set(false);
         });
         effect(move || {
-            let _ = s.foreground.get();
+            let _ = (s.foreground.get(), lifecycle(), s.recheck.get());
             let _ = mic_error.get();
             if step.get() == 1 {
                 mic_denied.set(microphone_permission_denied());

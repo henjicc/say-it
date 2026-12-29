@@ -610,6 +610,14 @@ enum {
     SayItContextOcrScreenCapturePermission = 1u << 1,
 };
 
+enum {
+    SayItPermissionHelperKindAccessibility = 1,
+    SayItPermissionHelperKindInputMonitoring = 2,
+    SayItPermissionHelperKindScreenRecording = 3,
+};
+
+static void SayItNotifyPermissionChanged(uint32_t kind);
+
 static bool SayItAccessibilityAccess(bool request) {
     __block bool trusted = false;
     SayItRunOnMainThread(^{
@@ -632,6 +640,7 @@ static bool SayItScreenCaptureAccess(bool request) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             if (!CGPreflightScreenCaptureAccess()) {
                 (void)CGRequestScreenCaptureAccess();
+                SayItNotifyPermissionChanged(SayItPermissionHelperKindScreenRecording);
             }
         });
     }
@@ -834,6 +843,7 @@ void sayit_macos_request_input_monitoring(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
             (void)IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
+            SayItNotifyPermissionChanged(SayItPermissionHelperKindInputMonitoring);
         }
     });
 }
@@ -854,6 +864,7 @@ bool sayit_macos_microphone_access(void) {
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
         allowed = granted;
         dispatch_semaphore_signal(answered);
+        SayItNotifyPermissionChanged(0);
     }];
     dispatch_semaphore_wait(answered, DISPATCH_TIME_FOREVER);
     return allowed;
@@ -4453,12 +4464,6 @@ void sayit_macos_system_audio_stop(void *handle) {
 //    用户可直接把卡片里的 .app 图标拖入列表（底层走原生 NSDraggingSource 文件 URL）。
 // ============================================================================
 
-enum {
-    SayItPermissionHelperKindAccessibility = 1,
-    SayItPermissionHelperKindInputMonitoring = 2,
-    SayItPermissionHelperKindScreenRecording = 3,
-};
-
 static NSString *SayItResolveAppBundlePath(void) {
     NSString *bundlePath = NSBundle.mainBundle.bundlePath;
     if (bundlePath.length > 0 && [bundlePath.lowercaseString hasSuffix:@".app"]) {
@@ -5157,6 +5162,18 @@ void sayit_macos_show_permission_helper(
                                                       grantedLabel:nsGranted];
         });
     }
+}
+
+static void SayItNotifyPermissionChanged(uint32_t kind) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SayItPermissionHelperController *controller = [SayItPermissionHelperController shared];
+        SayItPermissionGrantedCallback cb = controller.grantedCallback;
+        void *ctx = controller.grantedCallbackContext;
+        if (cb == NULL) return;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            cb(ctx, kind);
+        });
+    });
 }
 
 void sayit_macos_set_permission_granted_callback(

@@ -1708,7 +1708,11 @@ fn desktop_app() -> AnyElement {
         let apple_speech_tx = perm_tx.clone();
         let _ = PERM_TX.set(perm_tx);
         macos_native::set_permission_granted_callback(|kind| {
-            shortcuts::refresh_macos_after_permission();
+            if kind == macos_native::MacPermissionHelperKind::Accessibility as u32
+                || kind == macos_native::MacPermissionHelperKind::InputMonitoring as u32
+            {
+                shortcuts::refresh_macos_after_permission();
+            }
             if let Some(tx) = PERM_TX.get() {
                 let _ = tx.send(kind);
             }

@@ -1414,13 +1414,36 @@ fn select_corner_static_cards(
 
 use crate::onboarding::mac_perm::MacPermKind;
 
+fn is_mic_denied(perm: crate::onboarding::MicPermission) -> bool {
+    matches!(
+        perm,
+        crate::onboarding::MicPermission::Denied | crate::onboarding::MicPermission::Restricted
+    )
+}
+
+fn should_poll_macos_permissions(
+    suppressed: bool,
+    ax_ok: bool,
+    mic_perm: crate::onboarding::MicPermission,
+    needs_im: bool,
+    im_ok: bool,
+    needs_screen: bool,
+    screen_ok: bool,
+) -> bool {
+    !suppressed
+        && (!ax_ok
+            || mic_perm != crate::onboarding::MicPermission::Allowed
+            || (needs_im && !im_ok)
+            || (needs_screen && !screen_ok))
+}
+
 #[derive(Clone, Copy)]
 struct AlertState {
     readonly_deferred: Signal<bool>,
     blocking_perm_deferred: Signal<bool>,
     env_hint_dismissed: Signal<bool>,
     mac_ax_ok: Signal<bool>,
-    mac_mic_denied: Signal<bool>,
+    mac_mic_perm: Signal<crate::onboarding::MicPermission>,
     mac_im_ok: Signal<bool>,
     mac_screen_ok: Signal<bool>,
     mac_perm_busy: Signal<Option<MacPermKind>>,
@@ -1440,10 +1463,10 @@ fn init_alert_state(s: Studio) -> AlertState {
     } else {
         crate::onboarding::mac_perm::accessibility_granted()
     });
-    let mac_mic_denied = signal(if cfg!(target_os = "macos") && !s.preview {
-        crate::onboarding::microphone_permission_denied()
+    let mac_mic_perm = signal(if cfg!(target_os = "macos") && !s.preview {
+        crate::onboarding::microphone_permission_status()
     } else {
-        false
+        crate::onboarding::MicPermission::Allowed
     });
     let mac_im_ok = signal(if s.preview {
         true
@@ -1472,7 +1495,7 @@ fn init_alert_state(s: Studio) -> AlertState {
         cfg!(target_os = "macos")
             && !s.preview
             && (!mac_ax_ok.get()
-                || mac_mic_denied.get()
+                || is_mic_denied(mac_mic_perm.get())
                 || (mac_needs_im.get() && !mac_im_ok.get()))
     });
     let active_alert = computed(move || {
@@ -1490,35 +1513,44 @@ fn init_alert_state(s: Studio) -> AlertState {
     #[cfg(target_os = "macos")]
     if !s.preview {
         effect(move || {
-            let _ = s.foreground.get();
+            let _ = (s.foreground.get(), lifecycle(), s.recheck.get());
             let prev_ax = mac_ax_ok.get_untracked();
             let now_ax = crate::onboarding::mac_perm::accessibility_granted();
             let prev_im = mac_im_ok.get_untracked();
             let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
             let prev_screen = mac_screen_ok.get_untracked();
             let now_screen = crate::onboarding::mac_perm::screen_recording_granted();
-            let prev_mic_denied = mac_mic_denied.get_untracked();
-            let now_mic_denied = crate::onboarding::microphone_permission_denied();
+            let prev_mic_perm = mac_mic_perm.get_untracked();
+            let now_mic_perm = crate::onboarding::microphone_permission_status();
             let needs_im = mac_needs_im.get_untracked();
             let needs_screen = mac_needs_screen.get_untracked();
-            mac_ax_ok.set(now_ax);
-            mac_im_ok.set(now_im);
-            mac_screen_ok.set(now_screen);
-            mac_mic_denied.set(now_mic_denied);
+            if prev_ax != now_ax {
+                mac_ax_ok.set(now_ax);
+            }
+            if prev_im != now_im {
+                mac_im_ok.set(now_im);
+            }
+            if prev_screen != now_screen {
+                mac_screen_ok.set(now_screen);
+            }
+            if prev_mic_perm != now_mic_perm {
+                mac_mic_perm.set(now_mic_perm);
+            }
             if now_ax
-                && !now_mic_denied
+                && !is_mic_denied(now_mic_perm)
                 && (!needs_im || now_im)
                 && (!needs_screen || now_screen)
+                && !mac_action_error.with_untracked(String::is_empty)
             {
                 mac_action_error.set(String::new());
             }
             if (!prev_ax && now_ax) || (!prev_im && now_im) {
                 crate::shortcuts::refresh_macos_after_permission();
             }
-            if (!prev_ax && now_ax)
-                || (!prev_im && now_im)
-                || (!prev_screen && now_screen)
-                || (prev_mic_denied && !now_mic_denied)
+            if prev_ax != now_ax
+                || prev_im != now_im
+                || prev_screen != now_screen
+                || prev_mic_perm != now_mic_perm
             {
                 s.recheck.update(|n| *n = n.wrapping_add(1));
             }
@@ -1528,15 +1560,21 @@ fn init_alert_state(s: Studio) -> AlertState {
             poll_gen.with(|g| *g = g.wrapping_add(1));
         });
         effect(move || {
-            let suppressed = s.modal.get() == Some(crate::onboarding::DIALOG);
-            let needs_im = mac_needs_im.get();
-            let needs_screen =
-                active_alert.get() == Some(SystemAlertKind::UpgradeNotice) && mac_needs_screen.get();
-            let missing = !suppressed
-                && (!mac_ax_ok.get()
-                    || mac_mic_denied.get()
-                    || (needs_im && !mac_im_ok.get())
-                    || (needs_screen && !mac_screen_ok.get()));
+            let suppressed = s.modal.get() == Some(crate::onboarding::DIALOG)
+                || lifecycle() == nsh_core::platform::Lifecycle::Background;
+            let gesture_needs_im = s.prefs.with(|p| p.mouse_gesture.active())
+                && (!mac_ax_ok.get() || s.gesture_error.with(Option::is_some));
+            let needs_im = mac_needs_im.get() || gesture_needs_im;
+            let needs_screen = mac_needs_screen.get();
+            let missing = should_poll_macos_permissions(
+                suppressed,
+                mac_ax_ok.get(),
+                mac_mic_perm.get(),
+                needs_im,
+                mac_im_ok.get(),
+                needs_screen,
+                mac_screen_ok.get(),
+            );
             let epoch = poll_gen.with(|g| {
                 *g = g.wrapping_add(1);
                 *g
@@ -1544,7 +1582,7 @@ fn init_alert_state(s: Studio) -> AlertState {
             if missing {
                 spawn(async move {
                     while poll_gen.get() == epoch {
-                        timer(std::time::Duration::from_millis(1500)).await;
+                        timer(std::time::Duration::from_millis(1200)).await;
                         if poll_gen.get() != epoch {
                             break;
                         }
@@ -1554,19 +1592,29 @@ fn init_alert_state(s: Studio) -> AlertState {
                         let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
                         let prev_screen = mac_screen_ok.try_get().unwrap_or(false);
                         let now_screen = crate::onboarding::mac_perm::screen_recording_granted();
-                        let prev_mic_denied = mac_mic_denied.try_get().unwrap_or(false);
-                        let now_mic_denied = crate::onboarding::microphone_permission_denied();
-                        let _ = mac_ax_ok.try_set(now_ax);
-                        let _ = mac_im_ok.try_set(now_im);
-                        let _ = mac_screen_ok.try_set(now_screen);
-                        let _ = mac_mic_denied.try_set(now_mic_denied);
+                        let prev_mic_perm = mac_mic_perm
+                            .try_get()
+                            .unwrap_or(crate::onboarding::MicPermission::Allowed);
+                        let now_mic_perm = crate::onboarding::microphone_permission_status();
+                        if prev_ax != now_ax {
+                            let _ = mac_ax_ok.try_set(now_ax);
+                        }
+                        if prev_im != now_im {
+                            let _ = mac_im_ok.try_set(now_im);
+                        }
+                        if prev_screen != now_screen {
+                            let _ = mac_screen_ok.try_set(now_screen);
+                        }
+                        if prev_mic_perm != now_mic_perm {
+                            let _ = mac_mic_perm.try_set(now_mic_perm);
+                        }
                         if (!prev_ax && now_ax) || (!prev_im && now_im) {
                             crate::shortcuts::refresh_macos_after_permission();
                         }
-                        if (!prev_ax && now_ax)
-                            || (!prev_im && now_im)
-                            || (!prev_screen && now_screen)
-                            || (prev_mic_denied && !now_mic_denied)
+                        if prev_ax != now_ax
+                            || prev_im != now_im
+                            || prev_screen != now_screen
+                            || prev_mic_perm != now_mic_perm
                         {
                             if let Some(n) = s.recheck.try_get() {
                                 let _ = s.recheck.try_set(n.wrapping_add(1));
@@ -1578,13 +1626,13 @@ fn init_alert_state(s: Studio) -> AlertState {
         });
         let prev_perm = stored((
             mac_ax_ok.get_untracked(),
-            mac_mic_denied.get_untracked(),
+            is_mic_denied(mac_mic_perm.get_untracked()),
             mac_im_ok.get_untracked(),
             mac_blocking_missing.get_untracked(),
         ));
         effect(move || {
             let ax = mac_ax_ok.get();
-            let mic_denied = mac_mic_denied.get();
+            let mic_denied = is_mic_denied(mac_mic_perm.get());
             let im = mac_im_ok.get();
             let blocking = mac_blocking_missing.get();
             let (p_ax, p_mic_denied, p_im, p_blocking) =
@@ -1612,7 +1660,7 @@ fn init_alert_state(s: Studio) -> AlertState {
         blocking_perm_deferred,
         env_hint_dismissed,
         mac_ax_ok,
-        mac_mic_denied,
+        mac_mic_perm,
         mac_im_ok,
         mac_screen_ok,
         mac_perm_busy,
@@ -1755,7 +1803,7 @@ fn collect_upgrade_missing_perms(alerts: AlertState) -> Vec<MacPermKind> {
     if !alerts.mac_ax_ok.get() {
         rows.push(MacPermKind::Accessibility);
     }
-    if alerts.mac_mic_denied.get() {
+    if is_mic_denied(alerts.mac_mic_perm.get()) {
         rows.push(MacPermKind::Microphone);
     }
     if alerts.mac_needs_im.get() && !alerts.mac_im_ok.get() {
@@ -1775,7 +1823,7 @@ fn collect_core_missing_perms(alerts: AlertState) -> Vec<MacPermKind> {
     if !alerts.mac_ax_ok.get() {
         rows.push(MacPermKind::Accessibility);
     }
-    if alerts.mac_mic_denied.get() {
+    if is_mic_denied(alerts.mac_mic_perm.get()) {
         rows.push(MacPermKind::Microphone);
     }
     if alerts.mac_needs_im.get() && !alerts.mac_im_ok.get() {
@@ -1806,8 +1854,8 @@ fn spawn_single_permission_grant(s: Studio, alerts: AlertState, perm: MacPermKin
             let _ = alerts.mac_im_ok.try_set(now_im);
             let _ = alerts.mac_screen_ok.try_set(now_screen);
             let _ = alerts
-                .mac_mic_denied
-                .try_set(crate::onboarding::microphone_permission_denied());
+                .mac_mic_perm
+                .try_set(crate::onboarding::microphone_permission_status());
             if now_ax || now_im {
                 crate::shortcuts::refresh_macos_after_permission();
             }
@@ -2652,7 +2700,11 @@ fn corner_static_cards(
 
     dynamic(move || {
         #[cfg(target_os = "macos")]
-        let _ = (alerts.mac_screen_ok.get(), alerts.mac_im_ok.get());
+        let _ = (
+            alerts.mac_screen_ok.get(),
+            alerts.mac_im_ok.get(),
+            alerts.mac_mic_perm.get(),
+        );
 
         let modal_open = s.modal.get().is_some();
         let system_alert_open = alerts.active_alert.get().is_some();
@@ -2765,7 +2817,7 @@ fn corner_static_cards(
             if !alerts.mac_ax_ok.get() {
                 missing_names.push(crate::i18n::t("辅助功能").into_owned());
             }
-            if alerts.mac_mic_denied.get() {
+            if is_mic_denied(alerts.mac_mic_perm.get()) {
                 missing_names.push(crate::i18n::t("麦克风").into_owned());
             }
             if alerts.mac_needs_im.get() && !alerts.mac_im_ok.get() {
@@ -4459,6 +4511,53 @@ mod tests {
             false, false, true, true, false, true, true, true, true, false
         )
         .any());
+    }
+
+    #[test]
+    fn macos_permission_polling_covers_undetermined_mic_and_non_blocking_perms_until_ready() {
+        use super::should_poll_macos_permissions;
+        use crate::onboarding::MicPermission;
+
+        // 麦克风尚未决定时必须纳入轮询，避免系统弹窗点击「允许」后右下角提醒卡死。
+        assert!(should_poll_macos_permissions(
+            false,
+            true,
+            MicPermission::NotDetermined,
+            false,
+            true,
+            false,
+            true,
+        ));
+        // 屏幕录制未授权且功能需要看屏时也必须纳入轮询。
+        assert!(should_poll_macos_permissions(
+            false,
+            true,
+            MicPermission::Allowed,
+            false,
+            true,
+            true,
+            false,
+        ));
+        // 全部所需权限就绪后立刻停表（零后台轮询）。
+        assert!(!should_poll_macos_permissions(
+            false,
+            true,
+            MicPermission::Allowed,
+            true,
+            true,
+            true,
+            true,
+        ));
+        // 引导窗口或应用退至后台时暂停轮询。
+        assert!(!should_poll_macos_permissions(
+            true,
+            false,
+            MicPermission::NotDetermined,
+            true,
+            false,
+            true,
+            false,
+        ));
     }
 }
 

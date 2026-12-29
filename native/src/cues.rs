@@ -209,7 +209,7 @@ fn input_meter(s: Studio, threshold: Option<Signal<f32>>) -> View {
     let mic_denied = signal(false);
     if !s.preview {
         effect(move || {
-            let _ = s.foreground.get();
+            let _ = (s.foreground.get(), lifecycle(), s.recheck.get());
             let _ = s.page.get();
             let _ = s.tab.get();
             mic_denied.set(crate::onboarding::microphone_permission_denied());

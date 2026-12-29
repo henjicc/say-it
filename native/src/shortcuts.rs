@@ -2681,8 +2681,7 @@ pub fn guide(s: Studio, pending_caps: Signal<bool>) -> View {
     });
     #[cfg(target_os = "macos")]
     effect(move || {
-        let _ = s.recheck.get();
-        let _ = s.foreground.get();
+        let _ = (s.recheck.get(), s.foreground.get(), lifecycle());
         if pending_caps.get() && crate::onboarding::mac_perm::input_monitoring_granted() {
             pending_caps.set(false);
             set_binding(s, 0, |b| {
@@ -2784,8 +2783,7 @@ pub fn guide(s: Studio, pending_caps: Signal<bool>) -> View {
         )
         .child(when(
             move || {
-                let _ = s.recheck.get();
-                let _ = s.foreground.get();
+                let _ = (s.recheck.get(), s.foreground.get(), lifecycle());
                 cfg!(target_os = "macos")
                     && (pending_caps.get() || is_capslock_shortcut(&selected.get()))
                     && !crate::onboarding::mac_perm::input_monitoring_granted()
