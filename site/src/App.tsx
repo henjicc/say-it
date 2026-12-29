@@ -116,7 +116,6 @@ export default function App() {
         messages={messages}
         locale={locale}
         tone={tone}
-        stars={stars}
         showDownload={heroGetGone && !endButtonsShown}
         onToggleLocale={toggleLocale}
         onToggleTone={toggleTone}
@@ -124,7 +123,7 @@ export default function App() {
 
       <main id="top">
         <div className="page">
-          <Hero key={locale} messages={messages} downloads={downloads} downloadsRef={heroGetRef} />
+          <Hero key={locale} messages={messages} downloads={downloads} downloadsRef={heroGetRef} stars={stars} />
 
           <section id="use">
             <h2>{messages.orb.title}</h2>

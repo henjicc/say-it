@@ -40,6 +40,9 @@ export interface SiteMessages {
     join: string;
     name: string;
     lead: string;
+    starNote: string;
+    biliName: string;
+    biliNote: string;
     scenes: readonly HeroScene[];
   };
   orb: { title: string; say: string; placeholder: string; chats: readonly { from: string; reply: string }[] };
@@ -124,6 +127,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       join: "、",
       name: "全能语音工作台",
       lead: "在任意软件里用语音输入和改写文字，还能翻译、看屏提问、做字幕、记会议。",
+      starNote: "去 GitHub 点个 Star 支持一下",
+      biliName: "哔哩哔哩",
+      biliNote: "求关注！求关注！",
       scenes: [
         {
           id: "type", name: "语音输入", word: "打字",
@@ -263,6 +269,9 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       join: ", ",
       name: "An all-in-one voice workspace",
       lead: "Type and edit by voice in any app. Translate, ask about your screen, make subtitles and record meetings too.",
+      starNote: "Star on GitHub to support us",
+      biliName: "Bilibili",
+      biliNote: "Follow on Bilibili!",
       scenes: [
         {
           id: "type", name: "Voice typing", word: "type",

@@ -1,11 +1,13 @@
 import { useMemo, useRef, type ReactNode, type RefObject } from "react";
 import { Captions, Languages, MessageCircleQuestionMark, Mic, NotebookPen, PencilLine } from "lucide-react";
 import { Headline } from "@site/components/Headline";
+import { BilibiliIcon, GitHubIcon, StarIcon } from "@site/components/Icons";
 import { SpokenText } from "@site/components/SpokenText";
 import { Typed } from "@site/components/Typed";
 import { VoiceWave } from "@site/components/VoiceWave";
 import { finalText, type HeroScene, type SiteMessages } from "@site/i18n/messages";
 import { useInView, useLoop } from "@site/lib/motion";
+import { REPO_LINKS } from "@site/lib/releases";
 
 const ICONS = {
   type: Mic,
@@ -38,12 +40,13 @@ function sceneDurations(scene: HeroScene): number[] {
   ];
 }
 
-export function Hero({ messages, downloads, downloadsRef }: {
+export function Hero({ messages, downloads, downloadsRef, stars }: {
   messages: SiteMessages;
   downloads: ReactNode;
   downloadsRef: RefObject<HTMLDivElement | null>;
+  stars: number | null;
 }) {
-  const { title, name, lead, scenes } = messages.hero;
+  const { title, name, lead, starNote, biliName, biliNote, scenes } = messages.hero;
   const ref = useRef<HTMLElement>(null);
   const inView = useInView(ref);
   const durations = useMemo(() => scenes.flatMap(sceneDurations), [scenes]);
@@ -59,6 +62,28 @@ export function Hero({ messages, downloads, downloadsRef }: {
       <p className="lead">{lead}</p>
       <div className="hero-get">
         <div className="row" ref={downloadsRef}>{downloads}</div>
+        <div className="hero-social">
+          <a className="hero-link" href={REPO_LINKS.github} target="_blank" rel="noreferrer">
+            <span className="hero-link-icon"><GitHubIcon className="" /></span>
+            <span className="hero-link-copy">
+              <b>
+                <span>GitHub</span>
+                <em className="is-star">
+                  <StarIcon className="" />
+                  {stars === null ? "Star" : stars.toLocaleString("en-US")}
+                </em>
+              </b>
+              <small>{starNote}</small>
+            </span>
+          </a>
+          <a className="hero-link" href={REPO_LINKS.bilibili} target="_blank" rel="noreferrer">
+            <span className="hero-link-icon is-bili"><BilibiliIcon className="" /></span>
+            <span className="hero-link-copy">
+              <b><span>{biliName}</span></b>
+              <small>{biliNote}</small>
+            </span>
+          </a>
+        </div>
         <VoiceWave speaking={phase === "talk"} toward="left" />
       </div>
 
