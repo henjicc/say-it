@@ -544,13 +544,14 @@ pub fn controls(s: Studio, pro: bool) -> View {
                         )
                         .child(
                             secondary("打开系统设置", move || {
-                                if open_input {
-                                    crate::onboarding::mac_perm::open_input_monitoring_settings();
+                                use crate::onboarding::mac_perm::{
+                                    MacPermKind, spawn_grant_permission,
+                                };
+                                spawn_grant_permission(if open_input {
+                                    MacPermKind::InputMonitoring
                                 } else {
-                                    spawn(async move {
-                                        let _ = crate::onboarding::mac_perm::request_accessibility_async().await;
-                                    });
-                                }
+                                    MacPermKind::Accessibility
+                                });
                             })
                             .h(px(26.))
                             .px(px(10.))

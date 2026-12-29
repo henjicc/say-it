@@ -1412,24 +1412,7 @@ fn select_corner_static_cards(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MacPermKind {
-    Accessibility,
-    Microphone,
-    InputMonitoring,
-    ScreenRecording,
-}
-
-impl MacPermKind {
-    fn meta(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Accessibility => ("辅助功能", "用于全局快捷键与文字自动上屏"),
-            Self::Microphone => ("麦克风", "用于语音听写"),
-            Self::InputMonitoring => ("输入监控", "用于 Caps Lock 快捷键"),
-            Self::ScreenRecording => ("屏幕录制", "用于看屏识词与系统音频字幕"),
-        }
-    }
-}
+use crate::onboarding::mac_perm::MacPermKind;
 
 #[derive(Clone, Copy)]
 struct AlertState {
@@ -1801,7 +1784,7 @@ fn collect_core_missing_perms(alerts: AlertState) -> Vec<MacPermKind> {
     rows
 }
 
-/// 逐项请求单个 macOS 权限：只清理该权限自身失效的旧签名记录并打开对应系统设置页，避免一次性弹出多项系统窗口。
+/// 逐项请求单个 macOS 权限：复用统一的单项授权入口，只打开当前权限对应的系统设置页与拖拽小窗。
 fn spawn_single_permission_grant(s: Studio, alerts: AlertState, perm: MacPermKind) {
     #[cfg(not(target_os = "macos"))]
     {
@@ -1815,57 +1798,7 @@ fn spawn_single_permission_grant(s: Studio, alerts: AlertState, perm: MacPermKin
         alerts.mac_action_error.set(String::new());
         alerts.mac_perm_busy.set(Some(perm));
         spawn(async move {
-            let step_res: Result<(), String> = match perm {
-                MacPermKind::Accessibility => {
-                    crate::onboarding::mac_perm::request_accessibility_result()
-                        .await
-                        .map(|_| ())
-                }
-                MacPermKind::Microphone => {
-                    crate::onboarding::mac_perm::open_privacy_settings_async("Privacy_Microphone")
-                        .await
-                }
-                MacPermKind::InputMonitoring => {
-                    let _ = nsh_core::element::blocking(|| {
-                        crate::macos_native::reset_stale_tcc_permission("ListenEvent")
-                    })
-                    .await;
-                    let _ = nsh_core::element::run_on_main_thread(|| {
-                        crate::macos_native::request_input_monitoring();
-                    })
-                    .await;
-                    let open_res = crate::onboarding::mac_perm::open_privacy_settings_async(
-                        "Privacy_ListenEvent",
-                    )
-                    .await;
-                    if open_res.is_ok() {
-                        crate::macos_native::show_permission_drag_helper(
-                            crate::macos_native::MacPermissionHelperKind::InputMonitoring,
-                        );
-                    }
-                    open_res
-                }
-                MacPermKind::ScreenRecording => {
-                    let _ = nsh_core::element::blocking(|| {
-                        crate::macos_native::reset_stale_tcc_permission("ScreenCapture")
-                    })
-                    .await;
-                    let _ = nsh_core::element::run_on_main_thread(|| {
-                        crate::macos_native::request_screen_capture();
-                    })
-                    .await;
-                    let open_res = crate::onboarding::mac_perm::open_privacy_settings_async(
-                        "Privacy_ScreenCapture",
-                    )
-                    .await;
-                    if open_res.is_ok() {
-                        crate::macos_native::show_permission_drag_helper(
-                            crate::macos_native::MacPermissionHelperKind::ScreenRecording,
-                        );
-                    }
-                    open_res
-                }
-            };
+            let step_res = crate::onboarding::mac_perm::grant_permission(perm).await;
             let now_ax = crate::onboarding::mac_perm::accessibility_granted();
             let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
             let now_screen = crate::onboarding::mac_perm::screen_recording_granted();

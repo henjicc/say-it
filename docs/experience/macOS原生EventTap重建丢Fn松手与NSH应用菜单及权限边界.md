@@ -17,4 +17,8 @@
 ## 3. macOS 权限真实边界与 Objective-C `objc_msgSend` 严格原型
 
 - **权限边界**：仅 `Caps Lock`（`IOHIDManager`）硬性依赖「输入监控（ListenEvent）」；`Fn`、鼠标侧键与媒体键走 `CGEventTapOptionDefault` 仅需「辅助功能」；鼠标手势走 `CGEventTapOptionListenOnly` 在「辅助功能」或「输入监控」任一授权下即可生效。UI 权限横幅与环境检查不得将已授辅助功能的手势/Fn/侧键误判为缺少输入监控。
+- **严禁后台偷弹与主线程同步请求权限**：
+  - 后台监听启动（`SayItKeyboardTap`、`refresh_tap`）只能调用 `IOHIDCheckAccess` 静默预检且在 `!input_monitoring_granted()` 时固定 `monitor_caps = false`，绝不能调用 `IOHIDRequestAccess`，否则刚授完辅助功能或启动时就会自动偷弹输入监控系统框。
+  - `CGRequestScreenCaptureAccess()` 与 `IOHIDRequestAccess()` 在未决态会阻塞调用线程等待系统询问框响应，必须放到 GCD 全局后台队列异步触发，不能在主线程同步执行，否则会卡死系统设置跳转与贴边拖拽小窗；同时 `SayItPermissionHelperController` 在收到 `NSApplicationDidBecomeActiveNotification` 时只要系统设置窗口仍在屏且权限未就绪就不得自动隐藏，避免关闭系统询问框焦点短暂回落误关小窗。
+  - 本机实测需重启生效的权限（如屏幕录制）时，若 `/Applications/<App>.app` 已装有同 `CFBundleIdentifier` 的旧版，系统设置「退出并重新打开」会经 LaunchServices 优先拉起 `/Applications/<App>.app`，实机验收前须同步更新该副本避免重启切回旧版。
 - **Clang 新版严格检查**：`SayItMacBridge.m` 调用 `objc_msgSend` 必须 `#import <objc/message.h>`，强转函数指针前先转 `(void *)objc_msgSend`，避免 Clang 21 报 `-Wimplicit-function-declaration` 编译错误与 `-Wcast-function-type-mismatch` 告警。

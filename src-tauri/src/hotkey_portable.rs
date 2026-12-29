@@ -1019,16 +1019,9 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
             has_mouse_side_binding,
             has_media_key_binding,
         );
-    // 缺少输入监控权限时若还需要监听 Fn、鼠标按键、媒体键或 Esc，先按实际可用能力启动 tap 并如实记录状态，
-    // 避免连带瘫痪 Fn 录制和 Esc 取消；授予输入监控权限后再次调用即可重建补上 Caps Lock。
-    let monitor_caps_lock = if want_caps_lock
-        && (monitor_fn_key || monitor_escape || monitor_mouse_side || monitor_media_key)
-        && !crate::macos_native::input_monitoring_granted()
-    {
-        false
-    } else {
-        want_caps_lock
-    };
+    // 未授予输入监控权限时一律不开启 Caps Lock 原始监听，既避免连带瘫痪 Fn 录制和 Esc 取消，
+    // 也杜绝后台刷新监听时越权触发输入监控；授予权限后再次调用即可重建补上 Caps Lock。
+    let monitor_caps_lock = want_caps_lock && crate::macos_native::input_monitoring_granted();
     let storage = KEYBOARD_TAP
         .get()
         .ok_or_else(|| "macOS 键盘事件过滤器尚未初始化".to_string())?;

@@ -877,14 +877,8 @@ fn refresh_tap() -> Result<Option<String>, String> {
     let monitor_media = capturing || has_kind(is_macos_media_key_vk);
     let caps_missing_permission =
         has_caps && !crate::macos_native::input_monitoring_granted();
-    let monitor_caps = if want_caps
-        && (monitor_fn || monitor_escape || monitor_mouse || monitor_media)
-        && !crate::macos_native::input_monitoring_granted()
-    {
-        false
-    } else {
-        want_caps
-    };
+    // 未授予输入监控权限时一律不开启 Caps Lock 原始监听，既保证 Fn/侧键/Esc 等继续可用，也杜绝后台自动拉起输入监控。
+    let monitor_caps = want_caps && crate::macos_native::input_monitoring_granted();
 
     let mut slot = KEYBOARD_TAP.lock().unwrap_or_else(|e| e.into_inner());
     let desired = (

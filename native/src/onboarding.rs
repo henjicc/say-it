@@ -176,15 +176,44 @@ fn secret_editor(
 
 pub(crate) mod mac_perm {
     use nsh_core::prelude::spawn;
+    #[cfg(target_os = "macos")]
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    pub(crate) fn open_privacy_settings(pane: &'static str) {
-        let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
-        spawn(async move {
-            let _ = nsh_core::element::open_url(url).await;
-        });
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum MacPermKind {
+        Accessibility,
+        Microphone,
+        InputMonitoring,
+        ScreenRecording,
     }
 
-    pub(crate) async fn open_privacy_settings_async(pane: &'static str) -> Result<(), String> {
+    impl MacPermKind {
+        pub(crate) fn meta(self) -> (&'static str, &'static str) {
+            match self {
+                Self::Accessibility => ("辅助功能", "用于全局快捷键与文字自动上屏"),
+                Self::Microphone => ("麦克风", "用于语音听写"),
+                Self::InputMonitoring => ("输入监控", "用于 Caps Lock 快捷键"),
+                Self::ScreenRecording => ("屏幕录制", "用于看屏识词与系统音频字幕"),
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    static AX_STALE_RESET_DONE: AtomicBool = AtomicBool::new(false);
+    #[cfg(target_os = "macos")]
+    static IM_STALE_RESET_DONE: AtomicBool = AtomicBool::new(false);
+    #[cfg(target_os = "macos")]
+    static SCREEN_STALE_RESET_DONE: AtomicBool = AtomicBool::new(false);
+
+    /// 用户在「环境检查」显式执行过批量重置后，标记本进程内各单项无需二次 `tccutil reset`。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mark_all_stale_resets_done() {
+        AX_STALE_RESET_DONE.store(true, Ordering::Relaxed);
+        IM_STALE_RESET_DONE.store(true, Ordering::Relaxed);
+        SCREEN_STALE_RESET_DONE.store(true, Ordering::Relaxed);
+    }
+
+    async fn open_privacy_settings_async(pane: &'static str) -> Result<(), String> {
         let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
         if nsh_core::element::open_url(url).await {
             Ok(())
@@ -222,9 +251,6 @@ pub(crate) mod mac_perm {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
-        fn CGRequestScreenCaptureAccess() -> bool;
-        fn CGPreflightListenEventAccess() -> bool;
-        fn CGRequestListenEventAccess() -> bool;
     }
 
     #[cfg(target_os = "macos")]
@@ -235,88 +261,6 @@ pub(crate) mod mac_perm {
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn accessibility_granted() -> bool {
         true
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) async fn request_accessibility_async() -> bool {
-        let _ = nsh_core::element::blocking(
-            crate::macos_native::reset_stale_accessibility_tcc,
-        )
-        .await;
-        let ok = nsh_core::element::run_on_main_thread(|| unsafe {
-            let keys = [kAXTrustedCheckOptionPrompt];
-            let values = [kCFBooleanTrue];
-            let dict = CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                values.as_ptr(),
-                1,
-                &raw const kCFTypeDictionaryKeyCallBacks,
-                &raw const kCFTypeDictionaryValueCallBacks,
-            );
-            if dict.is_null() {
-                AXIsProcessTrusted()
-            } else {
-                let res = AXIsProcessTrustedWithOptions(dict);
-                CFRelease(dict);
-                res
-            }
-        })
-        .await
-        .unwrap_or_else(|_| accessibility_granted());
-        if !ok {
-            open_privacy_settings("Privacy_Accessibility");
-            crate::macos_native::show_permission_drag_helper(
-                crate::macos_native::MacPermissionHelperKind::Accessibility,
-            );
-        }
-        ok
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) async fn request_accessibility_result() -> Result<bool, String> {
-        let _ = nsh_core::element::blocking(
-            crate::macos_native::reset_stale_accessibility_tcc,
-        )
-        .await;
-        let ok = nsh_core::element::run_on_main_thread(|| unsafe {
-            let keys = [kAXTrustedCheckOptionPrompt];
-            let values = [kCFBooleanTrue];
-            let dict = CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                values.as_ptr(),
-                1,
-                &raw const kCFTypeDictionaryKeyCallBacks,
-                &raw const kCFTypeDictionaryValueCallBacks,
-            );
-            if dict.is_null() {
-                AXIsProcessTrusted()
-            } else {
-                let res = AXIsProcessTrustedWithOptions(dict);
-                CFRelease(dict);
-                res
-            }
-        })
-        .await
-        .map_err(|e| format!("请求辅助功能权限失败：{e}"))?;
-        if !ok {
-            open_privacy_settings_async("Privacy_Accessibility").await?;
-            crate::macos_native::show_permission_drag_helper(
-                crate::macos_native::MacPermissionHelperKind::Accessibility,
-            );
-        }
-        Ok(ok)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) async fn request_accessibility_async() -> bool {
-        true
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) async fn request_accessibility_result() -> Result<bool, String> {
-        Ok(true)
     }
 
     #[cfg(target_os = "macos")]
@@ -339,34 +283,123 @@ pub(crate) mod mac_perm {
         true
     }
 
-    pub(crate) fn open_screen_recording_settings() {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = nsh_core::element::run_on_main_thread(|| unsafe {
-                let _ = CGRequestScreenCaptureAccess();
-            });
-            crate::macos_native::show_permission_drag_helper(
-                crate::macos_native::MacPermissionHelperKind::ScreenRecording,
-            );
+    /// 统一的单项 macOS 权限授权入口：
+    /// - 每次只处理用户明确点击的那一项，绝不连带请求或重置其他权限；
+    /// - 每项在本进程内最多清理一次旧签名失效记录，避免重复点击反复清空列表；
+    /// - 支持拖入 `.app` 的三项（辅助功能 / 输入监控 / 屏幕录制）一律非阻塞打开对应系统设置页并贴边浮出拖拽小窗。
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn grant_permission(kind: MacPermKind) -> Result<bool, String> {
+        match kind {
+            MacPermKind::Accessibility => {
+                if accessibility_granted() {
+                    crate::macos_native::hide_permission_drag_helper();
+                    return Ok(true);
+                }
+                if !AX_STALE_RESET_DONE.swap(true, Ordering::Relaxed) {
+                    let _ = nsh_core::element::blocking(
+                        crate::macos_native::reset_stale_accessibility_tcc,
+                    )
+                    .await;
+                }
+                let ok = nsh_core::element::run_on_main_thread(|| unsafe {
+                    let keys = [kAXTrustedCheckOptionPrompt];
+                    let values = [kCFBooleanTrue];
+                    let dict = CFDictionaryCreate(
+                        std::ptr::null(),
+                        keys.as_ptr(),
+                        values.as_ptr(),
+                        1,
+                        &raw const kCFTypeDictionaryKeyCallBacks,
+                        &raw const kCFTypeDictionaryValueCallBacks,
+                    );
+                    if dict.is_null() {
+                        AXIsProcessTrusted()
+                    } else {
+                        let res = AXIsProcessTrustedWithOptions(dict);
+                        CFRelease(dict);
+                        res
+                    }
+                })
+                .await
+                .map_err(|e| format!("请求辅助功能权限失败：{e}"))?;
+                if !ok {
+                    crate::macos_native::show_permission_drag_helper(
+                        crate::macos_native::MacPermissionHelperKind::Accessibility,
+                    );
+                    open_privacy_settings_async("Privacy_Accessibility").await?;
+                }
+                Ok(ok)
+            }
+            MacPermKind::InputMonitoring => {
+                if input_monitoring_granted() {
+                    crate::macos_native::hide_permission_drag_helper();
+                    return Ok(true);
+                }
+                if !IM_STALE_RESET_DONE.swap(true, Ordering::Relaxed) {
+                    let _ = nsh_core::element::blocking(|| {
+                        crate::macos_native::reset_stale_tcc_permission("ListenEvent")
+                    })
+                    .await;
+                }
+                crate::macos_native::request_input_monitoring();
+                crate::macos_native::show_permission_drag_helper(
+                    crate::macos_native::MacPermissionHelperKind::InputMonitoring,
+                );
+                open_privacy_settings_async("Privacy_ListenEvent").await?;
+                Ok(input_monitoring_granted())
+            }
+            MacPermKind::ScreenRecording => {
+                if screen_recording_granted() {
+                    crate::macos_native::hide_permission_drag_helper();
+                    return Ok(true);
+                }
+                if !SCREEN_STALE_RESET_DONE.swap(true, Ordering::Relaxed) {
+                    let _ = nsh_core::element::blocking(|| {
+                        crate::macos_native::reset_stale_tcc_permission("ScreenCapture")
+                    })
+                    .await;
+                }
+                crate::macos_native::request_screen_capture();
+                crate::macos_native::show_permission_drag_helper(
+                    crate::macos_native::MacPermissionHelperKind::ScreenRecording,
+                );
+                open_privacy_settings_async("Privacy_ScreenCapture").await?;
+                Ok(screen_recording_granted())
+            }
+            MacPermKind::Microphone => match super::microphone_permission_status() {
+                super::MicPermission::Allowed => Ok(true),
+                super::MicPermission::NotDetermined => {
+                    // 未决态先调系统原生授权框，用户点「好」即可直接生效；否则再引导去系统设置。
+                    let allowed = nsh_core::element::blocking(|| {
+                        crate::macos_native::ensure_microphone_access().is_ok()
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !allowed && super::microphone_permission_denied() {
+                        open_privacy_settings_async("Privacy_Microphone").await?;
+                    }
+                    Ok(allowed)
+                }
+                super::MicPermission::Denied | super::MicPermission::Restricted => {
+                    open_privacy_settings_async("Privacy_Microphone").await?;
+                    Ok(false)
+                }
+            },
         }
-        open_privacy_settings("Privacy_ScreenCapture");
     }
 
-    pub(crate) fn open_input_monitoring_settings() {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = nsh_core::element::run_on_main_thread(|| {
-                let _ = crate::macos_native::request_input_monitoring();
-            });
-            crate::macos_native::show_permission_drag_helper(
-                crate::macos_native::MacPermissionHelperKind::InputMonitoring,
-            );
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) async fn grant_permission(kind: MacPermKind) -> Result<bool, String> {
+        if kind == MacPermKind::Microphone {
+            let _ = nsh_core::element::open_url("ms-settings:privacy-microphone").await;
         }
-        open_privacy_settings("Privacy_ListenEvent");
+        Ok(true)
     }
 
-    pub(crate) fn request_input_monitoring() {
-        open_input_monitoring_settings();
+    pub(crate) fn spawn_grant_permission(kind: MacPermKind) {
+        spawn(async move {
+            let _ = grant_permission(kind).await;
+        });
     }
 }
 
@@ -487,17 +520,6 @@ pub(crate) fn microphone_permission_denied() -> bool {
         microphone_permission_status(),
         MicPermission::Denied | MicPermission::Restricted
     )
-}
-
-fn open_mic_privacy_settings() {
-    let url = if cfg!(target_os = "macos") {
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-    } else {
-        "ms-settings:privacy-microphone"
-    };
-    spawn(async move {
-        let _ = nsh_core::element::open_url(url).await;
-    });
 }
 
 fn local_polish_vram_hint(rec: engine::residency::Recommendation) -> String {
@@ -1108,7 +1130,11 @@ impl Guide {
                                             )
                                             .child(link_button(
                                                 "打开系统设置",
-                                                open_mic_privacy_settings,
+                                                || {
+                                                    mac_perm::spawn_grant_permission(
+                                                        mac_perm::MacPermKind::Microphone,
+                                                    )
+                                                },
                                             ))
                                     } else if let Some(err) = self.mic_error.get() {
                                         view().child(
@@ -1316,7 +1342,11 @@ impl Guide {
                                             self.mac_perm_busy.set(true);
                                             self.step_error.set(String::new());
                                             spawn(async move {
-                                                match mac_perm::request_accessibility_result().await {
+                                                match mac_perm::grant_permission(
+                                                    mac_perm::MacPermKind::Accessibility,
+                                                )
+                                                .await
+                                                {
                                                     Ok(ok) => {
                                                         let _ = self.mac_ax_ok.try_set(ok);
                                                     }
@@ -2577,7 +2607,11 @@ impl Guide {
                                     "开启看屏识词需要「屏幕录制」权限",
                                     "用于在本地读取当前窗口文字以提升专有名词准确率；在系统设置允许后需重启说吧!生效，现在也可先继续。",
                                     "打开系统设置",
-                                    mac_perm::open_screen_recording_settings,
+                                    || {
+                                        mac_perm::spawn_grant_permission(
+                                            mac_perm::MacPermKind::ScreenRecording,
+                                        )
+                                    },
                                 )
                                 .mb(px(14.))
                             }))
@@ -3531,7 +3565,11 @@ impl Guide {
                         "看屏提问需要「屏幕录制」权限",
                         "用于在提问时截取当前窗口画面给模型；在系统设置允许后需重启说吧!生效，现在也可先启用完成。",
                         "打开系统设置",
-                        mac_perm::open_screen_recording_settings,
+                        || {
+                            mac_perm::spawn_grant_permission(
+                                mac_perm::MacPermKind::ScreenRecording,
+                            )
+                        },
                     )
                     .max_w(px(592.))
                     .w_full()

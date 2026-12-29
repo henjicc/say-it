@@ -435,14 +435,9 @@ pub fn trial_permission_dialog(s: Studio) -> View {
                             "系统已阻止访问麦克风，无法收音试说。请在系统隐私设置中允许说吧!访问麦克风。",
                             "打开系统设置",
                             || {
-                                let url = if cfg!(target_os = "macos") {
-                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-                                } else {
-                                    "ms-settings:privacy-microphone"
-                                };
-                                spawn(async move {
-                                    let _ = nsh_core::element::open_url(url).await;
-                                });
+                                crate::onboarding::mac_perm::spawn_grant_permission(
+                                    crate::onboarding::mac_perm::MacPermKind::Microphone,
+                                );
                             },
                         ))
                     })
@@ -453,9 +448,9 @@ pub fn trial_permission_dialog(s: Studio) -> View {
                             "用于在试说与日常听写时将识别结果自动输入到当前光标处。",
                             "授予权限",
                             || {
-                                spawn(async move {
-                                    let _ = crate::onboarding::mac_perm::request_accessibility_async().await;
-                                });
+                                crate::onboarding::mac_perm::spawn_grant_permission(
+                                    crate::onboarding::mac_perm::MacPermKind::Accessibility,
+                                );
                             },
                         ))
                     }),

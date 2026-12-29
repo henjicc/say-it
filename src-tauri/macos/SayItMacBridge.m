@@ -625,16 +625,17 @@ static bool SayItAccessibilityAccess(bool request) {
 }
 
 static bool SayItScreenCaptureAccess(bool request) {
-    __block bool granted = false;
-    SayItRunOnMainThread(^{
-        granted = CGPreflightScreenCaptureAccess();
-        if (request && !granted) {
-            (void)CGRequestScreenCaptureAccess();
-            // 用户可能需要在系统设置中手动确认，申请返回后仍要重新预检。
-            granted = CGPreflightScreenCaptureAccess();
-        }
-    });
-    return granted;
+    if (CGPreflightScreenCaptureAccess()) return true;
+    if (request) {
+        // CGRequestScreenCaptureAccess 在未决态会弹出系统授权框并同步等待响应，必须在后台队列异步触发，
+        // 避免阻塞主线程导致系统设置跳转与贴边拖拽小窗被挂起。
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (!CGPreflightScreenCaptureAccess()) {
+                (void)CGRequestScreenCaptureAccess();
+            }
+        });
+    }
+    return CGPreflightScreenCaptureAccess();
 }
 
 static uint32_t SayItContextOcrPermissionBits(bool request) {
@@ -825,8 +826,16 @@ bool sayit_macos_input_monitoring_granted(void) {
 }
 
 /// 申请一次输入监控：没申请过的进程不会出现在系统设置的列表里。
+/// IOHIDRequestAccess 在未决态会同步等待系统询问框，放到后台队列异步触发以避免阻塞主线程。
 void sayit_macos_request_input_monitoring(void) {
-    (void)IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
+    if (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted) {
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
+            (void)IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
+        }
+    });
 }
 
 /// 麦克风授权状态，取值同 AVAuthorizationStatus；只查询，不弹授权。
@@ -3867,10 +3876,11 @@ static void SayItKeyboardTapHealthTimerCallback(CFRunLoopTimerRef timer, void *i
 - (void)startOnThread {
     @autoreleasepool {
         if (self.monitorCapsLock) {
+            // 后台键盘监听只做静默预检，绝不在此处调用 IOHIDRequestAccess 偷弹系统授权框；
+            // 输入监控权限仅由用户在界面明确点击「授权」时触发。
             IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
-            if (access != kIOHIDAccessTypeGranted
-                && !IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)) {
-                self.startupError = @"快速响应 Caps Lock 需要“输入监控”权限；请在系统设置 → 隐私与安全性 → 输入监控中授权，随后重启说吧!";
+            if (access != kIOHIDAccessTypeGranted) {
+                self.startupError = @"快速响应 Caps Lock 需要“输入监控”权限；请在系统设置 → 隐私与安全性 → 输入监控中授权";
                 dispatch_semaphore_signal(self.ready);
                 return;
             }
@@ -4795,6 +4805,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 @property(nonatomic, assign) BOOL repositioning;
 @property(nonatomic, assign) BOOL grantedShown;
 @property(nonatomic, assign) BOOL sawSettingsWindow;
+@property(nonatomic, assign) NSUInteger missingSettingsTicks;
 @property(nonatomic, assign) CFAbsoluteTime shownAt;
 @property(nonatomic, assign) BOOL observersInstalled;
 @property(nonatomic, assign) SayItPermissionGrantedCallback grantedCallback;
@@ -5004,6 +5015,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     self.userMoved = NO;
     self.grantedShown = NO;
     self.sawSettingsWindow = NO;
+    self.missingSettingsTicks = 0;
     self.shownAt = CFAbsoluteTimeGetCurrent();
 
     self.titleLabel.stringValue = title ?: @"";
@@ -5050,11 +5062,17 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
             return;
         }
         if (!strongSelf.dragView.dragging) {
-            if (strongSelf.sawSettingsWindow && !SayItFindSystemSettingsFrame(NULL)) {
-                [strongSelf hide];
-                return;
+            if (SayItFindSystemSettingsFrame(NULL)) {
+                strongSelf.missingSettingsTicks = 0;
+                [strongSelf dockNextToSystemSettingsFallback:NO];
+            } else if (strongSelf.sawSettingsWindow) {
+                strongSelf.missingSettingsTicks += 1;
+                // 连续多次探测不到系统设置窗口才收起，避免系统设置切换子面板或动画过渡期单帧漏检误关小窗。
+                if (strongSelf.missingSettingsTicks >= 4) {
+                    [strongSelf hide];
+                    return;
+                }
             }
-            [strongSelf dockNextToSystemSettingsFallback:NO];
         }
     }];
 }
@@ -5084,8 +5102,12 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 - (void)handleAppDidBecomeActive:(NSNotification *)note {
     (void)note;
     if (!self.panel.isVisible || self.dragView.dragging) return;
-    // 刚点击按钮后系统设置切到前台前，主应用仍短暂处于激活态，留出切换缓冲。
-    if (CFAbsoluteTimeGetCurrent() - self.shownAt < 1.8) return;
+    // 刚点击按钮后系统设置切到前台或关闭系统询问框期间，主应用可能短暂重获焦点，留出缓冲。
+    if (CFAbsoluteTimeGetCurrent() - self.shownAt < 3.0) return;
+    // 只要系统设置窗口仍在屏幕上且当前权限尚未完成授权，切回主窗口或并排操作时不自动收起拖拽小窗。
+    if (!SayItPermissionKindGranted(self.kind) && SayItFindSystemSettingsFrame(NULL)) {
+        return;
+    }
     [self hide];
 }
 

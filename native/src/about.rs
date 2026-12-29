@@ -775,6 +775,7 @@ pub fn environment(s: Studio) -> View {
                                             let _ = resetting.try_set(false);
                                             match res {
                                                 Ok(reset_list) => {
+                                                    crate::onboarding::mac_perm::mark_all_stale_resets_done();
                                                     let msg = if reset_list.is_empty() {
                                                         "未检测到需要重置的失效权限记录，请点击下方「打开系统设置」授权。".to_owned()
                                                     } else {
@@ -866,16 +867,15 @@ pub fn environment(s: Studio) -> View {
                     )
                     .when_some(item.settings_url, |v, url| {
                         v.child(secondary("打开系统设置", move || {
+                            use crate::onboarding::mac_perm::{MacPermKind, spawn_grant_permission};
                             if url.ends_with("Privacy_Accessibility") {
-                                spawn(async move {
-                                    let _ =
-                                        crate::onboarding::mac_perm::request_accessibility_async()
-                                            .await;
-                                });
+                                spawn_grant_permission(MacPermKind::Accessibility);
                             } else if url.ends_with("Privacy_ScreenCapture") {
-                                crate::onboarding::mac_perm::open_screen_recording_settings();
+                                spawn_grant_permission(MacPermKind::ScreenRecording);
                             } else if url.ends_with("Privacy_ListenEvent") {
-                                crate::onboarding::mac_perm::open_input_monitoring_settings();
+                                spawn_grant_permission(MacPermKind::InputMonitoring);
+                            } else if url.ends_with("Privacy_Microphone") {
+                                spawn_grant_permission(MacPermKind::Microphone);
                             } else {
                                 spawn(async move {
                                     let _ = nsh_core::element::open_url(url).await;

@@ -2797,7 +2797,9 @@ pub fn guide(s: Studio, pending_caps: Signal<bool>) -> View {
                     "macOS 需要授予输入监控权限后才能监听 Caps Lock 键。授权后自动生效。",
                     "打开系统设置",
                     || {
-                        crate::onboarding::mac_perm::request_input_monitoring();
+                        crate::onboarding::mac_perm::spawn_grant_permission(
+                            crate::onboarding::mac_perm::MacPermKind::InputMonitoring,
+                        );
                     },
                 )
             },
