@@ -621,6 +621,10 @@ impl BuiltinSdkRuntime {
         self.runtime.dispatch_host_events()
     }
 
+    pub fn refresh_deadline(&self, timeout: Duration) -> Result<(), String> {
+        self.runtime.refresh_deadline(timeout)
+    }
+
     pub(crate) fn host_events_ready(&self) -> &tokio::sync::Notify {
         self.runtime.host_events_ready()
     }

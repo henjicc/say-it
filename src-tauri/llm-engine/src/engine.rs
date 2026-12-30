@@ -107,6 +107,199 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VramStatus {
+    pub(crate) local_used_mb: u64,
+    pub(crate) non_local_used_mb: u64,
+    pub(crate) demoted: bool,
+}
+
+/// 判定 Windows WDDM 是否已将本进程的专用显存分配降级换出（或加载期已大片溢入）系统共享内存：
+/// 1. 运行期换出：专用显存基线足够大、共享内存较加载基线明显增长且专用显存同步回落；
+/// 2. 加载期溢出：独立显存加载下共享内存绝对占用远超常规 staging buffer（>= 768 MB 且占本地显存 1/4 以上）。
+#[cfg(any(windows, test))]
+fn is_vram_demoted(
+    baseline_local_mb: u64,
+    baseline_non_local_mb: u64,
+    current_local_mb: u64,
+    current_non_local_mb: u64,
+) -> bool {
+    const MIN_BASELINE_LOCAL_MB: u64 = 512;
+    const DEMOTION_DELTA_MB: u64 = 256;
+    const LOAD_SPILL_NON_LOCAL_MB: u64 = 768;
+    if baseline_local_mb < MIN_BASELINE_LOCAL_MB {
+        return false;
+    }
+    let non_local_growth = current_non_local_mb.saturating_sub(baseline_non_local_mb);
+    let local_drop = baseline_local_mb.saturating_sub(current_local_mb);
+    let runtime_demoted =
+        non_local_growth >= DEMOTION_DELTA_MB && local_drop >= DEMOTION_DELTA_MB;
+    let load_spilled = current_non_local_mb >= LOAD_SPILL_NON_LOCAL_MB
+        && current_non_local_mb.saturating_mul(4) >= current_local_mb;
+    runtime_demoted || load_spilled
+}
+
+/// 计算可安全向 WDDM 申报的显存最小工作集保留量（字节）：
+/// 仅在剩余预算充裕（>= 1 GiB）且不超过系统允许上限时申请，避免与前台高负载程序争抢显存。
+#[cfg(any(windows, test))]
+fn compute_vram_reservation_bytes(
+    budget_bytes: u64,
+    current_usage_bytes: u64,
+    available_for_reservation_bytes: u64,
+) -> u64 {
+    const MIN_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+    if current_usage_bytes == 0 || available_for_reservation_bytes == 0 {
+        return 0;
+    }
+    if budget_bytes.saturating_sub(current_usage_bytes) < MIN_HEADROOM_BYTES {
+        return 0;
+    }
+    current_usage_bytes.min(available_for_reservation_bytes)
+}
+
+#[cfg(windows)]
+struct DxgiVramMonitor {
+    adapter: windows::Win32::Graphics::Dxgi::IDXGIAdapter3,
+    baseline_local_mb: u64,
+    baseline_non_local_mb: u64,
+    reserved_mb: u64,
+}
+
+#[cfg(windows)]
+impl DxgiVramMonitor {
+    fn attach(gpu_device_hint: Option<&str>) -> Option<Self> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+            DXGI_QUERY_VIDEO_MEMORY_INFO,
+        };
+
+        const MIN_DISCRETE_VRAM_BYTES: u64 = 2048 * 1024 * 1024;
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+        let hint_lower = gpu_device_hint
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut matched: Option<(u64, IDXGIAdapter3)> = None;
+        let mut largest: Option<(u64, IDXGIAdapter3)> = None;
+        for index in 0.. {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            let software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+            let dedicated = desc.DedicatedVideoMemory as u64;
+            if software || dedicated < MIN_DISCRETE_VRAM_BYTES {
+                continue;
+            }
+            let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() else {
+                continue;
+            };
+            let name = String::from_utf16_lossy(&desc.Description)
+                .trim_end_matches(char::from(0))
+                .trim()
+                .to_ascii_lowercase();
+            if hint_lower
+                .as_deref()
+                .is_some_and(|hint| name.contains(hint) || hint.contains(&name))
+                && matched.as_ref().is_none_or(|(prev, _)| dedicated > *prev)
+            {
+                matched = Some((dedicated, adapter3.clone()));
+            }
+            if largest.as_ref().is_none_or(|(prev, _)| dedicated > *prev) {
+                largest = Some((dedicated, adapter3));
+            }
+        }
+        let (_, adapter) = matched.or(largest)?;
+        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe {
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
+                .ok()?;
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local)
+                .ok()?;
+        }
+        let reserve_bytes = compute_vram_reservation_bytes(
+            local.Budget,
+            local.CurrentUsage,
+            local.AvailableForReservation,
+        );
+        let reserved_mb = if reserve_bytes > 0
+            && unsafe {
+                adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, reserve_bytes)
+            }
+            .is_ok()
+        {
+            reserve_bytes / (1024 * 1024)
+        } else {
+            0
+        };
+        Some(Self {
+            adapter,
+            baseline_local_mb: local.CurrentUsage / (1024 * 1024),
+            baseline_non_local_mb: non_local.CurrentUsage / (1024 * 1024),
+            reserved_mb,
+        })
+    }
+
+    fn query(&self) -> VramStatus {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+            DXGI_QUERY_VIDEO_MEMORY_INFO,
+        };
+        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let ok = unsafe {
+            self.adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
+                .is_ok()
+                && self
+                    .adapter
+                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local)
+                    .is_ok()
+        };
+        if !ok {
+            return VramStatus {
+                local_used_mb: self.baseline_local_mb,
+                non_local_used_mb: self.baseline_non_local_mb,
+                demoted: false,
+            };
+        }
+        let local_used_mb = local.CurrentUsage / (1024 * 1024);
+        let non_local_used_mb = non_local.CurrentUsage / (1024 * 1024);
+        let demoted = is_vram_demoted(
+            self.baseline_local_mb,
+            self.baseline_non_local_mb,
+            local_used_mb,
+            non_local_used_mb,
+        );
+        VramStatus {
+            local_used_mb,
+            non_local_used_mb,
+            demoted,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DxgiVramMonitor {
+    fn drop(&mut self) {
+        if self.reserved_mb > 0 {
+            use windows::Win32::Graphics::Dxgi::DXGI_MEMORY_SEGMENT_GROUP_LOCAL;
+            unsafe {
+                let _ = self
+                    .adapter
+                    .SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, 0);
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RunOutcome {
@@ -120,6 +313,9 @@ pub(crate) struct RunOutcome {
     pub(crate) forward_passes: usize,
     pub(crate) prompt_ms: f64,
     pub(crate) generate_ms: f64,
+    pub(crate) gpu_local_used_mb: u64,
+    pub(crate) gpu_non_local_used_mb: u64,
+    pub(crate) vram_demoted: bool,
 }
 
 pub(crate) struct Engine {
@@ -143,6 +339,8 @@ pub(crate) struct Engine {
     ime_prefix_checkpoint: Option<NamedCheckpoint>,
     /// 加载各阶段的耗时（毫秒）：读权重并传到显卡、建推理上下文、预热。
     load_stages: [u64; 3],
+    #[cfg(windows)]
+    vram_monitor: Option<DxgiVramMonitor>,
 }
 
 /// 某段提示词算完时的模型状态，存在内存里。
@@ -359,6 +557,27 @@ impl Engine {
         self.load_stages
     }
 
+    pub(crate) fn vram_status(&self) -> VramStatus {
+        #[cfg(windows)]
+        {
+            if let Some(monitor) = self.vram_monitor.as_ref() {
+                return monitor.query();
+            }
+        }
+        VramStatus::default()
+    }
+
+    pub(crate) fn vram_reserved_mb(&self) -> u64 {
+        #[cfg(windows)]
+        {
+            return self.vram_monitor.as_ref().map_or(0, |m| m.reserved_mb);
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+
     pub(crate) fn load(request: &LoadRequest) -> Result<Self, String> {
         if !(128..=131_072).contains(&request.context_tokens) {
             return Err(format!(
@@ -436,6 +655,8 @@ impl Engine {
                 checkpoints: Default::default(),
                 ime_prefix_checkpoint: None,
                 load_stages: [model_ms, started.elapsed().as_millis() as u64 - model_ms, 0],
+                #[cfg(windows)]
+                vram_monitor: None,
             };
             let warm_started = Instant::now();
             engine.warm_up()?;
@@ -445,6 +666,10 @@ impl Engine {
                 engine.gpu_device = gpu_device;
                 engine.gpu_total_mb = gpu_total_mb;
                 engine.gpu_free_mb = gpu_free_mb;
+                #[cfg(windows)]
+                {
+                    engine.vram_monitor = DxgiVramMonitor::attach(engine.gpu_device.as_deref());
+                }
             }
             #[cfg(windows)]
             if on_gpu {
@@ -1164,6 +1389,10 @@ impl Engine {
         };
         outcome.output_tokens = output.len();
         outcome.generate_ms = generation_started.elapsed().as_secs_f64() * 1000.0;
+        let vram = self.vram_status();
+        outcome.gpu_local_used_mb = vram.local_used_mb;
+        outcome.gpu_non_local_used_mb = vram.non_local_used_mb;
+        outcome.vram_demoted = vram.demoted;
         Ok(outcome)
     }
 }
@@ -1251,5 +1480,35 @@ mod tests {
         // 无屏幕上下文时直接评估，不覆写检查点
         let plan3 = plan_score_prefix(Some(("win1", &[1, 2, 3])), None, &[9, 10], None);
         assert_eq!(plan3, ScorePrefixPlan::EvaluateWithoutCaching);
+    }
+
+    #[test]
+    fn vram_demotion_and_reservation_thresholds_behave_conservatively() {
+        // 正常波动不触发换出判定
+        assert!(!is_vram_demoted(3618, 178, 3550, 240));
+        // 实际 WDDM 降级：专用显存回落 ~1GB 且共享内存同步暴涨 ~1GB
+        assert!(is_vram_demoted(3618, 178, 2603, 1192));
+        // 仅有小幅共享内存增长但专用显存未掉（例如临时缓冲）不误判
+        assert!(!is_vram_demoted(3618, 178, 3600, 600));
+        // 加载期即已严重溢入共享内存（~1.1GB 在共享内存）也应被检出
+        assert!(is_vram_demoted(2600, 1100, 2600, 1100));
+        // 小显存/核显基线不触发
+        assert!(!is_vram_demoted(256, 64, 0, 512));
+
+        let gib = 1024 * 1024 * 1024u64;
+        // 预算充裕（24 GB 中只用 3.6 GB）：按当前占用与可保留上限取较小值
+        assert_eq!(
+            compute_vram_reservation_bytes(24 * gib, 4 * gib, 10 * gib),
+            4 * gib
+        );
+        assert_eq!(
+            compute_vram_reservation_bytes(24 * gib, 4 * gib, 3 * gib),
+            3 * gib
+        );
+        // 预算吃紧（剩余不足 1 GiB）：不强行保留显存
+        assert_eq!(
+            compute_vram_reservation_bytes(8 * gib, 7 * gib + 512 * 1024 * 1024, 4 * gib),
+            0
+        );
     }
 }

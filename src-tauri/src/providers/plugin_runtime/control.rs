@@ -55,5 +55,5 @@ impl Deadline {
 
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, not(sayit_sdk_host)))]
 mod performance_tests;

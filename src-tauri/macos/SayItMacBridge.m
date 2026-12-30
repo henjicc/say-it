@@ -20,8 +20,11 @@
 #import <dlfcn.h>
 #import <mach/mach.h>
 #import <math.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
+#import <stdatomic.h>
 #import <sys/sysctl.h>
+#import <unistd.h>
 
 @interface SayItNonactivatingFloatingPanel : NSPanel
 @end
@@ -312,6 +315,8 @@ bool sayit_macos_press_return(uint32_t processId, char **error) {
         SayItSetError(error, @"无法创建 macOS 回车键事件");
         return false;
     }
+    CGEventSetFlags(keyDown, 0);
+    CGEventSetFlags(keyUp, 0);
     // 点击非激活悬浮球时目标应用仍持有键盘焦点；定向投递可以避免事件被
     // WebView 的鼠标处理阶段或其他前台状态变化截获。
     CGEventPostToPid((pid_t)processId, keyDown);
@@ -319,6 +324,28 @@ bool sayit_macos_press_return(uint32_t processId, char **error) {
     CFRelease(keyDown);
     CFRelease(keyUp);
     CFRelease(source);
+    return true;
+}
+
+bool sayit_macos_wait_modifiers_released(uint32_t timeoutMs) {
+    const CGEventFlags mask =
+        kCGEventFlagMaskShift
+        | kCGEventFlagMaskControl
+        | kCGEventFlagMaskAlternate
+        | kCGEventFlagMaskCommand;
+    if ((CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & mask) == 0) {
+        return true;
+    }
+    if (timeoutMs == 0) {
+        return false;
+    }
+    const CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + (double)timeoutMs / 1000.0;
+    while ((CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & mask) != 0) {
+        if (CFAbsoluteTimeGetCurrent() >= deadline) {
+            return false;
+        }
+        [NSThread sleepForTimeInterval:0.01];
+    }
     return true;
 }
 
@@ -583,6 +610,14 @@ enum {
     SayItContextOcrScreenCapturePermission = 1u << 1,
 };
 
+enum {
+    SayItPermissionHelperKindAccessibility = 1,
+    SayItPermissionHelperKindInputMonitoring = 2,
+    SayItPermissionHelperKindScreenRecording = 3,
+};
+
+static void SayItNotifyPermissionChanged(uint32_t kind);
+
 static bool SayItAccessibilityAccess(bool request) {
     __block bool trusted = false;
     SayItRunOnMainThread(^{
@@ -598,16 +633,18 @@ static bool SayItAccessibilityAccess(bool request) {
 }
 
 static bool SayItScreenCaptureAccess(bool request) {
-    __block bool granted = false;
-    SayItRunOnMainThread(^{
-        granted = CGPreflightScreenCaptureAccess();
-        if (request && !granted) {
-            (void)CGRequestScreenCaptureAccess();
-            // 用户可能需要在系统设置中手动确认，申请返回后仍要重新预检。
-            granted = CGPreflightScreenCaptureAccess();
-        }
-    });
-    return granted;
+    if (CGPreflightScreenCaptureAccess()) return true;
+    if (request) {
+        // CGRequestScreenCaptureAccess 在未决态会弹出系统授权框并同步等待响应，必须在后台队列异步触发，
+        // 避免阻塞主线程导致系统设置跳转与贴边拖拽小窗被挂起。
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (!CGPreflightScreenCaptureAccess()) {
+                (void)CGRequestScreenCaptureAccess();
+                SayItNotifyPermissionChanged(SayItPermissionHelperKindScreenRecording);
+            }
+        });
+    }
+    return CGPreflightScreenCaptureAccess();
 }
 
 static uint32_t SayItContextOcrPermissionBits(bool request) {
@@ -798,8 +835,17 @@ bool sayit_macos_input_monitoring_granted(void) {
 }
 
 /// 申请一次输入监控：没申请过的进程不会出现在系统设置的列表里。
+/// IOHIDRequestAccess 在未决态会同步等待系统询问框，放到后台队列异步触发以避免阻塞主线程。
 void sayit_macos_request_input_monitoring(void) {
-    (void)IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
+    if (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted) {
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted) {
+            (void)IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
+            SayItNotifyPermissionChanged(SayItPermissionHelperKindInputMonitoring);
+        }
+    });
 }
 
 /// 麦克风授权状态，取值同 AVAuthorizationStatus；只查询，不弹授权。
@@ -818,6 +864,7 @@ bool sayit_macos_microphone_access(void) {
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
         allowed = granted;
         dispatch_semaphore_signal(answered);
+        SayItNotifyPermissionChanged(0);
     }];
     dispatch_semaphore_wait(answered, DISPATCH_TIME_FOREVER);
     return allowed;
@@ -1252,9 +1299,75 @@ bool sayit_macos_activate_application(uint32_t processId, char **error) {
     }
 }
 
+char *sayit_macos_top_external_window_json(char **error) {
+    @autoreleasepool {
+        CFArrayRef rawWindows = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        NSArray *windows = CFBridgingRelease(rawWindows);
+        pid_t ownPid = getpid();
+        for (NSDictionary *window in windows) {
+            NSNumber *ownerPid = window[(id)kCGWindowOwnerPID];
+            NSNumber *layer = window[(id)kCGWindowLayer];
+            NSNumber *alpha = window[(id)kCGWindowAlpha];
+            NSNumber *windowId = window[(id)kCGWindowNumber];
+            NSDictionary *boundsDict = window[(id)kCGWindowBounds];
+            if (ownerPid == nil || layer == nil || alpha == nil || windowId == nil) continue;
+            pid_t pid = (pid_t)ownerPid.intValue;
+            if (pid <= 0 || pid == ownPid) continue;
+            if (layer.intValue != 0 || alpha.doubleValue <= 0.0 || windowId.unsignedIntValue == 0) continue;
+            CGRect bounds = CGRectZero;
+            if (boundsDict == nil
+                || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+                continue;
+            }
+            if (!isfinite(bounds.size.width) || !isfinite(bounds.size.height)
+                || bounds.size.width < 16.0 || bounds.size.height < 16.0) {
+                continue;
+            }
+            NSRunningApplication *application =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (application == nil || application.activationPolicy != NSApplicationActivationPolicyRegular) {
+                continue;
+            }
+            NSString *processName = application.executableURL.lastPathComponent ?: application.localizedName ?: @"";
+            NSString *appName = application.localizedName ?: processName.stringByDeletingPathExtension;
+            NSString *title = window[(id)kCGWindowName];
+            return SayItCopyJSON(@{
+                @"windowId": windowId,
+                @"processId": @(pid),
+                @"processName": processName,
+                @"appName": appName,
+                @"bundleId": application.bundleIdentifier ?: [NSNull null],
+                @"windowTitle": title ?: [NSNull null],
+            }, error);
+        }
+        SayItSetError(error, @"未找到可见的外部常规窗口");
+        return NULL;
+    }
+}
+
 char *sayit_macos_window_json(uint32_t windowId, uint32_t processId, char **error) {
     @autoreleasepool {
-        NSRunningApplication *application = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)processId];
+        pid_t resolvedPid = (pid_t)processId;
+        if (resolvedPid <= 0 && windowId > 0) {
+            CFArrayRef raw = CGWindowListCopyWindowInfo(
+                kCGWindowListOptionIncludingWindow,
+                (CGWindowID)windowId
+            );
+            NSArray *windows = CFBridgingRelease(raw);
+            NSDictionary *info = windows.firstObject;
+            NSNumber *ownerPid = info[(id)kCGWindowOwnerPID];
+            if (ownerPid != nil && ownerPid.intValue > 0) {
+                resolvedPid = (pid_t)ownerPid.intValue;
+            }
+        }
+        if (resolvedPid <= 0) {
+            SayItSetError(error, @"目标 macOS 窗口已经关闭或不可见");
+            return NULL;
+        }
+        NSRunningApplication *application = [NSRunningApplication runningApplicationWithProcessIdentifier:resolvedPid];
         NSDictionary *window = SayItWindowInfoForApplication(application, (CGWindowID)windowId);
         if (window == nil) {
             SayItSetError(error, @"目标 macOS 窗口已经关闭或不可见");
@@ -2305,10 +2418,20 @@ static AXUIElementRef SayItAXCopyFocusedWindow(AXUIElementRef application) {
     return (AXUIElementRef)windowValue;
 }
 
+static NSDictionary *SayItRectDict(CGRect rect) {
+    return @{
+        @"x": @(rect.origin.x),
+        @"y": @(rect.origin.y),
+        @"width": @(rect.size.width),
+        @"height": @(rect.size.height),
+    };
+}
+
 static char *SayItAccessibilityContextJSON(
     uint32_t processId,
     uint32_t maxChars,
     bool includeVisibleText,
+    bool includeFocusMetadata,
     char **error
 ) {
     if (!AXIsProcessTrusted()) {
@@ -2329,6 +2452,8 @@ static char *SayItAccessibilityContextJSON(
     AXUIElementSetMessagingTimeout(application, 0.12f);
 
     bool enhancedEnabled = false;
+    bool focusedIsWindowFallback = false;
+    AXUIElementRef focusedWindow = NULL;
     CFTypeRef focusedValue = NULL;
     AXError focusedError = AXUIElementCopyAttributeValue(
         application,
@@ -2353,10 +2478,17 @@ static char *SayItAccessibilityContextJSON(
             CFRelease(focusedValue);
             focusedValue = NULL;
         }
-        focusedValue = SayItAXCopyFocusedWindow(application);
-        focusedError = focusedValue != NULL ? kAXErrorSuccess : kAXErrorNoValue;
+        focusedWindow = SayItAXCopyFocusedWindow(application);
+        if (focusedWindow != NULL) {
+            focusedValue = CFRetain(focusedWindow);
+            focusedError = kAXErrorSuccess;
+            focusedIsWindowFallback = true;
+        } else {
+            focusedError = kAXErrorNoValue;
+        }
     }
     if (focusedError != kAXErrorSuccess || focusedValue == NULL) {
+        if (focusedWindow != NULL) CFRelease(focusedWindow);
         CFRelease(application);
         SayItSetError(error, @"当前软件没有可读取的焦点文本区域或窗口");
         return NULL;
@@ -2365,6 +2497,7 @@ static char *SayItAccessibilityContextJSON(
     AXUIElementRef focused = (AXUIElementRef)focusedValue;
     AXUIElementSetMessagingTimeout(focused, 0.10f);
     if (SayItAXElementOrAncestorIsSecure(focused, 2)) {
+        if (focusedWindow != NULL) CFRelease(focusedWindow);
         CFRelease(application);
         CFRelease(focusedValue);
         return SayItCopyJSON(@{ @"secure": @YES }, error);
@@ -2381,37 +2514,82 @@ static char *SayItAccessibilityContextJSON(
         selectedText = SayItAXSelectedTextWithAncestors(focused, deadline, &selectedElement);
     }
 
-    NSString *focusedRole = SayItAXStringAttribute(focused, kAXRoleAttribute);
+    NSString *focusedRole = nil;
     NSString *focusedText = nil;
-    if (!SayItAXRoleIsNonTextFocusedValue(focusedRole)) {
-        focusedText = SayItAXStringAttribute(focused, kAXValueAttribute);
-        if (focusedText.length > 0 && SayItStringLooksLikeUrl(focusedText)
-            && ![focusedRole isEqualToString:@"AXTextField"]
-            && ![focusedRole isEqualToString:@"AXTextArea"]
-            && ![focusedRole isEqualToString:@"AXComboBox"]) {
-            focusedText = nil;
+    if (CFAbsoluteTimeGetCurrent() < deadline) {
+        focusedRole = SayItAXStringAttribute(focused, kAXRoleAttribute);
+        if (!SayItAXRoleIsNonTextFocusedValue(focusedRole) && CFAbsoluteTimeGetCurrent() < deadline) {
+            focusedText = SayItAXStringAttribute(focused, kAXValueAttribute);
+            if (focusedText.length > 0 && SayItStringLooksLikeUrl(focusedText)
+                && ![focusedRole isEqualToString:@"AXTextField"]
+                && ![focusedRole isEqualToString:@"AXTextArea"]
+                && ![focusedRole isEqualToString:@"AXComboBox"]) {
+                focusedText = nil;
+            }
         }
     }
 
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    if (selectedText.length > 0) {
-        NSString *limited = SayItTruncateAccessibilityText(selectedText, limit);
-        result[@"selectedText"] = limited;
-        NSString *trimmedKey = [[limited stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
-        if (trimmedKey.length > 0) [seen addObject:trimmedKey];
-        NSDictionary *bounds = SayItAXSelectionBounds(selectedElement ?: focused);
-        if (bounds != nil) result[@"selectionBounds"] = bounds;
-        NSNumber *editable = SayItAXSelectionEditable(selectedElement ?: focused);
-        if (editable != nil) result[@"selectionEditable"] = editable;
+    BOOL truncated = NO;
+    BOOL selectionTruncated = NO;
+
+    if (includeFocusMetadata) {
+        if (focusedWindow == NULL && CFAbsoluteTimeGetCurrent() < deadline) {
+            focusedWindow = SayItAXCopyFocusedWindow(application);
+        }
+        if (focusedWindow != NULL && CFAbsoluteTimeGetCurrent() < deadline) {
+            AXUIElementSetMessagingTimeout(focusedWindow, 0.06f);
+            NSString *windowTitle = SayItAXStringAttribute(focusedWindow, kAXTitleAttribute);
+            if (windowTitle.length > 0) {
+                result[@"windowTitle"] = SayItTruncateAccessibilityText(windowTitle, 512);
+            }
+        }
+
+        if (!focusedIsWindowFallback) {
+            if (focusedRole.length > 0) {
+                result[@"focusedRole"] = SayItTruncateAccessibilityText(focusedRole, 128);
+            }
+            if (CFAbsoluteTimeGetCurrent() < deadline) {
+                NSString *focusedSubrole = SayItAXStringAttribute(focused, kAXSubroleAttribute);
+                if (focusedSubrole.length > 0) {
+                    result[@"focusedSubrole"] = SayItTruncateAccessibilityText(focusedSubrole, 128);
+                }
+            }
+            if (CFAbsoluteTimeGetCurrent() < deadline) {
+                NSString *focusedTitle = SayItAXStringAttribute(focused, kAXTitleAttribute);
+                if (focusedTitle.length > 0) {
+                    result[@"focusedTitle"] = SayItTruncateAccessibilityText(focusedTitle, 256);
+                }
+            }
+            if (CFAbsoluteTimeGetCurrent() < deadline) {
+                NSString *focusedIdentifier = SayItAXStringAttribute(focused, CFSTR("AXIdentifier"));
+                if (focusedIdentifier.length > 0) {
+                    result[@"focusedIdentifier"] = SayItTruncateAccessibilityText(focusedIdentifier, 256);
+                }
+            }
+            if (CFAbsoluteTimeGetCurrent() < deadline) {
+                NSString *focusedDomIdentifier = SayItAXStringAttribute(focused, CFSTR("AXDOMIdentifier"));
+                if (focusedDomIdentifier.length > 0) {
+                    result[@"focusedDomIdentifier"] = SayItTruncateAccessibilityText(focusedDomIdentifier, 256);
+                }
+            }
+            if (CFAbsoluteTimeGetCurrent() < deadline) {
+                CGRect focusedRect = CGRectZero;
+                if (SayItAXElementRect(focused, &focusedRect)
+                    && focusedRect.size.width > 0.0
+                    && focusedRect.size.height > 0.0) {
+                    result[@"focusedBounds"] = SayItRectDict(focusedRect);
+                }
+            }
+        }
     }
 
-    if (focusedText.length > 0) {
-        NSString *limitedFocused = SayItTruncateAccessibilityText(focusedText, limit);
-        result[@"focusedText"] = limitedFocused;
-        NSString *trimmedKey = [[limitedFocused stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
-        if (trimmedKey.length > 0) [seen addObject:trimmedKey];
-
+    BOOL hasSelectedRange = NO;
+    CFRange selectedRange = CFRangeMake(0, 0);
+    if (!focusedIsWindowFallback
+        && (includeFocusMetadata || focusedText.length > 0)
+        && CFAbsoluteTimeGetCurrent() < deadline) {
         CFTypeRef rangeValue = NULL;
         AXError rangeError = AXUIElementCopyAttributeValue(
             focused,
@@ -2422,26 +2600,68 @@ static char *SayItAccessibilityContextJSON(
             && rangeValue != NULL
             && CFGetTypeID(rangeValue) == AXValueGetTypeID()
             && AXValueGetType((AXValueRef)rangeValue) == kAXValueCFRangeType) {
-            CFRange selectedRange = CFRangeMake(0, 0);
             if (AXValueGetValue((AXValueRef)rangeValue, kAXValueCFRangeType, &selectedRange)
                 && selectedRange.location >= 0
                 && selectedRange.length >= 0) {
-                NSUInteger location = MIN((NSUInteger)selectedRange.location, focusedText.length);
-                NSUInteger availableLength = focusedText.length - location;
-                NSUInteger selectionLength = MIN((NSUInteger)selectedRange.length, availableLength);
-                NSUInteger selectionEnd = location + selectionLength;
-                NSUInteger contextStart = location > 256 ? location - 256 : 0;
-                NSUInteger contextEnd = MIN(focusedText.length, selectionEnd + 256);
-                NSRange contextRange = NSMakeRange(contextStart, contextEnd - contextStart);
-                contextRange = [focusedText rangeOfComposedCharacterSequencesForRange:contextRange];
-                NSString *caretContext = [focusedText substringWithRange:contextRange];
-                if (caretContext.length > 0) {
-                    result[@"caretContext"] = SayItTruncateAccessibilityText(caretContext, limit);
+                hasSelectedRange = YES;
+                if (includeFocusMetadata) {
+                    result[@"selectionLocation"] = @((NSUInteger)selectedRange.location);
+                    result[@"selectionLength"] = @((NSUInteger)selectedRange.length);
                 }
             }
         }
         if (rangeValue != NULL) CFRelease(rangeValue);
     }
+
+    if (selectedText.length > 0) {
+        if (selectedText.length > limit) {
+            selectionTruncated = YES;
+            truncated = YES;
+        }
+        NSString *limited = SayItTruncateAccessibilityText(selectedText, limit);
+        result[@"selectedText"] = limited;
+        NSString *trimmedKey = [[limited stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+        if (trimmedKey.length > 0) [seen addObject:trimmedKey];
+        if (CFAbsoluteTimeGetCurrent() < deadline) {
+            NSDictionary *bounds = SayItAXSelectionBounds(selectedElement ?: focused);
+            if (bounds != nil) result[@"selectionBounds"] = bounds;
+        }
+        if (CFAbsoluteTimeGetCurrent() < deadline) {
+            NSNumber *editable = SayItAXSelectionEditable(selectedElement ?: focused);
+            if (editable != nil) result[@"selectionEditable"] = editable;
+        }
+    }
+
+    if (focusedText.length > 0) {
+        if (focusedText.length > limit) {
+            truncated = YES;
+        }
+        NSString *limitedFocused = SayItTruncateAccessibilityText(focusedText, limit);
+        result[@"focusedText"] = limitedFocused;
+        NSString *trimmedKey = [[limitedFocused stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+        if (trimmedKey.length > 0) [seen addObject:trimmedKey];
+
+        if (hasSelectedRange) {
+            NSUInteger location = MIN((NSUInteger)selectedRange.location, focusedText.length);
+            NSUInteger availableLength = focusedText.length - location;
+            NSUInteger selectionLength = MIN((NSUInteger)selectedRange.length, availableLength);
+            NSUInteger selectionEnd = location + selectionLength;
+            NSUInteger contextStart = location > 256 ? location - 256 : 0;
+            NSUInteger contextEnd = MIN(focusedText.length, selectionEnd + 256);
+            NSRange contextRange = NSMakeRange(contextStart, contextEnd - contextStart);
+            contextRange = [focusedText rangeOfComposedCharacterSequencesForRange:contextRange];
+            NSString *caretContext = [focusedText substringWithRange:contextRange];
+            if (caretContext.length > 0) {
+                if (caretContext.length > limit) {
+                    truncated = YES;
+                }
+                result[@"caretContext"] = SayItTruncateAccessibilityText(caretContext, limit);
+            }
+        }
+    }
+
+    result[@"truncated"] = @(truncated);
+    result[@"selectionTruncated"] = @(selectionTruncated);
 
     if (includeVisibleText && CFAbsoluteTimeGetCurrent() < deadline) {
         NSMutableArray<NSString *> *visibleSegments = [NSMutableArray array];
@@ -2478,7 +2698,9 @@ static char *SayItAccessibilityContextJSON(
 
         // 阶段 B：焦点容器文字较少（例如焦点在聊天输入框、对话列表在兄弟容器）时，补充扫描当前窗口。
         if (visibleChars < 400 && CFAbsoluteTimeGetCurrent() < deadline) {
-            AXUIElementRef focusedWindow = SayItAXCopyFocusedWindow(application);
+            if (focusedWindow == NULL) {
+                focusedWindow = SayItAXCopyFocusedWindow(application);
+            }
             if (focusedWindow != NULL) {
                 SayItAXCollectVisibleTextFromRoot(
                     focusedWindow,
@@ -2513,7 +2735,6 @@ static char *SayItAccessibilityContextJSON(
                         &visibleChars
                     );
                 }
-                CFRelease(focusedWindow);
             }
         }
         if (contentContainer != NULL) CFRelease(contentContainer);
@@ -2523,6 +2744,7 @@ static char *SayItAccessibilityContextJSON(
     }
 
     if (selectedElement != NULL) CFRelease(selectedElement);
+    if (focusedWindow != NULL) CFRelease(focusedWindow);
     CFRelease(application);
     CFRelease(focusedValue);
     return SayItCopyJSON(result, error);
@@ -2532,20 +2754,18 @@ char *sayit_macos_accessibility_context_json(
     uint32_t processId,
     uint32_t maxChars,
     bool includeVisibleText,
+    bool includeFocusMetadata,
     char **error
 ) {
     @autoreleasepool {
-        return SayItAccessibilityContextJSON(processId, maxChars, includeVisibleText, error);
+        return SayItAccessibilityContextJSON(
+            processId,
+            maxChars,
+            includeVisibleText,
+            includeFocusMetadata,
+            error
+        );
     }
-}
-
-static NSDictionary *SayItRectDict(CGRect rect) {
-    return @{
-        @"x": @(rect.origin.x),
-        @"y": @(rect.origin.y),
-        @"width": @(rect.size.width),
-        @"height": @(rect.size.height),
-    };
 }
 
 static bool SayItAXLineAtPoint(
@@ -3503,7 +3723,10 @@ void sayit_macos_final_draft_observer_stop(void *handle) {
     [owner stop];
 }
 
-@interface SayItKeyboardTap : NSObject
+@interface SayItKeyboardTap : NSObject {
+@public
+    atomic_bool _stopped;
+}
 @property(nonatomic) SayItCapsLockCallback capsLockCallback;
 @property(nonatomic) SayItFnKeyCallback fnKeyCallback;
 @property(nonatomic) SayItEscapeCallback escapeCallback;
@@ -3511,6 +3734,7 @@ void sayit_macos_final_draft_observer_stop(void *handle) {
 @property(nonatomic) void *context;
 @property(nonatomic) CFMachPortRef tap;
 @property(nonatomic) CFRunLoopRef runLoop;
+@property(nonatomic) CFRunLoopTimerRef healthTimer;
 @property(nonatomic) dispatch_semaphore_t ready;
 @property(nonatomic, copy) NSString *startupError;
 @property(nonatomic) bool monitorCapsLock;
@@ -3553,6 +3777,7 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
     (void)proxy;
     SayItKeyboardTap *owner = (__bridge SayItKeyboardTap *)context;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (atomic_load_explicit(&owner->_stopped, memory_order_acquire)) return event;
         if (owner.tap != NULL) CGEventTapEnable(owner.tap, true);
         return event;
     }
@@ -3640,14 +3865,33 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
     return swallow ? NULL : event;
 }
 
+static void SayItKeyboardTapHealthTimerCallback(CFRunLoopTimerRef timer, void *info) {
+    (void)timer;
+    if (info == NULL) return;
+    SayItKeyboardTap *owner = (__bridge SayItKeyboardTap *)info;
+    if (atomic_load_explicit(&owner->_stopped, memory_order_acquire)) return;
+    if (owner.tap == NULL || !CFMachPortIsValid(owner.tap)) return;
+    if (!CGEventTapIsEnabled(owner.tap)) {
+        CGEventTapEnable(owner.tap, true);
+    }
+}
+
 @implementation SayItKeyboardTap
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        atomic_init(&_stopped, false);
+    }
+    return self;
+}
 - (void)startOnThread {
     @autoreleasepool {
         if (self.monitorCapsLock) {
+            // 后台键盘监听只做静默预检，绝不在此处调用 IOHIDRequestAccess 偷弹系统授权框；
+            // 输入监控权限仅由用户在界面明确点击「授权」时触发。
             IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
-            if (access != kIOHIDAccessTypeGranted
-                && !IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)) {
-                self.startupError = @"快速响应 Caps Lock 需要“输入监控”权限；请在系统设置 → 隐私与安全性 → 输入监控中授权，随后重启说吧!";
+            if (access != kIOHIDAccessTypeGranted) {
+                self.startupError = @"快速响应 Caps Lock 需要“输入监控”权限；请在系统设置 → 隐私与安全性 → 输入监控中授权";
                 dispatch_semaphore_signal(self.ready);
                 return;
             }
@@ -3731,12 +3975,31 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
         CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, self.tap, 0);
         CFRunLoopAddSource(self.runLoop, source, kCFRunLoopCommonModes);
         CFRelease(source);
+        self.fnKeyPressed =
+            (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskSecondaryFn) != 0;
         CGEventTapEnable(self.tap, true);
+        CFRunLoopTimerContext timerContext = {0, (__bridge void *)self, NULL, NULL, NULL};
+        self.healthTimer = CFRunLoopTimerCreate(
+            kCFAllocatorDefault,
+            CFAbsoluteTimeGetCurrent() + 3.0,
+            3.0,
+            0,
+            0,
+            SayItKeyboardTapHealthTimerCallback,
+            &timerContext
+        );
+        if (self.healthTimer != NULL) {
+            CFRunLoopAddTimer(self.runLoop, self.healthTimer, kCFRunLoopCommonModes);
+        }
         dispatch_semaphore_signal(self.ready);
         CFRunLoopRun();
     }
 }
 - (void)stop {
+    atomic_store_explicit(&_stopped, true, memory_order_release);
+    if (self.healthTimer != NULL) {
+        CFRunLoopTimerInvalidate(self.healthTimer);
+    }
     if (self.tap != NULL) {
         CGEventTapEnable(self.tap, false);
         CFMachPortInvalidate(self.tap);
@@ -3752,6 +4015,7 @@ static CGEventRef SayItKeyboardEventCallback(CGEventTapProxy proxy, CGEventType 
     if (self.runLoop != NULL) CFRunLoopStop(self.runLoop);
 }
 - (void)dealloc {
+    if (_healthTimer != NULL) CFRelease(_healthTimer);
     if (_tap != NULL) CFRelease(_tap);
     if (_runLoop != NULL) CFRelease(_runLoop);
     if (_hidManager != NULL) CFRelease(_hidManager);
@@ -4200,12 +4464,6 @@ void sayit_macos_system_audio_stop(void *handle) {
 //    用户可直接把卡片里的 .app 图标拖入列表（底层走原生 NSDraggingSource 文件 URL）。
 // ============================================================================
 
-enum {
-    SayItPermissionHelperKindAccessibility = 1,
-    SayItPermissionHelperKindInputMonitoring = 2,
-    SayItPermissionHelperKindScreenRecording = 3,
-};
-
 static NSString *SayItResolveAppBundlePath(void) {
     NSString *bundlePath = NSBundle.mainBundle.bundlePath;
     if (bundlePath.length > 0 && [bundlePath.lowercaseString hasSuffix:@".app"]) {
@@ -4552,6 +4810,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 @property(nonatomic, assign) BOOL repositioning;
 @property(nonatomic, assign) BOOL grantedShown;
 @property(nonatomic, assign) BOOL sawSettingsWindow;
+@property(nonatomic, assign) NSUInteger missingSettingsTicks;
 @property(nonatomic, assign) CFAbsoluteTime shownAt;
 @property(nonatomic, assign) BOOL observersInstalled;
 @property(nonatomic, assign) SayItPermissionGrantedCallback grantedCallback;
@@ -4761,6 +5020,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     self.userMoved = NO;
     self.grantedShown = NO;
     self.sawSettingsWindow = NO;
+    self.missingSettingsTicks = 0;
     self.shownAt = CFAbsoluteTimeGetCurrent();
 
     self.titleLabel.stringValue = title ?: @"";
@@ -4807,11 +5067,17 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
             return;
         }
         if (!strongSelf.dragView.dragging) {
-            if (strongSelf.sawSettingsWindow && !SayItFindSystemSettingsFrame(NULL)) {
-                [strongSelf hide];
-                return;
+            if (SayItFindSystemSettingsFrame(NULL)) {
+                strongSelf.missingSettingsTicks = 0;
+                [strongSelf dockNextToSystemSettingsFallback:NO];
+            } else if (strongSelf.sawSettingsWindow) {
+                strongSelf.missingSettingsTicks += 1;
+                // 连续多次探测不到系统设置窗口才收起，避免系统设置切换子面板或动画过渡期单帧漏检误关小窗。
+                if (strongSelf.missingSettingsTicks >= 4) {
+                    [strongSelf hide];
+                    return;
+                }
             }
-            [strongSelf dockNextToSystemSettingsFallback:NO];
         }
     }];
 }
@@ -4841,8 +5107,12 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 - (void)handleAppDidBecomeActive:(NSNotification *)note {
     (void)note;
     if (!self.panel.isVisible || self.dragView.dragging) return;
-    // 刚点击按钮后系统设置切到前台前，主应用仍短暂处于激活态，留出切换缓冲。
-    if (CFAbsoluteTimeGetCurrent() - self.shownAt < 1.8) return;
+    // 刚点击按钮后系统设置切到前台或关闭系统询问框期间，主应用可能短暂重获焦点，留出缓冲。
+    if (CFAbsoluteTimeGetCurrent() - self.shownAt < 3.0) return;
+    // 只要系统设置窗口仍在屏幕上且当前权限尚未完成授权，切回主窗口或并排操作时不自动收起拖拽小窗。
+    if (!SayItPermissionKindGranted(self.kind) && SayItFindSystemSettingsFrame(NULL)) {
+        return;
+    }
     [self hide];
 }
 
@@ -4892,6 +5162,18 @@ void sayit_macos_show_permission_helper(
                                                       grantedLabel:nsGranted];
         });
     }
+}
+
+static void SayItNotifyPermissionChanged(uint32_t kind) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SayItPermissionHelperController *controller = [SayItPermissionHelperController shared];
+        SayItPermissionGrantedCallback cb = controller.grantedCallback;
+        void *ctx = controller.grantedCallbackContext;
+        if (cb == NULL) return;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            cb(ctx, kind);
+        });
+    });
 }
 
 void sayit_macos_set_permission_granted_callback(
@@ -5162,5 +5444,139 @@ bool sayit_macos_system_mute_restore(SayItMacSavedMute saved, char **error) {
         }
 
         return true;
+    }
+}
+
+@interface SayItWebKitClearState : NSObject
+@property (atomic, assign) BOOL cleared;
+@end
+
+@implementation SayItWebKitClearState
+@end
+
+static BOOL sayit_host_matches_record_name(NSString *host, NSString *displayName) {
+    NSString *h = [[host stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    NSString *d = [[displayName stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if (h.length == 0 || d.length == 0) {
+        return NO;
+    }
+    if ([h isEqualToString:d]) {
+        return YES;
+    }
+    NSString *dotSuffix = [@"." stringByAppendingString:d];
+    if ([h hasSuffix:dotSuffix]) {
+        return YES;
+    }
+    NSString *dotHost = [@"." stringByAppendingString:h];
+    return [d hasSuffix:dotHost];
+}
+
+bool sayit_macos_clear_webkit_browsing_data_for_hosts(const char *hosts_csv) {
+    @autoreleasepool {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_LAZY);
+        });
+        Class storeClass = NSClassFromString(@"WKWebsiteDataStore");
+        if (storeClass == nil) {
+            return false;
+        }
+        SEL defaultSel = NSSelectorFromString(@"defaultDataStore");
+        SEL allTypesSel = NSSelectorFromString(@"allWebsiteDataTypes");
+        SEL fetchSel = NSSelectorFromString(@"fetchDataRecordsOfTypes:completionHandler:");
+        SEL removeForRecordsSel = NSSelectorFromString(@"removeDataOfTypes:forDataRecords:completionHandler:");
+        SEL removeSinceSel = NSSelectorFromString(@"removeDataOfTypes:modifiedSince:completionHandler:");
+        if (![storeClass respondsToSelector:defaultSel] || ![storeClass respondsToSelector:allTypesSel]) {
+            return false;
+        }
+        NSMutableArray<NSString *> *targetHosts = [NSMutableArray array];
+        if (hosts_csv != NULL && hosts_csv[0] != '\0') {
+            NSString *raw = [NSString stringWithUTF8String:hosts_csv];
+            if (raw != nil) {
+                for (NSString *part in [raw componentsSeparatedByString:@"\n"]) {
+                    NSString *trimmed = [[part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+                    if (trimmed.length > 0) {
+                        [targetHosts addObject:trimmed];
+                    }
+                }
+            }
+        }
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        SayItWebKitClearState *state = [[SayItWebKitClearState alloc] init];
+        void (^work)(void) = ^{
+            id store = ((id (*)(id, SEL))(void *)objc_msgSend)(storeClass, defaultSel);
+            NSSet *types = ((NSSet * (*)(id, SEL))(void *)objc_msgSend)(storeClass, allTypesSel);
+            if (store == nil || types == nil) {
+                dispatch_semaphore_signal(sem);
+                return;
+            }
+            void (^done)(void) = ^{
+                state.cleared = YES;
+                dispatch_semaphore_signal(sem);
+            };
+            if (targetHosts.count > 0 && [store respondsToSelector:fetchSel] && [store respondsToSelector:removeForRecordsSel]) {
+                SEL displayNameSel = NSSelectorFromString(@"displayName");
+                void (^onRecords)(NSArray *) = ^(NSArray *records) {
+                    NSMutableArray *matched = [NSMutableArray array];
+                    for (id rec in records) {
+                        if (![rec respondsToSelector:displayNameSel]) {
+                            continue;
+                        }
+                        NSString *name = ((NSString * (*)(id, SEL))(void *)objc_msgSend)(rec, displayNameSel);
+                        if (name == nil) {
+                            continue;
+                        }
+                        for (NSString *host in targetHosts) {
+                            if (sayit_host_matches_record_name(host, name)) {
+                                [matched addObject:rec];
+                                break;
+                            }
+                        }
+                    }
+                    if (matched.count == 0) {
+                        done();
+                        return;
+                    }
+                    ((void (*)(id, SEL, id, id, id))(void *)objc_msgSend)(
+                        store,
+                        removeForRecordsSel,
+                        types,
+                        matched,
+                        done
+                    );
+                };
+                ((void (*)(id, SEL, id, id))(void *)objc_msgSend)(store, fetchSel, types, onRecords);
+                return;
+            }
+            if (![store respondsToSelector:removeSinceSel]) {
+                dispatch_semaphore_signal(sem);
+                return;
+            }
+            ((void (*)(id, SEL, id, id, id))(void *)objc_msgSend)(
+                store,
+                removeSinceSel,
+                types,
+                [NSDate distantPast],
+                done
+            );
+        };
+        if ([NSThread isMainThread]) {
+            work();
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+            while (!state.cleared && [[NSDate date] compare:deadline] == NSOrderedAscending) {
+                if (dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW) == 0) {
+                    break;
+                }
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+            }
+        } else {
+            dispatch_async(dispatch_get_main_queue(), work);
+            dispatch_semaphore_wait(
+                sem,
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))
+            );
+        }
+        return state.cleared ? true : false;
     }
 }

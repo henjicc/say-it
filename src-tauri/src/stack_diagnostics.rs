@@ -1,4 +1,5 @@
 #[cfg(windows)]
+#[cfg_attr(sayit_sdk_host, allow(dead_code, unused_imports))]
 mod windows_impl {
     use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
@@ -6,6 +7,7 @@ mod windows_impl {
     use std::os::windows::io::{FromRawHandle, IntoRawHandle};
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
+    #[cfg(not(sayit_sdk_host))]
     use tauri::Manager;
     const STATUS_STACK_OVERFLOW: u32 = 0xc00000fd;
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
@@ -165,6 +167,7 @@ mod windows_impl {
         }
     }
 
+    #[cfg(not(sayit_sdk_host))]
     pub(crate) fn install(app: &tauri::AppHandle) -> Result<(), String> {
         if INSTALLED.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -258,8 +261,10 @@ mod windows_impl {
     }
 }
 
+#[cfg(all(windows, not(sayit_sdk_host)))]
+pub(crate) use windows_impl::install;
 #[cfg(windows)]
-pub(crate) use windows_impl::{forget_current_thread, install, prepare_current_thread};
+pub(crate) use windows_impl::{forget_current_thread, prepare_current_thread};
 
 #[cfg(not(windows))]
 pub(crate) fn prepare_current_thread() {}
@@ -267,7 +272,7 @@ pub(crate) fn prepare_current_thread() {}
 #[cfg(not(windows))]
 pub(crate) fn forget_current_thread() {}
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(sayit_sdk_host)))]
 pub(crate) fn install(_app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }

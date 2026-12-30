@@ -1,0 +1,164 @@
+{
+  "defaults": [
+    {
+      "id": "fillers-core",
+      "enabled": true,
+      "builtin": true,
+      "name": "去语气词（嗯/呃/唔）",
+      "pattern": "(?:嗯哼|嗯|呃|呣|唔)+",
+      "flags": "g",
+      "replacement": "",
+      "note": "这些字几乎不构成正常词语，任意位置出现都按语气词删除。可在此自行增减。"
+    },
+    {
+      "id": "fillers-bound",
+      "enabled": true,
+      "builtin": true,
+      "name": "去语气词（啊/哦/哎…，仅独立出现）",
+      "pattern": "(?<=^|[\\s，。！？、；：])(?:额|啊|哦|哎|唉|噢|喔|咦)+(?=[\\s，。！？、；：]+[^\\s，。！？、；：])",
+      "flags": "g",
+      "replacement": "",
+      "note": "这些字常出现在正常词语里（如“好啊”“哎呀”），只在被标点或空格隔开、独立成词且后面还有话时才删；单独回一句“哦。”会保留。"
+    },
+    {
+      "id": "fillers-en",
+      "enabled": true,
+      "builtin": true,
+      "name": "去英文语气词（um/uh/er）",
+      "pattern": "\\b(?:um+|uh+|er+|hmm+)\\b",
+      "flags": "gi",
+      "replacement": ""
+    },
+    {
+      "id": "dedupe-stutter",
+      "enabled": true,
+      "builtin": true,
+      "name": "去口吃重复（我我/这这个/然后然后）",
+      "pattern": "([我你他她它这那])\\1+(?=[\\u4e00-\\u9fa5])|(这个|那个|就是|然后|我们|现在|还是|比如说|比如|因为|所以|但是|如果|其实|可能|应该)\\2+",
+      "flags": "g",
+      "replacement": "$1$2",
+      "note": "只合并代词和常见虚词紧挨着的重复；“看看”“研究研究”这类正常叠词，以及“相信我，我们”这种隔着标点的不动。"
+    },
+    {
+      "id": "fillers-soft",
+      "enabled": true,
+      "builtin": true,
+      "name": "去句首口头禅（然后/就是说/那个，）",
+      "pattern": "(?<=^|[。！？\\n])[\\s，、]*(?:然后(?!呢?(?:[？?。]|$))(?:呢|的话|啊)?|就是说|那个(?=[，、])|这个(?=[，、]))",
+      "flags": "g",
+      "replacement": "",
+      "note": "只删句首的“然后”“就是说”，以及后面紧跟逗号的“那个”“这个”；“这个可不行”“然后呢？”这类有实际意思的不动。"
+    },
+    {
+      "id": "start-strip-punct",
+      "enabled": true,
+      "builtin": true,
+      "name": "删除句首标点",
+      "pattern": "^[ \\t]*[，。！？、；：．,.!?;:…]+[ \\t]*",
+      "flags": "g",
+      "replacement": "",
+      "note": "清理由句首语气词或口头禅被删除后遗留的逗号、句号等标点；保留引号和括号等有配对含义的符号。"
+    },
+    {
+      "id": "dedupe-punct",
+      "enabled": true,
+      "builtin": true,
+      "name": "合并连续标点",
+      "pattern": "(?:…{2}|[，。！？、；：．,.!?;:])(?:[ \\t]*(?:…{2}|[，。！？、；：．,.!?;:]))+",
+      "flags": "g",
+      "replacement": "$1",
+      "note": "把没有正文夹在中间的连续标点合并成更自然的结果，如“，。”→“。”；会保留“……”以及“！？”这类常见合法组合。"
+    },
+    {
+      "id": "punct-space",
+      "enabled": true,
+      "builtin": true,
+      "name": "清理中文标点旁空格",
+      "pattern": "[ \\t]*([，。！？、；：])[ \\t]*",
+      "flags": "g",
+      "replacement": "$1"
+    },
+    {
+      "id": "trim-spaces",
+      "enabled": true,
+      "builtin": true,
+      "name": "合并多余空格",
+      "pattern": " {2,}",
+      "flags": "g",
+      "replacement": " "
+    },
+    {
+      "id": "collapse-repeat",
+      "enabled": false,
+      "builtin": true,
+      "name": "折叠叠字（同字 3 连及以上）",
+      "pattern": "([\\u4e00-\\u9fa5])\\1{2,}",
+      "flags": "g",
+      "replacement": "$1",
+      "note": "用于压掉口吃式重复，但“谢谢谢”这类也会被压，默认关闭。"
+    },
+    {
+      "id": "cjk-latin-space",
+      "enabled": true,
+      "builtin": true,
+      "name": "中英文之间自动加空格",
+      "pattern": "(?<=[\\u4e00-\\u9fa5])(?=[A-Za-z0-9])|(?<=[A-Za-z0-9])(?=[\\u4e00-\\u9fa5])",
+      "flags": "g",
+      "replacement": " ",
+      "note": "中文与英文字母/数字紧挨着时自动补一个空格，已有空格则不重复添加。"
+    },
+    {
+      "id": "end-strip-punct",
+      "enabled": true,
+      "builtin": true,
+      "name": "删除句末标点（保留问号、感叹号）",
+      "pattern": "[。．.、，,；;：:]+\\s*$",
+      "flags": "g",
+      "replacement": "",
+      "note": "去掉结尾的句号、逗号等，问号、感叹号和省略号保留，适合发到聊天框这类不想带句号的场景。"
+    }
+  ],
+  "presets": [
+    {
+      "id": "fillers",
+      "label": "去除语气词与口头禅",
+      "description": "清理嗯、呃、啊、哦、um/uh 与句首然后/就是说/那个",
+      "rules": [
+        "fillers-core",
+        "fillers-bound",
+        "fillers-en",
+        "fillers-soft",
+        "start-strip-punct",
+        "dedupe-punct",
+        "trim-spaces"
+      ]
+    },
+    {
+      "id": "stutter",
+      "label": "去除口吃重复",
+      "description": "合并连续重复词，如我我、这这个、然后然后",
+      "rules": [
+        "dedupe-stutter",
+        "trim-spaces"
+      ]
+    },
+    {
+      "id": "punctuation",
+      "label": "标点与空格规整",
+      "description": "清句首残余标点、合并连续标点、中英自动加空格",
+      "rules": [
+        "start-strip-punct",
+        "dedupe-punct",
+        "punct-space",
+        "trim-spaces",
+        "cjk-latin-space"
+      ]
+    },
+    {
+      "id": "custom-find",
+      "label": "仅应用自定义替换",
+      "description": "只执行已启用的查找替换词表，不改动语气词",
+      "rules": []
+    }
+  ]
+}

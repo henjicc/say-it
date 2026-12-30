@@ -2,32 +2,30 @@
 //! 启动、加载、请求和回收。整理规则已经训进模型权重，输入只有场景、词表和原文，
 //! 格式必须与训练时逐字一致。
 
+mod prompt;
+pub(crate) use prompt::*;
+pub use prompt::{Intent, IntentInput, PolishInput, Polished};
 use super::plugin::LocalModelSpec;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
-pub(crate) const ENGINE: &str = "llama-cpp";
+pub const ENGINE: &str = "llama-cpp";
 /// 用过之后模型留在内存里的时间。连续听写不用反复加载，闲下来就退出进程、让出显存。
 const LINGER: Duration = Duration::from_secs(10 * 60);
-const SYSTEM_PROMPT: &str =
-    "你是听写整理引擎：把语音识别的口述原文整理成用户真正想输出的文本，只输出整理结果。";
+
 /// 显卡上一两秒内就有结果，处理器上整理长文可能要几十秒；等这么久说明推理进程卡住了。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const PROMPT_TAIL: &str = "</text><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 /// v12 自适应思考协议：让模型自主决定输出空思考（`\n</think>\n<tag>...`）或一句简短推理（`原因\n</think>\n<tag>...`）。
 const V12_ADAPTIVE_TAIL: &str = "</text><|im_end|>\n<|im_start|>assistant\n<think>\n";
-/// v12 固定零思考协议（强制意图或显式 `<task>` 模式）：闭合空思考后单换行紧接输出标签。
-const V12_FORCED_TAIL: &str = "</text><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
-/// v12 `<transcript>` 类显式任务（字幕优化、纪要总结）的零思考收尾。
-const V12_TRANSCRIPT_TAIL: &str = "\n</transcript><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
 /// 提示词加输出的 token 上限，够整理两三千字的一段话。
 const CONTEXT_TOKENS: u64 = 8192;
 /// 专属轻量输入法模型（0.6B）的上下文上限：覆写屏幕摘要 + 候选重排/纠错，显存更省。
@@ -44,14 +42,14 @@ const DRAFT_TOKENS: u64 = 7;
 
 static ENGINE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-pub(crate) fn configure_engine_path(path: PathBuf) {
+pub fn configure_engine_path(path: PathBuf) {
     let _ = ENGINE_PATH.set(path);
 }
 
 /// 安装后推理程序在主程序旁边（Tauri 打包 sidecar 时去掉目标三元组）；开发时用
 /// `npm run llm-engine:build` 放进 `src-tauri/binaries/` 的带三元组副本。
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn bundled_engine_path() -> PathBuf {
+pub fn bundled_engine_path() -> PathBuf {
     #[cfg(windows)]
     const TRIPLE: &str = "x86_64-pc-windows-msvc";
     #[cfg(target_os = "macos")]
@@ -59,9 +57,14 @@ pub(crate) fn bundled_engine_path() -> PathBuf {
     let suffix = std::env::consts::EXE_SUFFIX;
     #[cfg(debug_assertions)]
     {
-        let sidecar = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("binaries")
-            .join(format!("sayit-llm-{TRIPLE}{suffix}"));
+        let binaries_dir = if cfg!(sayit_sdk_host) {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join("binaries")
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries")
+        };
+        let sidecar = binaries_dir.join(format!("sayit-llm-{TRIPLE}{suffix}"));
         if sidecar.is_file() {
             return sidecar;
         }
@@ -80,74 +83,6 @@ pub(crate) fn bundled_engine_path() -> PathBuf {
             .unwrap_or_else(|| PathBuf::from(format!("sayit-llm{suffix}")))
     }
 }
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PolishInput {
-    /// 训练时用的场景标签，见 `scene_tag`。
-    pub(crate) scene: &'static str,
-    /// 整理程度的标记：`light`、`high`；中档为空，提示词里不出现这一行。
-    pub(crate) level: &'static str,
-    /// 用户的热词，用来还原被听错的词。
-    pub(crate) hotwords: Vec<String>,
-    /// 用户在「热词与上下文」里写的全局上下文，没有时为空。
-    pub(crate) note: String,
-    /// 听写时屏幕上的文字，没有时为空。模型只拿它辨认专有名词的写法。
-    pub(crate) screen: String,
-    /// 模型包支持意图标签时才有，见 `IntentInput`。
-    pub(crate) intent: Option<IntentInput>,
-    pub(crate) text: String,
-}
-
-/// 意图分发要的三项输入（`docs/task/本地模型多任务微调/01-训练数据规范.md`），按下快捷键时就确定。
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct IntentInput {
-    /// 焦点是不是输入框；不是时提示词里写 `<editable>no</editable>`。
-    pub(crate) editable: bool,
-    /// 选中的文字，没有时为空。
-    pub(crate) selection: String,
-    /// 中文内容默认译成的语言，用训练时的中文名（英文、日文……）。
-    pub(crate) target_lang: &'static str,
-    /// 给出时把这个标签接在提示词末尾，模型从标签之后续写，不再自己判断意图。
-    /// 没开自动识别意图时固定为听写；快捷键已经指定了要做什么时为对应的意图。
-    pub(crate) forced: Option<Intent>,
-}
-
-/// 模型在输出开头给出的意图标签。不支持意图的模型包一律是听写。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum Intent {
-    Dictate,
-    Edit,
-    Translate,
-    Define,
-    Ask,
-}
-
-const INTENT_TAGS: [(Intent, &str); 5] = [
-    (Intent::Dictate, "<dictate>"),
-    (Intent::Edit, "<edit>"),
-    (Intent::Translate, "<translate>"),
-    (Intent::Define, "<define>"),
-    (Intent::Ask, "<ask>"),
-];
-
-impl Intent {
-    fn tag(self) -> &'static str {
-        INTENT_TAGS
-            .iter()
-            .find(|(intent, _)| *intent == self)
-            .map(|(_, tag)| *tag)
-            .expect("每个意图都有标签")
-    }
-}
-
-/// 一次整理的结果。`text` 已去掉标签；只给出标签、要交云端执行时为空。
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Polished {
-    pub(crate) intent: Intent,
-    pub(crate) text: String,
-}
-
 fn strip_think_block(output: &str) -> &str {
     match output.find("</think>") {
         Some(end) => output[end + "</think>".len()..].trim_start(),
@@ -175,17 +110,17 @@ fn parse_output(output: &str, intent: Option<&IntentInput>, adaptive_think: bool
 }
 
 /// 模型包在 `modelPack.params.intentTags` 里声明输出带意图标签；1.0.2 及以前的包没有，照旧只做听写。
-pub(crate) fn supports_intent(spec: &LocalModelSpec) -> bool {
+pub fn supports_intent(spec: &LocalModelSpec) -> bool {
     spec.params.get("intentTags").and_then(Value::as_bool) == Some(true)
 }
 
 /// 模型包在 `modelPack.params.adaptiveThink` 里声明使用 v12 自适应思考与单换行收尾协议。
-pub(crate) fn supports_adaptive_think(spec: &LocalModelSpec) -> bool {
+pub fn supports_adaptive_think(spec: &LocalModelSpec) -> bool {
     spec.params.get("adaptiveThink").and_then(Value::as_bool) == Some(true)
 }
 
 /// 模型包在 `modelPack.params.multiTask` 里声明支持字幕翻译、字幕优化与纪要总结等显式 `<task>` 模式。
-pub(crate) fn supports_tasks(spec: &LocalModelSpec) -> bool {
+pub fn supports_tasks(spec: &LocalModelSpec) -> bool {
     spec.params.get("multiTask").and_then(Value::as_bool) == Some(true)
 }
 
@@ -201,94 +136,8 @@ fn polish_tail(intent: Option<&IntentInput>, adaptive_think: bool) -> String {
     }
 }
 
-/// 把客户端常用语言代码映射到 v12 训练时的中文语言名；未知值保持原样。
-pub(crate) fn task_lang_name(code: &str) -> &str {
-    match code.trim() {
-        "" | "auto" => "auto",
-        "zh" | "zh-CN" | "zh-TW" | "zh-Hans" | "zh-Hant" => "中文",
-        "en" | "en-US" | "en-GB" => "英文",
-        "ja" | "ja-JP" => "日文",
-        "ko" | "ko-KR" => "韩文",
-        "fr" | "fr-FR" => "法文",
-        "de" | "de-DE" => "德文",
-        "es" | "es-ES" => "西班牙文",
-        other => other,
-    }
-}
-
-fn subtitle_translate_prompt(text: &str, source_lang: &str, target_lang: &str) -> (String, String, String) {
-    let head = format!(
-        "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n\
-         <task>subtitle_translate</task>\n\
-         <source_lang>{}</source_lang>\n\
-         <target_lang>{}</target_lang>\n\
-         <text>",
-        task_lang_name(source_lang),
-        task_lang_name(target_lang),
-    );
-    let body = plain(text.trim());
-    let tail = format!("{V12_FORCED_TAIL}<translate>");
-    (head, body, tail)
-}
-
-fn subtitle_optimize_prompt(
-    chunk: &str,
-    hotwords: &[String],
-    max_width: usize,
-    strip_punctuation: bool,
-) -> (String, String, String) {
-    let mut head = format!(
-        "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n\
-         <task>subtitle_optimize</task>\n\
-         <max_width>{}</max_width>\n\
-         <strip_punctuation>{}</strip_punctuation>\n",
-        max_width.clamp(12, 36),
-        if strip_punctuation { "yes" } else { "no" },
-    );
-    let kept: Vec<&str> = hotwords
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .take(MAX_HOTWORDS)
-        .collect();
-    if !kept.is_empty() {
-        head.push_str(&format!("<hotwords>{}</hotwords>\n", plain(&kept.join("、"))));
-    }
-    head.push_str("<transcript>\n");
-    let body = plain(chunk.trim());
-    let tail = format!("{V12_TRANSCRIPT_TAIL}<subtitle>");
-    (head, body, tail)
-}
-
-fn summarize_prompt(transcript: &str, hotwords: &[String], style: &str) -> (String, String, String) {
-    let style = match style.trim() {
-        "brief" | "action_items" | "meeting_notes" => style.trim(),
-        _ => "meeting_notes",
-    };
-    let mut head = format!(
-        "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n\
-         <task>summarize</task>\n\
-         <style>{style}</style>\n",
-    );
-    let kept: Vec<&str> = hotwords
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .take(MAX_HOTWORDS)
-        .collect();
-    if !kept.is_empty() {
-        head.push_str(&format!("<hotwords>{}</hotwords>\n", plain(&kept.join("、"))));
-    }
-    head.push_str("<transcript>\n");
-    let body = plain(transcript.trim());
-    let tail = format!("{V12_TRANSCRIPT_TAIL}<summarize>");
-    (head, body, tail)
-}
-
 /// 选中文字只取开头这么多字符，与训练样本一致；超出时以 … 结尾。
-pub(crate) const SELECTION_CHARS: usize = 2000;
+pub const SELECTION_CHARS: usize = 2000;
 
 /// 屏幕文字上限（对齐窗口 OCR 的 2000 字预算）；超出时保留头部元信息与正文末尾最新内容。
 const SCREEN_CHARS: usize = 2000;
@@ -305,8 +154,6 @@ const CHUNK_TOPIC_MIN_CHARS: usize = 180;
 const CHUNK_HARD_MAX_CHARS: usize = 380;
 const CHUNK_TAIL_MERGE_CHARS: usize = 90;
 const CHUNK_TAIL_MERGE_LIMIT: usize = 440;
-/// 热词数量上限，训练样本里最多几十个。
-const MAX_HOTWORDS: usize = 48;
 
 const TOPIC_START_CUES: &[&str] = &[
     "首先",
@@ -627,13 +474,8 @@ fn merge_rolling_screen(base_screen: &str, prev_polished: &str) -> String {
     combined.chars().take(SCREEN_CHARS).collect()
 }
 
-/// 模型把 `<|...|>` 当控制符解析，听写文本和屏幕文字里出现的要拆开。
-fn plain(text: &str) -> String {
-    text.replace("<|", "< |")
-}
-
 impl PolishInput {
-    pub(crate) fn new(
+    pub fn new(
         scene: &'static str,
         level: &'static str,
         hotwords: &[String],
@@ -652,7 +494,7 @@ impl PolishInput {
         }
     }
 
-    pub(crate) fn with_intent(mut self, editable: bool, selection: &str, target_lang: &'static str) -> Self {
+    pub fn with_intent(mut self, editable: bool, selection: &str, target_lang: &'static str) -> Self {
         let selection = selection.trim();
         let mut kept: String = selection.chars().take(SELECTION_CHARS).collect();
         if kept.len() < selection.len() {
@@ -663,7 +505,7 @@ impl PolishInput {
     }
 
     /// 指定意图，不让模型判断。只对带意图输入的整理有效。
-    pub(crate) fn forcing(mut self, intent: Intent) -> Self {
+    pub fn forcing(mut self, intent: Intent) -> Self {
         if let Some(input) = self.intent.as_mut() {
             input.forced = Some(intent);
         }
@@ -678,51 +520,6 @@ impl PolishInput {
             Some(intent) => chars.max(intent.selection.chars().count()) * 2 + 192,
             None => chars * 2 + 64,
         }
-    }
-
-    /// 提示词分成三段：听写开始时就确定的、随口述增长的、收尾的。推理进程在前两段的末尾各留一个检查点。
-    fn prompt(&self) -> (String, String) {
-        let mut head = format!(
-            "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n<scene>{}</scene>\n",
-            self.scene
-        );
-        if !self.level.is_empty() {
-            head.push_str(&format!("<level>{}</level>\n", self.level));
-        }
-        if !self.hotwords.is_empty() {
-            head.push_str(&format!(
-                "<hotwords>{}</hotwords>\n",
-                plain(&self.hotwords.join("、"))
-            ));
-        }
-        if !self.note.is_empty() {
-            head.push_str(&format!("<context>{}</context>\n", plain(&self.note)));
-        }
-        if !self.screen.is_empty() {
-            head.push_str(&format!("<screen>\n{}\n</screen>\n", plain(&self.screen)));
-        }
-        if let Some(intent) = &self.intent {
-            if !intent.editable {
-                head.push_str("<editable>no</editable>\n");
-            }
-            if !intent.selection.is_empty() {
-                head.push_str(&format!("<selection>{}</selection>\n", plain(&intent.selection)));
-            }
-            head.push_str(&format!("<target_lang>{}</target_lang>\n", intent.target_lang));
-        }
-        head.push_str("<text>");
-        (head, plain(&self.text))
-    }
-}
-
-/// 应用按前台软件判定的场景 → 训练时的场景标签。终端里口述的多半是在给 AI 编程助手提需求。
-pub(crate) fn scene_tag(app_scene: &str) -> &'static str {
-    match app_scene {
-        "AI 对话" | "终端" => "assistant",
-        "聊天" => "chat",
-        "写作" => "writing",
-        "代码编辑器" => "code",
-        _ => "general",
     }
 }
 
@@ -742,7 +539,7 @@ struct Process {
 }
 
 /// 上一次整理完成的结果。同一段话越说越长时，新一轮的输出多半以它开头。
-struct Memo {
+pub struct Memo {
     model: PathBuf,
     head: String,
     body: String,
@@ -855,7 +652,21 @@ struct DictationPriorityGuard<'a> {
 
 impl Drop for DictationPriorityGuard<'_> {
     fn drop(&mut self) {
-        self.arbiter.active_dictation.fetch_sub(1, Ordering::AcqRel);
+        self.arbiter.active_dictation.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct RuntimeDictationGuard<'a> {
+    runtime: &'a Runtime,
+    guard: Option<DictationPriorityGuard<'a>>,
+}
+
+impl Drop for RuntimeDictationGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.take();
+        if self.runtime.arbiter.active_dictation.load(Ordering::SeqCst) == 0 {
+            self.runtime.reclaim_pending_after_idle();
+        }
     }
 }
 
@@ -884,11 +695,15 @@ struct Runtime {
     next_id: AtomicU64,
     last_used: Mutex<Instant>,
     resident: Mutex<Resident>,
+    /// 推理期间收到「取消常驻/立即释放」请求的模型 ID 集合，待活跃推理归零后立即自动回收。
+    pending_release: Mutex<HashSet<String>>,
     arbiter: PriorityArbiter,
     #[cfg_attr(not(windows), allow(dead_code))]
     ime_arbiter: PriorityArbiter,
     asr_gpu: Mutex<AsrGpu>,
     metrics: Mutex<DiagnosticMetrics>,
+    /// 进程内标记：最近一次推理或健康探针发现 Windows WDDM 将专用显存换出到了共享系统内存。
+    vram_demoted: AtomicBool,
 }
 
 const MAX_RUN_SAMPLES: usize = 10;
@@ -921,7 +736,7 @@ struct DiagnosticMetrics {
 }
 
 /// 供诊断摘要与诊断包读取最近加载与正式润色性能统计（纯数字与设备名，不含任何用户文本）。
-pub(crate) fn diagnostic_metrics() -> Value {
+pub fn diagnostic_metrics() -> Value {
     let Ok(metrics) = runtime().metrics.lock() else {
         return json!({});
     };
@@ -981,9 +796,9 @@ impl AsrGpu {
 
 /// 持有期间本地识别正在显卡上运行，听写整理进程的预先整理在块间暂停让路；
 /// 正式整理不受影响。共用显卡时两边同时跑会把识别拖慢好几倍，而识别在松手后的关键路径上。
-pub(crate) struct AsrGpuTurn(());
+pub struct AsrGpuTurn(());
 
-pub(crate) fn asr_gpu_turn() -> AsrGpuTurn {
+pub fn asr_gpu_turn() -> AsrGpuTurn {
     if let Ok(mut gpu) = runtime().asr_gpu.lock() {
         gpu.running += 1;
         if gpu.running == 1 {
@@ -1012,21 +827,180 @@ struct Resident {
     load_error: Option<String>,
 }
 
+impl Runtime {
+    fn new() -> Self {
+        Self {
+            process: tokio::sync::Mutex::new(None),
+            ime_process: tokio::sync::Mutex::new(None),
+            memo: Mutex::new(None),
+            speculation: Mutex::new(Speculation::default()),
+            next_id: AtomicU64::new(1),
+            last_used: Mutex::new(Instant::now()),
+            resident: Mutex::default(),
+            pending_release: Mutex::default(),
+            arbiter: PriorityArbiter::default(),
+            ime_arbiter: PriorityArbiter::default(),
+            asr_gpu: Mutex::default(),
+            metrics: Mutex::default(),
+            vram_demoted: AtomicBool::new(false),
+        }
+    }
+
+    fn enter_dictation(&self, priority: TaskPriority) -> RuntimeDictationGuard<'_> {
+        RuntimeDictationGuard {
+            runtime: self,
+            guard: Some(self.arbiter.enter_dictation(priority)),
+        }
+    }
+
+    fn has_loaded_plugin(&self, plugin_id: &str) -> bool {
+        self.process.try_lock().is_ok_and(|mut slot| {
+            slot.as_mut().is_some_and(|process| {
+                process.plugin_id == plugin_id && matches!(process.child.try_wait(), Ok(None))
+            })
+        })
+    }
+
+    fn clear_pending_release(&self, plugin_id: Option<&str>) {
+        if let Ok(mut pending) = self.pending_release.lock() {
+            match plugin_id {
+                Some(id) => {
+                    pending.remove(id);
+                }
+                None => pending.clear(),
+            }
+        }
+    }
+
+    fn try_take_pending_process_if_idle(&self, target_id: Option<&str>) -> Option<Option<Process>> {
+        if self.arbiter.active_dictation.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        let mut slot = self.process.try_lock().ok()?;
+        if self.arbiter.active_dictation.load(Ordering::SeqCst) > 0 {
+            return None;
+        }
+        let process = {
+            let mut pending = self.pending_release.lock().ok()?;
+            let should_take = slot
+                .as_ref()
+                .is_some_and(|process| pending.contains(&process.plugin_id));
+            if should_take {
+                pending.clear();
+                slot.take()
+            } else {
+                if let Some(id) = target_id {
+                    pending.remove(id);
+                }
+                let loaded_id = slot.as_ref().map(|process| process.plugin_id.as_str());
+                pending.retain(|id| loaded_id == Some(id.as_str()));
+                None
+            }
+        };
+        drop(slot);
+        if process.is_some() {
+            self.vram_demoted.store(false, Ordering::Release);
+        }
+        Some(process)
+    }
+
+    fn request_release_when_idle(&self, plugin_id: &str) -> bool {
+        if let Ok(mut resident) = self.resident.lock() {
+            if resident.plugin_id.as_deref() == Some(plugin_id) {
+                *resident = Resident::default();
+            }
+        }
+        if let Ok(mut speculation) = self.speculation.lock() {
+            if speculation
+                .latest
+                .as_ref()
+                .is_some_and(|(spec, _)| spec.plugin_id == plugin_id)
+            {
+                speculation.latest = None;
+            }
+        }
+        if let Ok(mut pending) = self.pending_release.lock() {
+            pending.insert(plugin_id.to_owned());
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        match self.try_take_pending_process_if_idle(Some(plugin_id)) {
+            Some(process) => {
+                terminate_process_sync(process);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn reclaim_pending_after_idle(&self) {
+        let has_pending = self
+            .pending_release
+            .lock()
+            .ok()
+            .is_some_and(|pending| !pending.is_empty());
+        if !has_pending {
+            return;
+        }
+        match self.try_take_pending_process_if_idle(None) {
+            Some(Some(mut process)) => {
+                let _ = process.child.start_kill();
+                crate::async_rt::spawn(async move {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(3), process.child.wait()).await;
+                });
+            }
+            Some(None) => {}
+            None => {
+                if self.arbiter.active_dictation.load(Ordering::SeqCst) == 0
+                    && std::ptr::eq(self, runtime())
+                {
+                    crate::async_rt::spawn(reclaim_pending_when_idle_async());
+                }
+            }
+        }
+    }
+}
+
+async fn reclaim_pending_when_idle_async() {
+    let rt = runtime();
+    let has_pending = rt
+        .pending_release
+        .lock()
+        .ok()
+        .is_some_and(|pending| !pending.is_empty());
+    if !has_pending || rt.arbiter.active_dictation.load(Ordering::SeqCst) > 0 {
+        return;
+    }
+    let mut slot = rt.process.lock().await;
+    if rt.arbiter.active_dictation.load(Ordering::SeqCst) > 0 {
+        return;
+    }
+    let process = if let Ok(mut pending) = rt.pending_release.lock() {
+        let should_take = slot
+            .as_ref()
+            .is_some_and(|process| pending.contains(&process.plugin_id));
+        if should_take {
+            pending.clear();
+            slot.take()
+        } else {
+            let loaded_id = slot.as_ref().map(|process| process.plugin_id.as_str());
+            pending.retain(|id| loaded_id == Some(id.as_str()));
+            None
+        }
+    } else {
+        None
+    };
+    drop(slot);
+    if let Some(mut process) = process {
+        rt.vram_demoted.store(false, Ordering::Release);
+        let _ = process.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(3), process.child.wait()).await;
+    }
+}
+
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| Runtime {
-        process: tokio::sync::Mutex::new(None),
-        ime_process: tokio::sync::Mutex::new(None),
-        memo: Mutex::new(None),
-        speculation: Mutex::new(Speculation::default()),
-        next_id: AtomicU64::new(1),
-        last_used: Mutex::new(Instant::now()),
-        resident: Mutex::default(),
-        arbiter: PriorityArbiter::default(),
-        ime_arbiter: PriorityArbiter::default(),
-        asr_gpu: Mutex::default(),
-        metrics: Mutex::default(),
-    })
+    RUNTIME.get_or_init(Runtime::new)
 }
 
 fn model_path(spec: &LocalModelSpec) -> Result<PathBuf, String> {
@@ -1134,7 +1108,7 @@ fn ime_arbiter_for(is_dedicated: bool) -> &'static PriorityArbiter {
 
 /// 查询当前已加载的专属轻量输入法模型名称与是否运行在 GPU 上（非阻塞）。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn active_ime_model_name() -> Option<(String, bool)> {
+pub fn active_ime_model_name() -> Option<(String, bool)> {
     let mut slot = runtime().ime_process.try_lock().ok()?;
     let process = slot.as_mut()?;
     if !matches!(process.child.try_wait(), Ok(None)) {
@@ -1145,7 +1119,7 @@ pub(crate) fn active_ime_model_name() -> Option<(String, bool)> {
 
 /// 加载并常驻专属轻量输入法模型（独立 `sayit-llm` 子进程，2048 上下文、低显存占用）。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) async fn ensure_ime_model_loaded(model: PathBuf) -> Result<(String, bool), String> {
+pub async fn ensure_ime_model_loaded(model: PathBuf) -> Result<(String, bool), String> {
     let mut slot = runtime().ime_process.lock().await;
     let reusable = slot
         .as_mut()
@@ -1173,7 +1147,7 @@ pub(crate) async fn ensure_ime_model_loaded(model: PathBuf) -> Result<(String, b
 }
 
 /// 同步释放专属轻量输入法模型进程并回收显存。
-pub(crate) fn release_ime_model() {
+pub fn release_ime_model() {
     let process = std::thread::scope(|scope| {
         scope
             .spawn(|| runtime().ime_process.blocking_lock().take())
@@ -1186,19 +1160,19 @@ pub(crate) fn release_ime_model() {
 
 /// 供输入法自动增强（重排/续写/前缀预热）判断是否已有 GPU 本地模型就绪驻留。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_ime_gpu_ready() -> bool {
+pub fn is_ime_gpu_ready() -> bool {
     get_ime_ready_link(true).is_some()
 }
 
 /// 供输入法主动快捷键纠错判断是否已有本地模型进程就绪驻留（不冷加载）。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_ime_model_ready() -> bool {
+pub fn is_ime_model_ready() -> bool {
     get_ime_ready_link(false).is_some()
 }
 
 /// 低优先级预热屏幕上下文前缀状态快照（仅 GPU 就绪驻留时执行，不刷新闲置回收时间戳以外的资源占用）。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) async fn warm_ime_prefix(prefix_key: String, prefix: String) -> Result<bool, String> {
+pub async fn warm_ime_prefix(prefix_key: String, prefix: String) -> Result<bool, String> {
     let Some((link, is_dedicated)) = get_ime_ready_link(true) else {
         return Ok(false);
     };
@@ -1232,7 +1206,7 @@ pub(crate) async fn warm_ime_prefix(prefix_key: String, prefix: String) -> Resul
 /// 复用屏幕前缀状态快照对 Top-K 候选执行单次前向平均 logprob 打分。
 /// 仅在模型已在 GPU/Apple Silicon 就绪驻留且无语音抢占时运行；超时或被抢占直接返回 `Ok(None)`。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) async fn score_ime_candidates(
+pub async fn score_ime_candidates(
     prefix_key: Option<String>,
     screen_prefix: Option<String>,
     prefix: String,
@@ -1290,7 +1264,7 @@ pub(crate) async fn score_ime_candidates(
 
 /// 复用屏幕前缀快照执行极短句末灰字续写（12~24 token + 停用标点截断，仅 GPU 驻留时触发）。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) async fn complete_ime_text(
+pub async fn complete_ime_text(
     prefix_key: Option<String>,
     head: String,
     body: String,
@@ -1342,7 +1316,7 @@ pub(crate) async fn complete_ime_text(
 
 /// 用户主动按快捷键触发的错拼音/同音专词整句纠错（高于自动重排与续写，低于语音听写，不冷加载）。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) async fn correct_ime_sentence(
+pub async fn correct_ime_sentence(
     prefix_key: Option<String>,
     head: String,
     body: String,
@@ -1436,7 +1410,7 @@ async fn spawn_process(
     let stdout = child.stdout.take().ok_or("本地整理模型进程没有输出管道")?;
     let stderr = child.stderr.take().ok_or("本地整理模型进程没有错误输出管道")?;
     // 推理库只把警告和错误写到这里，比如显存不够时的原因。使用 engineLog 键避免被通用 message 脱敏规则误杀，同时脱敏路径中的本机用户名。
-    tauri::async_runtime::spawn(async move {
+    crate::async_rt::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
@@ -1451,7 +1425,7 @@ async fn spawn_process(
         }
     });
     let (commands, mut queue) = mpsc::unbounded_channel::<String>();
-    tauri::async_runtime::spawn(async move {
+    crate::async_rt::spawn(async move {
         while let Some(line) = queue.recv().await {
             if stdin.write_all(line.as_bytes()).await.is_err()
                 || stdin.write_all(b"\n").await.is_err()
@@ -1463,7 +1437,7 @@ async fn spawn_process(
     });
     let replies: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();
     let reader_replies = replies.clone();
-    tauri::async_runtime::spawn(async move {
+    crate::async_rt::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(reply) = serde_json::from_str::<Value>(&line) else {
@@ -1498,8 +1472,12 @@ async fn spawn_process(
     let gpu_device = loaded["gpuDevice"].as_str().map(str::to_string);
     let gpu_total_mb = loaded["gpuTotalMb"].as_u64().unwrap_or(0);
     let gpu_free_mb = loaded["gpuFreeMb"].as_u64().unwrap_or(0);
+    let gpu_local_used_mb = loaded["gpuLocalUsedMb"].as_u64().unwrap_or(0);
+    let gpu_non_local_used_mb = loaded["gpuNonLocalUsedMb"].as_u64().unwrap_or(0);
+    let vram_reserved_mb = loaded["vramReservedMb"].as_u64().unwrap_or(0);
     let load_ms = loaded["loadMs"].as_u64().unwrap_or(0);
     if log_event == "localLlm.loaded" {
+        runtime().vram_demoted.store(false, Ordering::Release);
         if let Ok(mut metrics) = runtime().metrics.lock() {
             metrics.last_load = Some(LoadSample {
                 plugin_id: plugin_id.clone(),
@@ -1522,6 +1500,9 @@ async fn spawn_process(
             "gpuDevice": gpu_device,
             "gpuTotalMb": gpu_total_mb,
             "gpuFreeMb": gpu_free_mb,
+            "gpuLocalUsedMb": gpu_local_used_mb,
+            "gpuNonLocalUsedMb": gpu_non_local_used_mb,
+            "vramReservedMb": vram_reserved_mb,
         }),
     );
     Ok(Process {
@@ -1586,7 +1567,7 @@ fn ensure_idle_reaper_running() {
         )
         .is_ok()
     {
-        tauri::async_runtime::spawn(release_when_idle());
+        crate::async_rt::spawn(release_when_idle());
     }
 }
 
@@ -1625,6 +1606,7 @@ async fn release_when_idle() {
         }
         // 丢掉句柄即结束进程，显存随之释放；同样在锁内清零标志并解除 Drop 守卫，保证与 ensure_loaded 原子交接。
         *process = None;
+        runtime().clear_pending_release(None);
         IDLE_REAPER_RUNNING.store(false, std::sync::atomic::Ordering::Release);
         guard.disarm();
         return;
@@ -1721,6 +1703,20 @@ async fn run(
     let forward_passes = reply["forwardPasses"].as_u64().unwrap_or(0);
     let prompt_ms = reply["promptMs"].as_f64().unwrap_or(0.0);
     let generate_ms = reply["generateMs"].as_f64().unwrap_or(0.0);
+    let vram_demoted = reply["vramDemoted"].as_bool() == Some(true);
+    if vram_demoted {
+        runtime().vram_demoted.store(true, Ordering::Release);
+        crate::application::diagnostics::event(
+            "warn",
+            "localLlm.vramDemoted",
+            json!({
+                "pluginId": spec.plugin_id,
+                "gpuLocalUsedMb": reply["gpuLocalUsedMb"].as_u64().unwrap_or(0),
+                "gpuNonLocalUsedMb": reply["gpuNonLocalUsedMb"].as_u64().unwrap_or(0),
+                "generateMs": generate_ms,
+            }),
+        );
+    }
     crate::application::diagnostics::event(
         "info",
         "localLlm.run",
@@ -1734,6 +1730,7 @@ async fn run(
             "promptMs": prompt_ms,
             "generateMs": generate_ms,
             "previousChars": previous.chars().count(),
+            "vramDemoted": vram_demoted,
         }),
     );
     if !speculative {
@@ -1772,9 +1769,7 @@ async fn run_task(
     source: &str,
     max_tokens: usize,
 ) -> Result<String, String> {
-    let _dictation_guard = runtime()
-        .arbiter
-        .enter_dictation(TaskPriority::DictationFinal);
+    let _dictation_guard = runtime().enter_dictation(TaskPriority::DictationFinal);
     if let Ok(mut speculation) = runtime().speculation.lock() {
         speculation.latest = None;
     }
@@ -1811,10 +1806,8 @@ async fn run_task(
 
 /// 整理一段听写原文。输入带意图时，结果里是模型判断的意图。
 /// 对超出本地模型舒适区长度的纯听写，自动按句界与话题分块并经 `<screen>` 滚动传入前文尾段，防止长文吞句。
-pub(crate) async fn polish(spec: &LocalModelSpec, input: &PolishInput) -> Result<Polished, String> {
-    let _dictation_guard = runtime()
-        .arbiter
-        .enter_dictation(TaskPriority::DictationFinal);
+pub async fn polish(spec: &LocalModelSpec, input: &PolishInput) -> Result<Polished, String> {
+    let _dictation_guard = runtime().enter_dictation(TaskPriority::DictationFinal);
     // 正式请求到了，排队等着的预先整理不用再跑；正在跑的那次，推理进程收到这条命令就会停下。
     if let Ok(mut speculation) = runtime().speculation.lock() {
         speculation.latest = None;
@@ -1855,7 +1848,7 @@ pub(crate) async fn polish(spec: &LocalModelSpec, input: &PolishInput) -> Result
 }
 
 /// v12 显式任务：单句字幕/语音翻译。
-pub(crate) async fn subtitle_translate(
+pub async fn subtitle_translate(
     spec: &LocalModelSpec,
     text: &str,
     source_lang: &str,
@@ -1867,7 +1860,7 @@ pub(crate) async fn subtitle_translate(
 }
 
 /// v12 显式任务：口播转写字幕语义断句与轻校对。
-pub(crate) async fn subtitle_optimize(
+pub async fn subtitle_optimize(
     spec: &LocalModelSpec,
     chunk: &str,
     hotwords: &[String],
@@ -1881,7 +1874,7 @@ pub(crate) async fn subtitle_optimize(
 }
 
 /// v12 显式任务：录音/会议转写纪要总结。
-pub(crate) async fn summarize(
+pub async fn summarize(
     spec: &LocalModelSpec,
     transcript: &str,
     hotwords: &[String],
@@ -1892,7 +1885,10 @@ pub(crate) async fn summarize(
 }
 
 /// 设置要常驻的模型包并立即加载；`None` 取消常驻，已加载的进程按闲置时间照常回收。
-pub(crate) fn set_resident(spec: Option<LocalModelSpec>, app: &tauri::AppHandle) {
+pub fn set_resident_with_notifier(
+    spec: Option<LocalModelSpec>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
     let plugin_id = spec.as_ref().map(|spec| spec.plugin_id.clone());
     let already_loaded = plugin_id.as_deref().is_some_and(has_loaded_plugin);
     if let Ok(mut resident) = runtime().resident.lock() {
@@ -1910,8 +1906,8 @@ pub(crate) fn set_resident(spec: Option<LocalModelSpec>, app: &tauri::AppHandle)
     let Some(spec) = spec else {
         return;
     };
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
+    runtime().clear_pending_release(Some(&spec.plugin_id));
+    crate::async_rt::spawn(async move {
         let error = ensure_loaded(&spec).await.err();
         let still_wanted = if let Ok(mut resident) = runtime().resident.lock() {
             if resident.plugin_id.as_deref() == Some(&spec.plugin_id) {
@@ -1925,18 +1921,31 @@ pub(crate) fn set_resident(spec: Option<LocalModelSpec>, app: &tauri::AppHandle)
             false
         };
         if !still_wanted {
-            // 后台加载期间已被取消常驻、让出或停用：立即释放刚加载的进程，防止残留占显存。
-            let _ = release_if_idle(&spec.plugin_id);
+            // 后台加载期间已被取消常驻、让出或停用：立即释放或待在途推理结束后回收，防止残留占显存。
+            let _ = request_release_when_idle(&spec.plugin_id);
         }
-        use tauri::Emitter;
-        if let Err(error) = app.emit("plugin-registry-changed", ()) {
-            eprintln!("[local-llm] 通知常驻状态失败：{error}");
+        if let Some(notify) = on_change {
+            notify();
         }
     });
 }
 
+#[cfg(not(sayit_sdk_host))]
+pub(crate) fn set_resident(spec: Option<LocalModelSpec>, app: &tauri::AppHandle) {
+    let app = app.clone();
+    set_resident_with_notifier(
+        spec,
+        Some(Arc::new(move || {
+            use tauri::Emitter;
+            if let Err(error) = app.emit("plugin-registry-changed", ()) {
+                eprintln!("[local-llm] 通知常驻状态失败：{error}");
+            }
+        })),
+    );
+}
+
 /// 错峰等待加载新润色模型前，若当前常驻意图指向另一个旧模型，立即清除旧常驻意图。
-pub(crate) fn clear_resident_if_different(expected_plugin_id: &str) {
+pub fn clear_resident_if_different(expected_plugin_id: &str) {
     if let Ok(mut resident) = runtime().resident.lock() {
         if resident
             .plugin_id
@@ -1949,7 +1958,7 @@ pub(crate) fn clear_resident_if_different(expected_plugin_id: &str) {
 }
 
 /// 插件面板显示的常驻/自动待命状态。
-pub(crate) fn residency(spec: &LocalModelSpec) -> super::local_asr::cache::ResidencyStatus {
+pub fn residency(spec: &LocalModelSpec) -> super::local_asr::cache::ResidencyStatus {
     let status = |state: &str, error| super::local_asr::cache::ResidencyStatus { state: state.into(), error };
     // 进程锁只在加载期间被长时间占着，拿不到就是正在加载。
     let loaded = runtime().process.try_lock().map(|mut slot| {
@@ -1977,22 +1986,124 @@ pub(crate) fn residency(spec: &LocalModelSpec) -> super::local_asr::cache::Resid
 }
 
 /// 检查本地整理模型当前是否正在推理或加载中（包含选区编辑、智能助手、字幕优化等非音频路径）。
-pub(crate) fn is_busy() -> bool {
+pub fn is_busy() -> bool {
     runtime().arbiter.active_dictation.load(Ordering::Acquire) > 0
         || runtime().process.try_lock().is_err()
 }
 
 /// 检查指定插件的本地整理模型当前是否实际驻留在子进程中（包括自动待命与 LINGER 态）。
-pub(crate) fn has_loaded_plugin(plugin_id: &str) -> bool {
-    runtime().process.try_lock().is_ok_and(|mut slot| {
-        slot.as_mut().is_some_and(|process| {
-            process.plugin_id == plugin_id && matches!(process.child.try_wait(), Ok(None))
-        })
-    })
+pub fn has_loaded_plugin(plugin_id: &str) -> bool {
+    runtime().has_loaded_plugin(plugin_id)
+}
+
+/// 消费一次推理期触发的 WDDM 显存换出加急标志（非阻塞），避免持续打穿 30 秒探针节流。
+#[cfg(windows)]
+pub fn take_vram_demoted_flag() -> bool {
+    runtime().vram_demoted.swap(false, Ordering::AcqRel)
+}
+
+/// 在空闲状态下向已驻留的 GPU `sayit-llm` 子进程发送轻量 `health` 探针，实时核验是否仍处于
+/// Windows WDDM 共享内存换出态；确认换出时返回当前可随重启归还的 `gpuLocalUsedMb`。
+/// 绝不阻塞在途推理，也不刷新 `last_used` 闲置计时。
+#[cfg(windows)]
+pub fn probe_vram_demoted_if_idle(plugin_id: &str) -> Option<u64> {
+    if is_busy() {
+        return None;
+    }
+    let link = {
+        let Ok(mut slot) = runtime().process.try_lock() else {
+            return None;
+        };
+        let Some(process) = slot.as_mut() else {
+            runtime().vram_demoted.store(false, Ordering::Release);
+            return None;
+        };
+        if process.plugin_id != plugin_id
+            || !process.on_gpu
+            || !matches!(process.child.try_wait(), Ok(None))
+        {
+            runtime().vram_demoted.store(false, Ordering::Release);
+            return None;
+        }
+        process.link.clone()
+    };
+    let reply = crate::async_rt::block_on(async {
+        tokio::time::timeout(
+            Duration::from_millis(1_000),
+            send(&link, json!({"op": "health"})),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    })?;
+    if reply["vramDemoted"].as_bool() == Some(true) {
+        let local_used_mb = reply["gpuLocalUsedMb"].as_u64().unwrap_or(0);
+        crate::application::diagnostics::event(
+            "warn",
+            "localLlm.vramDemoted",
+            json!({
+                "pluginId": plugin_id,
+                "source": "healthProbe",
+                "gpuLocalUsedMb": local_used_mb,
+                "gpuNonLocalUsedMb": reply["gpuNonLocalUsedMb"].as_u64().unwrap_or(0),
+            }),
+        );
+        return Some(local_used_mb);
+    }
+    runtime().vram_demoted.store(false, Ordering::Release);
+    None
+}
+
+/// 空闲时仅在目标模型进程实际存活且被释放后才重建该常驻进程，绝不复活已被卸载/停用的模型。
+#[cfg(windows)]
+pub fn reload_resident_if_idle_with_notifier(
+    spec: LocalModelSpec,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> bool {
+    if runtime().arbiter.active_dictation.load(Ordering::Acquire) > 0 {
+        return false;
+    }
+    let process = match runtime().process.try_lock() {
+        Ok(mut slot) => {
+            let live_match = slot.as_mut().is_some_and(|process| {
+                process.plugin_id == spec.plugin_id
+                    && process.on_gpu
+                    && matches!(process.child.try_wait(), Ok(None))
+            });
+            live_match.then(|| slot.take()).flatten()
+        }
+        Err(_) => return false,
+    };
+    let Some(process) = process else {
+        return false;
+    };
+    runtime().vram_demoted.store(false, Ordering::Release);
+    terminate_process_sync(Some(process));
+    if let Ok(mut resident) = runtime().resident.lock() {
+        if resident.plugin_id.as_deref() == Some(&spec.plugin_id) {
+            *resident = Resident::default();
+        }
+    }
+    set_resident_with_notifier(Some(spec), on_change);
+    true
+}
+
+#[cfg(all(windows, not(sayit_sdk_host)))]
+pub(crate) fn reload_resident_if_idle(spec: LocalModelSpec, app: &tauri::AppHandle) -> bool {
+    let app = app.clone();
+    reload_resident_if_idle_with_notifier(
+        spec,
+        Some(Arc::new(move || {
+            use tauri::Emitter;
+            if let Err(error) = app.emit("plugin-registry-changed", ()) {
+                eprintln!("[local-llm] 通知常驻状态失败：{error}");
+            }
+        })),
+    )
 }
 
 /// 仅在当前无活跃推理且未在加载中时结束指定模型子进程，返回是否已确认处于释放状态。
-pub(crate) fn release_if_idle(plugin_id: &str) -> bool {
+pub fn release_if_idle(plugin_id: &str) -> bool {
     if runtime().arbiter.active_dictation.load(Ordering::Acquire) > 0 {
         return false;
     }
@@ -2005,23 +2116,75 @@ pub(crate) fn release_if_idle(plugin_id: &str) -> bool {
         }
         Err(_) => return false,
     };
+    runtime().clear_pending_release(Some(plugin_id));
+    if process.is_some() {
+        runtime().vram_demoted.store(false, Ordering::Release);
+    }
+    terminate_process_sync(process);
+    true
+}
+
+/// 取消常驻或用户点击「立即释放」时调用：当前无在途推理与加载时立即结束子进程；
+/// 若当前有推理或加载在进行，仅清除常驻意图并标记待回收，待活跃推理结束归零后自动回收，绝不强杀在途任务。
+pub fn request_release_when_idle(plugin_id: &str) -> bool {
+    runtime().request_release_when_idle(plugin_id)
+}
+
+/// 仅在当前无活跃听写/整理推理且未在加载中时释放非目标的本地润色子进程（不触碰独立输入法模型）。
+/// 返回 `true` 表示已确认不存在多余的润色子进程；返回 `false` 表示当前正忙，需稍后重试。
+pub fn release_polish_if_idle(keep_plugin_id: Option<&str>) -> bool {
+    if let Ok(mut resident) = runtime().resident.lock() {
+        if keep_plugin_id.is_none() || resident.plugin_id.as_deref() != keep_plugin_id {
+            *resident = Resident::default();
+        }
+    }
+    if let Ok(mut speculation) = runtime().speculation.lock() {
+        if speculation
+            .latest
+            .as_ref()
+            .is_some_and(|(spec, _)| keep_plugin_id.is_none_or(|keep| spec.plugin_id != keep))
+        {
+            speculation.latest = None;
+        }
+    }
+    if runtime().arbiter.active_dictation.load(Ordering::Acquire) > 0 {
+        return false;
+    }
+    let process = match runtime().process.try_lock() {
+        Ok(mut slot) => {
+            let obsolete = slot.as_ref().is_some_and(|process| {
+                keep_plugin_id.is_none_or(|keep| process.plugin_id != keep)
+            });
+            obsolete.then(|| slot.take()).flatten()
+        }
+        Err(_) => return false,
+    };
+    if let Ok(mut pending) = runtime().pending_release.lock() {
+        pending.retain(|id| keep_plugin_id == Some(id.as_str()));
+    }
+    if process.is_some() {
+        runtime().vram_demoted.store(false, Ordering::Release);
+    }
     terminate_process_sync(process);
     true
 }
 
 /// 听写一开始就把模型加载好，说话的时间正好用来加载。识别模型在关键路径上，先等它加载完。
-pub(crate) async fn prewarm(spec: &LocalModelSpec) -> Result<(), String> {
+pub async fn prewarm(spec: &LocalModelSpec) -> Result<(), String> {
     if let Ok(mut speculation) = runtime().speculation.lock() {
         speculation.load_failed = false;
     }
+    #[cfg(not(sayit_sdk_host))]
     super::local_asr::opening::settled().await;
-    ensure_loaded(spec).await.map(drop)
+    ensure_loaded(spec).await?;
+    runtime().reclaim_pending_after_idle();
+    Ok(())
 }
 
 /// 边说边整理已经识别出的文字，松手时上一版结果可以直接当草稿，只需补算最后一段。
 /// 同一时间只跑一次；跑的过程中文字又变了，就在跑完后接着整理最新的。
 /// 模型在处理器上时不做：会和语音识别抢算力。还没有识别文字（`input.text` 为空）时只预热提示词开头。
-pub(crate) fn speculate(spec: LocalModelSpec, input: PolishInput) {
+pub fn speculate(spec: LocalModelSpec, input: PolishInput) {
     // 超长口述在松手后会走分块滚动润色，边说边整段预跑没有草稿复用价值。
     if should_chunk_dictation(&spec, &input) {
         return;
@@ -2038,7 +2201,7 @@ pub(crate) fn speculate(spec: LocalModelSpec, input: PolishInput) {
     }
     speculation.running = true;
     drop(speculation);
-    tauri::async_runtime::spawn(async {
+    crate::async_rt::spawn(async {
         loop {
             let next = runtime().speculation.lock().ok().and_then(|mut speculation| {
                 let next = speculation.latest.take();
@@ -2046,9 +2209,7 @@ pub(crate) fn speculate(spec: LocalModelSpec, input: PolishInput) {
                 next
             });
             let Some((spec, input)) = next else { break };
-            let _dictation_guard = runtime()
-                .arbiter
-                .enter_dictation(TaskPriority::DictationSpeculative);
+            let _dictation_guard = runtime().enter_dictation(TaskPriority::DictationSpeculative);
             let loaded = ensure_loaded(&spec).await;
             if !loaded.as_ref().is_ok_and(|(_, on_gpu)| *on_gpu) {
                 if let Ok(mut speculation) = runtime().speculation.lock() {
@@ -2118,12 +2279,13 @@ fn terminate_process_sync(process: Option<Process>) {
 /// 结束推理进程并等它真正退出：它内存映射着模型文件，不退出的话文件删不掉也换不了。
 /// 卸载、停用、重装、重新下载模型包和迁移数据目录之前调用；应用退出时也调用。
 /// 给了 `plugin_id` 时只在加载的正是这个模型包时才动。
-pub(crate) fn release(plugin_id: Option<&str>) {
+pub fn release(plugin_id: Option<&str>) {
     if let Ok(mut resident) = runtime().resident.lock() {
         if plugin_id.is_none() || resident.plugin_id.as_deref() == plugin_id {
             *resident = Resident::default();
         }
     }
+    runtime().clear_pending_release(plugin_id);
     if plugin_id.is_none() {
         release_ime_model();
     }
@@ -2141,12 +2303,124 @@ pub(crate) fn release(plugin_id: Option<&str>) {
             .ok()
             .flatten()
     });
+    if process.is_some() || plugin_id.is_none() {
+        runtime().vram_demoted.store(false, Ordering::Release);
+    }
     terminate_process_sync(process);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spawn_dummy_process(plugin_id: &str) -> Process {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        };
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn dummy child process");
+        let (commands, _rx) = mpsc::unbounded_channel();
+        Process {
+            child,
+            plugin_id: plugin_id.to_owned(),
+            model: PathBuf::from("dummy.gguf"),
+            on_gpu: true,
+            link: Link {
+                commands,
+                replies: Arc::default(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn request_release_when_idle_defers_during_inference_and_reclaims_on_guard_drop() {
+        let rt = Runtime::new();
+        let id = "official.llama-polish-4b";
+
+        // 1. 存在在途推理时，取消常驻并请求立即释放不得强杀子进程，仅清除常驻意图并登记待回收。
+        *rt.process.lock().await = Some(spawn_dummy_process(id));
+        rt.resident.lock().unwrap().plugin_id = Some(id.into());
+        let g1 = rt.enter_dictation(TaskPriority::DictationFinal);
+        let g2 = rt.enter_dictation(TaskPriority::DictationSpeculative);
+
+        assert!(!rt.request_release_when_idle(id));
+        assert!(rt.resident.lock().unwrap().plugin_id.is_none());
+        assert!(rt.has_loaded_plugin(id));
+        assert!(rt.pending_release.lock().unwrap().contains(id));
+
+        // 仍有其他活跃推理时继续保持存活。
+        drop(g1);
+        assert!(rt.has_loaded_plugin(id));
+
+        // 最后一个推理守卫释放后立即自动回收进程并清空待回收标记。
+        drop(g2);
+        assert!(!rt.has_loaded_plugin(id));
+        assert!(rt.process.lock().await.is_none());
+        assert!(rt.pending_release.lock().unwrap().is_empty());
+
+        // 2. 空闲时调用应立即同步释放进程。
+        *rt.process.lock().await = Some(spawn_dummy_process(id));
+        assert!(rt.request_release_when_idle(id));
+        assert!(rt.process.lock().await.is_none());
+        assert!(rt.pending_release.lock().unwrap().is_empty());
+
+        // 3. 在途推理期间重新恢复常驻（清掉 pending_release）后，推理结束不得误杀。
+        *rt.process.lock().await = Some(spawn_dummy_process(id));
+        let g3 = rt.enter_dictation(TaskPriority::DictationFinal);
+        assert!(!rt.request_release_when_idle(id));
+        rt.clear_pending_release(Some(id));
+        drop(g3);
+        assert!(rt.has_loaded_plugin(id));
+        assert!(rt.request_release_when_idle(id));
+        assert!(rt.process.lock().await.is_none());
+    }
+
+    #[test]
+    fn release_polish_if_idle_clears_mismatched_resident_and_keeps_target() {
+        {
+            let mut resident = runtime().resident.lock().unwrap();
+            *resident = Resident {
+                plugin_id: Some("local-polish-4b".into()),
+                loading: false,
+                load_error: None,
+            };
+        }
+        assert!(release_polish_if_idle(Some("local-polish-4b")));
+        assert_eq!(
+            runtime().resident.lock().unwrap().plugin_id.as_deref(),
+            Some("local-polish-4b")
+        );
+
+        assert!(release_polish_if_idle(Some("local-polish-1.7b")));
+        assert_eq!(runtime().resident.lock().unwrap().plugin_id, None);
+
+        {
+            let mut resident = runtime().resident.lock().unwrap();
+            *resident = Resident {
+                plugin_id: Some("local-polish-4b".into()),
+                loading: false,
+                load_error: None,
+            };
+        }
+        assert!(release_polish_if_idle(None));
+        assert_eq!(runtime().resident.lock().unwrap().plugin_id, None);
+    }
 
     /// 松手后的整段重识别常在开头改字，上一版结果仍要能当草稿；换成另一段话时不用。
     #[test]
@@ -2515,7 +2789,7 @@ mod tests {
             params: json!({"model": model.file_name().unwrap().to_string_lossy()}),
         };
         let input = |text: &str| PolishInput::new("assistant", "", &["SDK".into()], "", "", text);
-        tauri::async_runtime::block_on(async {
+        crate::async_rt::block_on(async {
             let first = "嗯就是那个导出功能啊我导出的时候它好像就是卡住了然后过了一会才好";
             let partial = polish(&spec, &input(first)).await.unwrap().text;
             assert!(partial.contains("导出功能") && !partial.contains("嗯就是"), "{partial}");

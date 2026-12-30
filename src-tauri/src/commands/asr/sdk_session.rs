@@ -281,7 +281,7 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
-fn realtime_input_with_customization(
+pub(crate) fn realtime_input_with_customization(
     profile: &ProviderProfile,
     model: &str,
     customization: &crate::providers::RequestCustomization,

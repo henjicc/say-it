@@ -319,18 +319,12 @@ function CredentialsGroup({ profile }: { profile: ProviderProfile }) {
       }
       return;
     }
-    if (trimmed === savedDisplayNameRef.current) {
-      if (nameDraftRef.current === rawValue) {
-        nameDirtyRef.current = false;
-        if (rawValue !== trimmed) {
-          nameDraftRef.current = trimmed;
-          setNameDraft(trimmed);
-        }
-      }
-      return;
-    }
     try {
-      await enqueueProviderTask(profile.id, () => renameProvider(profile.id, trimmed));
+      await enqueueProviderTask(profile.id, async () => {
+        // 编辑期间前一个改名任务可能尚未返回，轮到本次保存时再对照最新名称。
+        const latest = useProviderStore.getState().profiles.find((item) => item.id === profile.id);
+        if (trimmed !== latest?.displayName) await renameProvider(profile.id, trimmed);
+      });
       if (nameDraftRef.current === rawValue) {
         nameDirtyRef.current = false;
         if (rawValue !== trimmed) {

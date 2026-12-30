@@ -42,26 +42,53 @@ export function cargoPackageVersion(toml) {
   return section && /^version\s*=\s*"([^"]+)"/m.exec(section)?.[1];
 }
 
-function main() {
-  const root = process.cwd();
+/** `Cargo.lock` 里指定 `[[package]]` 的 `version`（同名时优先无 `source` 的工作区本地包）。 */
+export function cargoLockPackageVersion(lockText, packageName) {
+  if (typeof lockText !== "string" || !packageName) return undefined;
+  const blocks = lockText.split(/^\[\[package\]\]\s*$/m).slice(1);
+  let fallback;
+  for (const block of blocks) {
+    const body = block.split(/^\[(?!\[)/m)[0];
+    const nameMatch = /^name\s*=\s*"([^"]+)"/m.exec(body);
+    if (nameMatch?.[1] !== packageName) continue;
+    const versionMatch = /^version\s*=\s*"([^"]+)"/m.exec(body);
+    if (!versionMatch?.[1]) continue;
+    if (!/^source\s*=/m.test(body)) {
+      return versionMatch[1];
+    }
+    fallback ??= versionMatch[1];
+  }
+  return fallback;
+}
+
+/** 读取仓库内所有受发布版本校验约束的版本号映射。 */
+export function readRepoReleaseVersions(root = process.cwd()) {
   const readJson = (file) => JSON.parse(fs.readFileSync(path.join(root, file), "utf8"));
   const pkg = readJson("package.json");
   const lock = readJson("package-lock.json");
   const tauriConf = readJson("src-tauri/tauri.conf.json");
   const cargoToml = fs.readFileSync(path.join(root, "src-tauri/Cargo.toml"), "utf8");
+  const cargoLock = fs.readFileSync(path.join(root, "src-tauri/Cargo.lock"), "utf8");
+  const nativeCargoToml = fs.readFileSync(path.join(root, "native/Cargo.toml"), "utf8");
+  const nativeCargoLock = fs.readFileSync(path.join(root, "native/Cargo.lock"), "utf8");
+  return {
+    "package.json": pkg.version,
+    "package-lock.json": lock.version,
+    'package-lock.json packages[""]': lock.packages?.[""]?.version,
+    "src-tauri/tauri.conf.json": tauriConf.version,
+    "src-tauri/Cargo.toml": cargoPackageVersion(cargoToml),
+    "src-tauri/Cargo.lock (say-it)": cargoLockPackageVersion(cargoLock, "say-it"),
+    "native/Cargo.toml": cargoPackageVersion(nativeCargoToml),
+    "native/Cargo.lock (sayit-nsh)": cargoLockPackageVersion(nativeCargoLock, "sayit-nsh"),
+  };
+}
+
+function main() {
+  const root = process.cwd();
+  const versions = readRepoReleaseVersions(root);
   const changelog = fs.readFileSync(path.join(root, "CHANGELOG.md"), "utf8");
-  const tag = process.argv[2] || `v${pkg.version}`;
-  const version = verifyReleaseVersion(
-    tag,
-    {
-      "package.json": pkg.version,
-      "package-lock.json": lock.version,
-      'package-lock.json packages[""]': lock.packages?.[""]?.version,
-      "src-tauri/tauri.conf.json": tauriConf.version,
-      "src-tauri/Cargo.toml": cargoPackageVersion(cargoToml),
-    },
-    changelog,
-  );
+  const tag = process.argv[2] || `v${versions["package.json"]}`;
+  const version = verifyReleaseVersion(tag, versions, changelog);
   verifyImeManifestAndLicenses(root);
   process.stdout.write(`版本、更新日志与 IME 清单/许可校验通过：${version}\n`);
 }

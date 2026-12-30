@@ -2,71 +2,79 @@
 // 接入 macOS InputMethodKit 后移除此标记。
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
-pub(crate) mod ai_completion;
-pub(crate) mod ai_correction;
-pub(crate) mod ai_rerank;
-pub(crate) mod dictionary;
-pub(crate) mod hotword_extractor;
-pub(crate) mod msime;
+pub mod ai_completion;
+pub mod ai_correction;
+pub mod ai_rerank;
+pub mod dictionary;
+pub mod hotword_extractor;
+pub mod msime;
 #[cfg(windows)]
-mod neural;
-pub(crate) mod protocol;
-pub(crate) mod screen_context;
-pub(crate) mod session;
+pub mod neural;
+pub mod pinyin_table;
+pub mod protocol;
+pub mod screen_context;
+pub mod session;
 
 #[cfg(windows)]
-pub(crate) mod installer_windows;
+pub mod installer_windows;
 #[cfg(windows)]
-pub(crate) mod ipc_windows;
+pub mod ipc_windows;
 #[cfg(not(windows))]
-pub(crate) mod unsupported;
-
-use std::sync::{Arc, Mutex};
+pub mod unsupported;
 
 use serde::Serialize;
-use tauri::{Emitter, Manager};
 
-use crate::ime::ai_completion::ImeAiCompleter;
-use crate::ime::ai_correction::ImeAiCorrector;
-use crate::ime::ai_rerank::ImeAiReranker;
-use crate::ime::msime::MsimeEngine;
-use crate::ime::screen_context::ImeScreenContextService;
-use crate::ime::session::{
-    CandidateUiUpdate, ImeCommitBridge, LoopbackEngine, SessionEvent, SessionManager,
-};
-use crate::persistence::save_persisted_state;
-use crate::state::{ImeSettings, RuntimeState};
+use crate::state::ImeSettings;
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) const IME_STATUS_CHANGED_EVENT: &str = "ime-status-changed";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ImeDownloadProgress {
-    pub(crate) filename: String,
-    pub(crate) downloaded_bytes: u64,
-    pub(crate) total_bytes: u64,
+pub struct ImeDownloadProgress {
+    pub filename: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ImeStatusSnapshot {
-    pub(crate) supported: bool,
-    pub(crate) enabled: bool,
-    pub(crate) registered: bool,
-    pub(crate) ipc_running: bool,
-    pub(crate) pipe_name: Option<String>,
-    pub(crate) phase: String,
-    pub(crate) active_sessions: usize,
-    pub(crate) focused_app: Option<String>,
-    pub(crate) ascii_mode: bool,
-    pub(crate) protected_field: bool,
-    pub(crate) download_progress: Option<ImeDownloadProgress>,
-    pub(crate) last_error: Option<String>,
-    pub(crate) dedicated_model: Option<String>,
-    pub(crate) neural_model: Option<String>,
-    pub(crate) neural_error: Option<String>,
-    pub(crate) settings: ImeSettings,
+pub struct ImeStatusSnapshot {
+    pub supported: bool,
+    pub enabled: bool,
+    pub registered: bool,
+    pub ipc_running: bool,
+    pub pipe_name: Option<String>,
+    pub phase: String,
+    pub active_sessions: usize,
+    pub focused_app: Option<String>,
+    pub ascii_mode: bool,
+    pub protected_field: bool,
+    pub download_progress: Option<ImeDownloadProgress>,
+    pub last_error: Option<String>,
+    pub dedicated_model: Option<String>,
+    pub neural_model: Option<String>,
+    pub neural_error: Option<String>,
+    pub settings: ImeSettings,
 }
+
+#[cfg(not(sayit_sdk_host))]
+mod desktop_runtime {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use tauri::{Emitter, Manager};
+
+    use crate::ime::ai_completion::ImeAiCompleter;
+    use crate::ime::ai_correction::ImeAiCorrector;
+    use crate::ime::ai_rerank::ImeAiReranker;
+    use crate::ime::msime::MsimeEngine;
+    use crate::ime::screen_context::ImeScreenContextService;
+    use crate::ime::session::{
+        CandidateUiUpdate, ImeCommitBridge, LoopbackEngine, SessionEvent, SessionManager,
+    };
+    use crate::persistence::save_persisted_state;
+    use crate::state::RuntimeState;
 
 pub(crate) struct ImeRuntime {
     pub(crate) sessions: Arc<SessionManager>,
@@ -1286,3 +1294,11 @@ mod tests {
         assert_eq!(*slot.lock().unwrap(), None);
     }
 }
+}
+
+#[cfg(not(sayit_sdk_host))]
+pub(crate) use desktop_runtime::{
+    build_status_snapshot, disable_ime, enable_ime, initialize_if_enabled,
+    restore_after_failed_migration, set_grammar_model_enabled, shutdown, suspend_for_migration,
+    sync_snippets, update_settings, ImeRuntime,
+};

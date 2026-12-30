@@ -225,8 +225,7 @@ impl Default for CredentialStoreHandle {
 }
 
 impl CredentialStoreHandle {
-    #[cfg(test)]
-    pub fn from_store(store: Arc<dyn CredentialStore>) -> Self {
+    pub(crate) fn from_store(store: Arc<dyn CredentialStore>) -> Self {
         Self(store)
     }
 

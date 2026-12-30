@@ -186,7 +186,7 @@ impl ImeAiCorrector {
     {
         let gen = self.bump_generation(session_id);
         let corrector = Arc::clone(self);
-        let handle = tauri::async_runtime::spawn(async move {
+        let handle = crate::async_rt::spawn(async move {
             if !crate::providers::local_llm::is_ime_model_ready() {
                 if corrector.is_current(session_id, gen) {
                     on_finished(session_id, key_revision, None);
@@ -225,7 +225,7 @@ impl ImeAiCorrector {
         });
         if let Ok(mut map) = self.inflight.lock() {
             if self.is_current(session_id, gen) {
-                map.insert(session_id, handle.inner().abort_handle());
+                map.insert(session_id, handle.abort_handle());
             } else {
                 handle.abort();
             }

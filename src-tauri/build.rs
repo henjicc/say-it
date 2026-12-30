@@ -1,4 +1,6 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(sayit_nsh_native)");
+    println!("cargo:rustc-check-cfg=cfg(sayit_sdk_host)");
     build_sdk_runtime_bridge();
     #[cfg(target_os = "macos")]
     build_macos_native_bridge();
@@ -59,6 +61,7 @@ fn build_macos_native_bridge() {
         "Metal",
         "ScreenCaptureKit",
         "Vision",
+        "WebKit",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

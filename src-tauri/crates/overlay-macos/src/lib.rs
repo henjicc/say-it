@@ -115,4 +115,17 @@ pub fn set_look(look: core::look::Look) {
     render::set_look(look);
 }
 
-pub use screens::{cursor_anchor, cursor_px, reference_size};
+/// 在主线程异步重断言所有可见原生浮层的窗口层级与空间归属并置顶，适配全屏与 Split View。
+pub fn raise_visible_panels() {
+    commit::raise_visible_panels_async();
+}
+
+/// 近期（450ms 内）是否发生过非激活原生浮层的点击、拖拽或滚动交互。
+pub fn recent_nonactivating_interaction() -> bool {
+    panel::recent_nonactivating_interaction()
+}
+
+pub use screens::{
+    all_monitor_rects, cursor_anchor, cursor_px, monitor_metrics_at, monitor_metrics_for_anchor,
+    point_on_any_monitor, primary_monitor_metrics, quartz_to_desktop_px, reference_size,
+};

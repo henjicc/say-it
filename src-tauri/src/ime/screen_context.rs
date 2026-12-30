@@ -11,19 +11,120 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+#[cfg(not(sayit_sdk_host))]
 use tauri::Manager;
 
+#[cfg(not(sayit_sdk_host))]
+use crate::active_app_context::{capture_for_ime_context, ActiveAppContextExtractionMethod};
 use crate::active_app_context::{
-    capture_for_ime_context, is_blocked_app_name, normalized_app_stem, redact_sensitive_text,
-    ActivationTarget, ActiveAppContextExtractionMethod, CaptureStatus, CapturedActiveAppContext,
-    BUILTIN_SENSITIVE_APPS,
+    is_blocked_app_name, normalized_app_stem, redact_sensitive_text, ActivationTarget,
+    CaptureStatus, CapturedActiveAppContext, BUILTIN_SENSITIVE_APPS,
 };
+use crate::application::learning::LearningRule;
 use crate::ime::hotword_extractor::{
     extract_hotwords_from_text, merge_with_personal_lexicon, PinyinTable, MAX_SCREEN_HOTWORDS,
 };
 use crate::ime::msime::{MsimeEngine, SessionHotwordEntry};
 use crate::ime::session::ImeSessionState;
-use crate::state::{ImeSettings, RuntimeState};
+use crate::providers::capabilities::HotwordEntry;
+use crate::state::ImeSettings;
+#[cfg(not(sayit_sdk_host))]
+use crate::state::RuntimeState;
+
+/// 屏幕上下文服务所需的宿主状态与原生抓取接口：隔离桌面端 `AppHandle`/`RuntimeState` 与独立 SDK 宿主。
+pub trait ScreenContextHost: Send + Sync + 'static {
+    fn ime_settings(&self) -> ImeSettings;
+    fn active_msime_engine(&self) -> Option<Arc<MsimeEngine>>;
+    fn focused_session_snapshot(&self) -> Option<ImeSessionState>;
+    fn effective_blocked_apps(&self) -> Vec<String>;
+    fn personal_lexicon(&self) -> (Vec<HotwordEntry>, Vec<LearningRule>);
+    fn capture_native_text(
+        &self,
+        target: ActivationTarget,
+        blocked: &[String],
+        cancel: &Arc<AtomicBool>,
+    ) -> CapturedActiveAppContext;
+    fn capture_window_ocr(
+        &self,
+        target: ActivationTarget,
+        blocked: &[String],
+        cancel: &Arc<AtomicBool>,
+    ) -> CapturedActiveAppContext;
+}
+
+#[cfg(not(sayit_sdk_host))]
+struct TauriScreenContextHost(tauri::AppHandle);
+
+#[cfg(not(sayit_sdk_host))]
+impl ScreenContextHost for TauriScreenContextHost {
+    fn ime_settings(&self) -> ImeSettings {
+        self.0
+            .state::<RuntimeState>()
+            .ime
+            .lock()
+            .map(|g| g.clone().normalized())
+            .unwrap_or_default()
+    }
+
+    fn active_msime_engine(&self) -> Option<Arc<MsimeEngine>> {
+        self.0
+            .state::<RuntimeState>()
+            .ime_runtime
+            .active_msime_engine()
+    }
+
+    fn focused_session_snapshot(&self) -> Option<ImeSessionState> {
+        self.0
+            .state::<RuntimeState>()
+            .ime_runtime
+            .sessions
+            .focused_session_snapshot()
+    }
+
+    fn effective_blocked_apps(&self) -> Vec<String> {
+        let state = self.0.state::<RuntimeState>();
+        effective_blocked_apps(&state)
+    }
+
+    fn personal_lexicon(&self) -> (Vec<HotwordEntry>, Vec<LearningRule>) {
+        let state = self.0.state::<RuntimeState>();
+        let global_hotwords = crate::application::customization::prefs(&state).hotwords;
+        let learning_rules = state
+            .learning_rules
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        (global_hotwords, learning_rules)
+    }
+
+    fn capture_native_text(
+        &self,
+        target: ActivationTarget,
+        blocked: &[String],
+        cancel: &Arc<AtomicBool>,
+    ) -> CapturedActiveAppContext {
+        capture_for_ime_context(
+            target,
+            blocked,
+            ActiveAppContextExtractionMethod::NativeText,
+            cancel,
+        )
+    }
+
+    fn capture_window_ocr(
+        &self,
+        target: ActivationTarget,
+        blocked: &[String],
+        cancel: &Arc<AtomicBool>,
+    ) -> CapturedActiveAppContext {
+        capture_for_ime_context(
+            target,
+            blocked,
+            ActiveAppContextExtractionMethod::Ocr,
+            cancel,
+        )
+    }
+}
 
 /// 缓存给 L2 AI 层复用的屏幕摘要上限（字符数）。
 const MAX_SUMMARY_CHARS: usize = 1_000;
@@ -63,14 +164,14 @@ const CODE_EDITOR_APPS: &[&str] = &[
 
 /// 缓存在内存中的当前脱敏屏幕摘要，供候选重排、续写与纠错复用。
 #[derive(Clone, Debug)]
-pub(crate) struct CachedScreenContext {
-    pub(crate) window_key: (u64, u32),
-    pub(crate) context_key: String,
-    pub(crate) app_name: String,
-    pub(crate) window_title: Option<String>,
-    pub(crate) summary: String,
-    pub(crate) is_code_editor: bool,
-    pub(crate) updated_at: Instant,
+pub struct CachedScreenContext {
+    pub window_key: (u64, u32),
+    pub context_key: String,
+    pub app_name: String,
+    pub window_title: Option<String>,
+    pub summary: String,
+    pub is_code_editor: bool,
+    pub updated_at: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -157,11 +258,11 @@ impl WindowDecayQueue {
     }
 }
 
-pub(crate) fn is_app_blocked(app_name: &str, blocked_apps: &[String]) -> bool {
+pub fn is_app_blocked(app_name: &str, blocked_apps: &[String]) -> bool {
     is_blocked_app_name(app_name, blocked_apps)
 }
 
-pub(crate) fn is_code_editor_app(app_name: &str) -> bool {
+pub fn is_code_editor_app(app_name: &str) -> bool {
     let stem = normalized_app_stem(app_name);
     CODE_EDITOR_APPS.iter().any(|editor| stem == *editor)
 }
@@ -184,7 +285,7 @@ fn truncate_summary(raw: &str, max_chars: usize) -> String {
 }
 
 /// 为 L2 重排/续写/纠错构建共享屏幕上下文前缀字符串（与 `sayit-llm` 状态快照对齐）。
-pub(crate) fn format_llm_screen_prefix(summary: &str) -> String {
+pub fn format_llm_screen_prefix(summary: &str) -> String {
     let cleaned = summary.replace("<|", "< |");
     format!(
         "<|im_start|>system\n你是中文输入法上下文语言模型，参考屏幕内容精准预测用户输入。<|im_end|>\n\
@@ -193,7 +294,7 @@ pub(crate) fn format_llm_screen_prefix(summary: &str) -> String {
 }
 
 /// 低功耗屏幕上下文服务：挂在 `ImeRuntime` 中随输入法启停。
-pub(crate) struct ImeScreenContextService {
+pub struct ImeScreenContextService {
     generation: AtomicU64,
     active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// 串行化 `clear_all` 与后台抓取提交，防止旧窗口/敏感窗口竞态写回缓存。
@@ -219,19 +320,19 @@ impl Default for ImeScreenContextService {
 }
 
 impl ImeScreenContextService {
-    pub(crate) fn reload_pinyin_table(&self, loaded: PinyinTable) {
+    pub fn reload_pinyin_table(&self, loaded: PinyinTable) {
         crate::application::snippets::refresh_shared_pinyin(loaded.clone());
         *self.pinyin.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(loaded);
     }
 
-    pub(crate) fn pinyin_table(&self) -> Arc<PinyinTable> {
+    pub fn pinyin_table(&self) -> Arc<PinyinTable> {
         self.pinyin
             .read()
             .map(|g| Arc::clone(&g))
             .unwrap_or_else(|_| Arc::new(PinyinTable::default()))
     }
 
-    pub(crate) fn cached_context(&self) -> Option<CachedScreenContext> {
+    pub fn cached_context(&self) -> Option<CachedScreenContext> {
         self.cached.read().ok().and_then(|g| g.clone())
     }
 
@@ -247,7 +348,7 @@ impl ImeScreenContextService {
     }
 
     /// 立即清空屏幕上下文缓存、衰减队列及水杉会话热词（密码框、黑名单或关闭输入法时强制调用）。
-    pub(crate) fn clear_all(&self, msime: Option<&MsimeEngine>) {
+    pub fn clear_all(&self, msime: Option<&MsimeEngine>) {
         let _commit_guard = self.commit_lock.lock();
         self.cancel_inflight();
         if let Ok(mut guard) = self.cached.write() {
@@ -262,11 +363,25 @@ impl ImeScreenContextService {
     }
 
     /// 失焦时取消在途防抖 OCR 任务，但保留短时衰减队列（供跨窗对照打字）。
-    pub(crate) fn on_focus_lost(&self) {
+    pub fn on_focus_lost(&self) {
         self.cancel_inflight();
     }
 
     /// 仅刷新个人全局热词与已确认学习规则（当屏幕热词关闭或无新屏内容时仍保留个人基础热词）。
+    pub fn refresh_personal_hotwords_with(
+        &self,
+        global_hotwords: &[HotwordEntry],
+        learning_rules: &[LearningRule],
+        msime: &MsimeEngine,
+    ) {
+        let pinyin = self.pinyin_table();
+        let merged =
+            merge_with_personal_lexicon(Vec::new(), global_hotwords, learning_rules, &pinyin);
+        msime.set_session_hotwords(merged);
+    }
+
+    /// 仅刷新个人全局热词与已确认学习规则（桌面端便捷封装）。
+    #[cfg(not(sayit_sdk_host))]
     pub(crate) fn refresh_personal_hotwords_only(
         &self,
         state: &RuntimeState,
@@ -278,24 +393,27 @@ impl ImeScreenContextService {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let pinyin = self.pinyin_table();
-        let merged = merge_with_personal_lexicon(Vec::new(), &global_hotwords, &learning_rules, &pinyin);
-        msime.set_session_hotwords(merged);
+        self.refresh_personal_hotwords_with(&global_hotwords, &learning_rules, msime);
     }
 
-    /// 处理会话焦点变化事件：按需触发低功耗 UIA + 防抖节流本地 OCR 采样与零延迟热词注入。
+    /// 处理会话焦点变化事件（桌面端封装，委托至 `on_session_focus_in_with_host`）。
+    #[cfg(not(sayit_sdk_host))]
     pub(crate) fn on_session_focus_in(
         self: &Arc<Self>,
         app: &tauri::AppHandle,
         session: &ImeSessionState,
     ) {
-        let state = app.state::<RuntimeState>();
-        let settings: ImeSettings = state
-            .ime
-            .lock()
-            .map(|g| g.clone().normalized())
-            .unwrap_or_default();
-        let msime = state.ime_runtime.active_msime_engine();
+        self.on_session_focus_in_with_host(Arc::new(TauriScreenContextHost(app.clone())), session);
+    }
+
+    /// 处理会话焦点变化事件：按需触发低功耗 UIA + 防抖节流本地 OCR 采样与零延迟热词注入。
+    pub fn on_session_focus_in_with_host(
+        self: &Arc<Self>,
+        host: Arc<dyn ScreenContextHost>,
+        session: &ImeSessionState,
+    ) {
+        let settings = host.ime_settings().normalized();
+        let msime = host.active_msime_engine();
 
         // 1. 总开关未启用：完全静默。
         if !settings.enabled {
@@ -309,8 +427,8 @@ impl ImeScreenContextService {
             return;
         }
 
-        // 3. 检查应用黑名单（合并用户配置与内置密码管理器兜底名单）。
-        let blocked_apps = effective_blocked_apps(&state);
+        // 3. 检查应用黑名单（始终合并内置密码管理器兜底名单）。
+        let blocked_apps = merge_builtin_blocked_apps(host.effective_blocked_apps());
         if is_app_blocked(&session.app_name, &blocked_apps) {
             self.clear_all(msime.as_deref());
             return;
@@ -326,7 +444,8 @@ impl ImeScreenContextService {
                 *guard = None;
             }
             if let Some(engine) = msime.as_deref() {
-                self.refresh_personal_hotwords_only(&state, engine);
+                let (global_hotwords, learning_rules) = host.personal_lexicon();
+                self.refresh_personal_hotwords_with(&global_hotwords, &learning_rules, engine);
             }
             return;
         }
@@ -334,7 +453,8 @@ impl ImeScreenContextService {
         // 无有效窗口句柄时仅刷新个人热词，不发起跨进程 UIA 探测。
         if session.hwnd == 0 || session.pid == 0 || session.pid == std::process::id() {
             if let Some(engine) = msime.as_deref() {
-                self.refresh_personal_hotwords_only(&state, engine);
+                let (global_hotwords, learning_rules) = host.personal_lexicon();
+                self.refresh_personal_hotwords_with(&global_hotwords, &learning_rules, engine);
             }
             return;
         }
@@ -354,7 +474,6 @@ impl ImeScreenContextService {
         }
 
         let service = Arc::clone(self);
-        let app_handle = app.clone();
         let fallback_app_name = session.app_name.clone();
         let target = ActivationTarget {
             window_handle: session.hwnd as isize,
@@ -362,10 +481,10 @@ impl ImeScreenContextService {
             cursor_position: None,
         };
 
-        tauri::async_runtime::spawn(async move {
+        crate::async_rt::spawn(async move {
             service
                 .run_capture_pipeline(
-                    app_handle,
+                    host,
                     gen,
                     window_key,
                     target,
@@ -381,7 +500,7 @@ impl ImeScreenContextService {
     #[allow(clippy::too_many_arguments)]
     async fn run_capture_pipeline(
         self: Arc<Self>,
-        app: tauri::AppHandle,
+        host: Arc<dyn ScreenContextHost>,
         gen: u64,
         window_key: (u64, u32),
         target: ActivationTarget,
@@ -391,15 +510,11 @@ impl ImeScreenContextService {
         cancel_flag: Arc<AtomicBool>,
     ) {
         // 阶段 1：极轻量 UIA / 窗口标题抓取（独立阻塞线程，不阻塞 Tokio worker 或按键 IPC）。
+        let host_for_native = Arc::clone(&host);
         let blocked_for_native = blocked_apps.clone();
         let cancel_for_native = Arc::clone(&cancel_flag);
         let native_ctx = match tokio::task::spawn_blocking(move || {
-            capture_for_ime_context(
-                target,
-                &blocked_for_native,
-                ActiveAppContextExtractionMethod::NativeText,
-                &cancel_for_native,
-            )
+            host_for_native.capture_native_text(target, &blocked_for_native, &cancel_for_native)
         })
         .await
         {
@@ -418,14 +533,13 @@ impl ImeScreenContextService {
         ) || is_app_blocked(&native_ctx.process_name, &blocked_apps)
             || is_app_blocked(&native_ctx.app_name, &blocked_apps)
         {
-            let state = app.state::<RuntimeState>();
-            let msime = state.ime_runtime.active_msime_engine();
+            let msime = host.active_msime_engine();
             self.clear_all(msime.as_deref());
             return;
         }
 
         self.apply_captured_context(
-            &app,
+            host.as_ref(),
             gen,
             &cancel_flag,
             window_key,
@@ -446,8 +560,7 @@ impl ImeScreenContextService {
 
         // 再次确认当前焦点仍是同一非受保护、非黑名单会话。
         {
-            let state = app.state::<RuntimeState>();
-            let Some(focused) = state.ime_runtime.sessions.focused_session_snapshot() else {
+            let Some(focused) = host.focused_session_snapshot() else {
                 return;
             };
             if focused.is_protected()
@@ -462,15 +575,11 @@ impl ImeScreenContextService {
             return;
         }
 
+        let host_for_ocr = Arc::clone(&host);
         let blocked_for_ocr = blocked_apps.clone();
         let cancel_for_ocr = Arc::clone(&cancel_flag);
         let ocr_ctx = match tokio::task::spawn_blocking(move || {
-            capture_for_ime_context(
-                target,
-                &blocked_for_ocr,
-                ActiveAppContextExtractionMethod::Ocr,
-                &cancel_for_ocr,
-            )
+            host_for_ocr.capture_window_ocr(target, &blocked_for_ocr, &cancel_for_ocr)
         })
         .await
         {
@@ -487,15 +596,14 @@ impl ImeScreenContextService {
         ) || is_app_blocked(&ocr_ctx.process_name, &blocked_apps)
             || is_app_blocked(&ocr_ctx.app_name, &blocked_apps)
         {
-            let state = app.state::<RuntimeState>();
-            let msime = state.ime_runtime.active_msime_engine();
+            let msime = host.active_msime_engine();
             self.clear_all(msime.as_deref());
             return;
         }
 
         let merged = native_ctx.with_ocr(&ocr_ctx);
         self.apply_captured_context(
-            &app,
+            host.as_ref(),
             gen,
             &cancel_flag,
             window_key,
@@ -527,7 +635,7 @@ impl ImeScreenContextService {
     #[allow(clippy::too_many_arguments)]
     fn apply_captured_context(
         &self,
-        app: &tauri::AppHandle,
+        host: &dyn ScreenContextHost,
         gen: u64,
         cancel_flag: &AtomicBool,
         window_key: (u64, u32),
@@ -536,7 +644,6 @@ impl ImeScreenContextService {
         ctx: &CapturedActiveAppContext,
         settings: &ImeSettings,
     ) {
-        let state = app.state::<RuntimeState>();
         let app_name = if !ctx.app_name.is_empty() {
             ctx.app_name.clone()
         } else if !ctx.process_name.is_empty() {
@@ -551,7 +658,7 @@ impl ImeScreenContextService {
                 return;
             }
             // 提交前锁内复核：焦点仍匹配目标窗口、非密码框且未命中黑名单。
-            let Some(focused) = state.ime_runtime.sessions.focused_session_snapshot() else {
+            let Some(focused) = host.focused_session_snapshot() else {
                 return;
             };
             if focused.is_protected()
@@ -594,7 +701,7 @@ impl ImeScreenContextService {
             }
 
             // 2. 抽取屏幕专词、更新衰减队列、融合全局/学习词库并零延迟注入 MsimeEngine。
-            if let Some(msime) = state.ime_runtime.active_msime_engine() {
+            if let Some(msime) = host.active_msime_engine() {
                 let pinyin = self.pinyin_table();
                 let screen_entries = if settings.screen_hotwords_enabled && !formatted.is_empty() {
                     let fresh =
@@ -609,12 +716,7 @@ impl ImeScreenContextService {
                 } else {
                     Vec::new()
                 };
-                let global_hotwords = crate::application::customization::prefs(&state).hotwords;
-                let learning_rules = state
-                    .learning_rules
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
+                let (global_hotwords, learning_rules) = host.personal_lexicon();
                 let merged = merge_with_personal_lexicon(
                     screen_entries,
                     &global_hotwords,
@@ -628,16 +730,15 @@ impl ImeScreenContextService {
 
         // 3. 若 GPU 本地模型已在驻留态且屏幕摘要发生变化，异步低优先级预热前缀状态快照。
         if let Some((prefix_key, prefix)) = prefix_to_warm {
-            tauri::async_runtime::spawn(async move {
+            crate::async_rt::spawn(async move {
                 let _ = crate::providers::local_llm::warm_ime_prefix(prefix_key, prefix).await;
             });
         }
     }
 }
 
-/// 合并用户配置的黑名单应用与内置敏感安全软件兜底名单，统一传递给底层探针与会话门控。
-pub(crate) fn effective_blocked_apps(state: &RuntimeState) -> Vec<String> {
-    let mut list = read_blocked_apps(state);
+/// 将用户黑名单与内置敏感安全软件兜底名单合并去重。
+pub fn merge_builtin_blocked_apps(mut list: Vec<String>) -> Vec<String> {
     for &builtin in BUILTIN_SENSITIVE_APPS {
         if !list.iter().any(|item| normalized_app_stem(item) == builtin) {
             list.push(builtin.to_string());
@@ -646,12 +747,20 @@ pub(crate) fn effective_blocked_apps(state: &RuntimeState) -> Vec<String> {
     list
 }
 
+/// 合并用户配置的黑名单应用与内置敏感安全软件兜底名单，统一传递给底层探针与会话门控。
+#[cfg(not(sayit_sdk_host))]
+pub(crate) fn effective_blocked_apps(state: &RuntimeState) -> Vec<String> {
+    merge_builtin_blocked_apps(read_blocked_apps(state))
+}
+
 /// 供事件调度层判断当前会话所属应用是否命中黑名单（含内置密码管理器）。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn is_session_blocked(state: &RuntimeState, app_name: &str) -> bool {
     let blocked = effective_blocked_apps(state);
     is_app_blocked(app_name, &blocked)
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn read_blocked_apps(state: &RuntimeState) -> Vec<String> {
     state
         .app_settings
@@ -752,6 +861,7 @@ mod tests {
         assert!(summary.chars().count() <= MAX_SUMMARY_CHARS);
     }
 
+    #[cfg(not(sayit_sdk_host))]
     #[test]
     fn effective_blocked_apps_always_includes_builtin_sensitive_apps_and_blocks_stale_gen() {
         let state = RuntimeState::default();

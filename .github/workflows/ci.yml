@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        os: [windows-latest, macos-26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -53,7 +53,9 @@ jobs:
           "CARGO_NET_GIT_FETCH_WITH_CLI=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: './src-tauri -> target'
+          workspaces: |
+            ./src-tauri -> target
+            ./native -> target
       - name: Install macOS native dependency
         if: runner.os == 'macOS'
         run: brew install opus
@@ -72,6 +74,7 @@ jobs:
       - run: npm run verify:ime
       - run: npm run ui:build
       - run: npm run test:rust
+      - run: npm run native:test
       - name: Build and test Windows context probe
         if: runner.os == 'Windows'
         run: npm run context-probe:build && npm run context-probe:test

@@ -36,7 +36,7 @@ use windows::Win32::System::Threading::{
 };
 
 #[link(name = "kernel32")]
-extern "system" {
+unsafe extern "system" {
     fn CreateWaitableTimerExW(
         timer_attributes: *const std::ffi::c_void,
         timer_name: PCWSTR,
@@ -57,19 +57,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
-    KillTimer, PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WindowFromPoint, GWLP_USERDATA, GWL_EXSTYLE, HTCAPTION, HTCLIENT,
-    HWND_MESSAGE, HWND_TOPMOST, MA_NOACTIVATE, MSG, SPI_GETWHEELSCROLLLINES, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WHEEL_DELTA, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, PostMessageW, RegisterClassW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, WindowFromPoint, GWLP_USERDATA,
+    GWL_EXSTYLE, HTCAPTION, HTCLIENT, HWND_MESSAGE, HWND_TOPMOST, MA_NOACTIVATE, MSG,
+    SPI_GETWHEELSCROLLLINES, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WHEEL_DELTA, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCLBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub(crate) const FRAME_TIMER: usize = 1;
@@ -116,8 +116,8 @@ struct Host<W: OverlaySpec> {
     allow_drag_reposition: bool,
 }
 
-/// `Placement::FollowFocus` 在批处理前的屏幕工作区与 DPI 决策：
-/// - 隐藏态：按当前鼠标/焦点屏刷新工作区与对应缩放，保证每次唤起都落在目标屏且首帧尺寸不跳动；
+/// `Placement::FollowFocus` 在批处理前的屏幕工作区与 DPI 决策（无显式锚点）：
+/// - 隐藏态：按当前焦点屏（前台外部窗口优先，退回鼠标与主屏）刷新工作区与对应缩放，保证每次唤起都落在目标屏且首帧尺寸不跳动；
 /// - 可见态且已有锁定屏：保持当前屏幕不随听写中途移鼠标跳屏，仅在需要时同步 DPI；
 /// - 可见态但缓存被显示变更清空：按窗口当前所在屏刷新，不跳去其他屏。
 fn resolve_follow_focus_layout(
@@ -147,6 +147,44 @@ fn resolve_follow_focus_layout(
     }
 }
 
+/// 显式锚点状态变化时传给 `resolve_follow_focus_layout_with_anchor` 的可见态：
+/// 从显式锚点切回无锚点（如鼠标跟随切回屏幕底部）时按非锁屏语义重算焦点屏，避免残留旧锚点屏工作区与 DPI。
+fn follow_focus_sync_visible_on_anchor_change(
+    visible: bool,
+    next_anchor: Option<PlacementAnchor>,
+) -> bool {
+    next_anchor.is_some() && visible
+}
+
+/// 携带显式 `placement_anchor`（如鼠标跟随 `SetCursorAnchor`）时的屏幕与 DPI 决策：
+/// 只要存在显式锚点，即使旧窗口仍在另一块不同 DPI 屏上淡出，也按锚点所在显示器刷新工作区与 DPI，
+/// 防止双屏混 DPI 切屏时胶囊被旧工作区钳死在旧屏边缘。
+fn resolve_follow_focus_layout_with_anchor(
+    visible: bool,
+    cached_area: Option<PxRect>,
+    cached_dpi: u32,
+    fallback_dpi: u32,
+    anchor: Option<PlacementAnchor>,
+    anchor_monitor: impl FnOnce(PlacementAnchor) -> (PxRect, Option<u32>),
+    focus_monitor: impl FnOnce() -> (PxRect, Option<u32>),
+    window_monitor: impl FnOnce() -> (PxRect, Option<u32>),
+) -> (PxRect, u32) {
+    if let Some(anchor) = anchor {
+        let (area, monitor_dpi) = anchor_monitor(anchor);
+        let next_dpi = monitor_dpi.unwrap_or(fallback_dpi);
+        let dpi = if next_dpi != 0 { next_dpi } else { cached_dpi };
+        return (area, dpi);
+    }
+    resolve_follow_focus_layout(
+        visible,
+        cached_area,
+        cached_dpi,
+        fallback_dpi,
+        focus_monitor,
+        window_monitor,
+    )
+}
+
 impl<W: OverlaySpec> Host<W> {
     fn layout_context(&mut self, hwnd: HWND, refresh_area: bool) -> (u32, PxRect) {
         #[cfg(test)]
@@ -154,7 +192,15 @@ impl<W: OverlaySpec> Host<W> {
         #[cfg(not(test))]
         let dpi = self.cached_dpi;
         let area = if refresh_area || self.cached_area.is_none() {
-            let next = placement_area(W::PLACEMENT, hwnd);
+            let next = if W::PLACEMENT == Placement::FollowFocus {
+                if let Some(anchor) = self.model.placement_anchor() {
+                    anchor_monitor_area_and_dpi(anchor).0
+                } else {
+                    placement_area(W::PLACEMENT, hwnd)
+                }
+            } else {
+                placement_area(W::PLACEMENT, hwnd)
+            };
             self.cached_area = Some(next);
             next
         } else {
@@ -163,12 +209,20 @@ impl<W: OverlaySpec> Host<W> {
         (dpi, area)
     }
 
-    fn sync_follow_focus_monitor(&mut self, hwnd: HWND, visible: bool, fallback_dpi: u32) {
-        let (area, next_dpi) = resolve_follow_focus_layout(
+    fn sync_follow_focus_monitor(
+        &mut self,
+        hwnd: HWND,
+        visible: bool,
+        fallback_dpi: u32,
+        anchor: Option<PlacementAnchor>,
+    ) {
+        let (area, next_dpi) = resolve_follow_focus_layout_with_anchor(
             visible,
             self.cached_area,
             self.cached_dpi,
             fallback_dpi,
+            anchor,
+            anchor_monitor_area_and_dpi,
             focus_monitor_area_and_dpi,
             || window_monitor_area_and_dpi(hwnd, true),
         );
@@ -624,7 +678,7 @@ unsafe extern "system" fn hub_window_proc(
             perform_idle_trim();
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
 
@@ -819,29 +873,47 @@ fn dispatch_batch<W: OverlaySpec>(hwnd: HWND, messages: Vec<HostMessage<Command<
     let actual_dpi = window_dpi(hwnd);
     let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
     let result = with_state::<W, _>(hwnd, |state| {
-        if W::PLACEMENT == Placement::FollowFocus {
-            state.sync_follow_focus_monitor(hwnd, visible, actual_dpi);
-        } else if actual_dpi != 0 && actual_dpi != state.cached_dpi {
-            state.cached_dpi = actual_dpi;
-            state.surface.discard_dib();
-        }
+        let prev_anchor = if W::PLACEMENT == Placement::FollowFocus {
+            let anchor = state.model.placement_anchor();
+            state.sync_follow_focus_monitor(hwnd, visible, actual_dpi, anchor);
+            anchor
+        } else {
+            if actual_dpi != 0 && actual_dpi != state.cached_dpi {
+                state.cached_dpi = actual_dpi;
+                state.surface.discard_dib();
+            }
+            None
+        };
         let refresh_area = W::PLACEMENT != Placement::FollowFocus;
-        let (dpi, area) = state.layout_context(hwnd, refresh_area);
+        let (mut dpi, mut area) = state.layout_context(hwnd, refresh_area);
         state.surface_dirty = true;
         state.cached_hit = None;
-        let cx = Cx {
-            now,
-            dpi,
-            area,
-            text: &state.graphics.text,
-        };
         let mut combined = Vec::new();
+        let mut cur_anchor = prev_anchor;
         for message in messages {
+            let cx = Cx {
+                now,
+                dpi,
+                area,
+                text: &state.graphics.text,
+            };
             let step = match message {
                 HostMessage::Command(command) => state.model.apply(command, &cx),
                 HostMessage::SetLook(look) => state.model.set_look(&look),
             };
             combined.extend(step);
+            if W::PLACEMENT == Placement::FollowFocus {
+                let next_anchor = state.model.placement_anchor();
+                if next_anchor != cur_anchor {
+                    cur_anchor = next_anchor;
+                    let sync_visible =
+                        follow_focus_sync_visible_on_anchor_change(visible, next_anchor);
+                    state.sync_follow_focus_monitor(hwnd, sync_visible, actual_dpi, next_anchor);
+                    let next_layout = state.layout_context(hwnd, false);
+                    dpi = next_layout.0;
+                    area = next_layout.1;
+                }
+            }
         }
         (coalesce_redraws(combined), dpi, area)
     });
@@ -1530,21 +1602,52 @@ fn monitor_area_and_dpi(monitor: HMONITOR, work: bool) -> (PxRect, Option<u32>) 
     }
     (px_rect(area), dpi)
 }
-/// 焦点屏工作区与有效 DPI：优先取当前鼠标所在显示器，取不到时退回前台窗口所在屏，
-/// 最后退回主屏。离屏快照测试固定用主屏，避免基准随测试机鼠标位置漂移。
+fn anchor_monitor_area_and_dpi(anchor: PlacementAnchor) -> (PxRect, Option<u32>) {
+    #[cfg(test)]
+    if super::test_seams::offscreen() {
+        return (primary_area(true), None);
+    }
+    unsafe {
+        let monitor = MonitorFromPoint(
+            POINT {
+                x: anchor.px.0,
+                y: anchor.px.1,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        monitor_area_and_dpi(monitor, true)
+    }
+}
+fn external_foreground_window() -> Option<HWND> {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() || IsIconic(foreground).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(foreground, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        Some(foreground)
+    }
+}
+/// 焦点屏工作区与有效 DPI（无显式锚点时的底部居中定位）：
+/// 优先取前台外部窗口（非本进程且未最小化）所在显示器，取不到时退回当前鼠标所在屏，
+/// 最后退回主屏（与 macOS `NSScreen::mainScreen` 语义对齐）。
+/// 离屏快照测试固定用主屏，避免基准随测试机窗口/鼠标位置漂移。
 fn focus_monitor_area_and_dpi() -> (PxRect, Option<u32>) {
     #[cfg(test)]
     if super::test_seams::offscreen() {
         return (primary_area(true), None);
     }
     unsafe {
-        let mut point = POINT::default();
-        let monitor = if GetCursorPos(&mut point).is_ok() {
-            MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+        let monitor = if let Some(foreground) = external_foreground_window() {
+            MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)
         } else {
-            let foreground = GetForegroundWindow();
-            if !foreground.0.is_null() {
-                MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_ok() {
+                MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
             } else {
                 MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
             }
@@ -1605,7 +1708,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             update_inner::<W>(hwnd, now, false, false, |model, cx| model.on_frame(dt, cx));
         }
         WM_TIMER if wparam.0 == WAKEUP_TIMER => {
-            let _ = KillTimer(hwnd, WAKEUP_TIMER);
+            let _ = unsafe { KillTimer(hwnd, WAKEUP_TIMER) };
             with_state::<W, _>(hwnd, |state| {
                 state.clock.clear_wakeup();
             });
@@ -1673,7 +1776,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             // 滚轮消息带的是屏幕坐标。
             let (x, y) = client_point(lparam);
             let mut point = POINT { x, y };
-            let _ = ScreenToClient(hwnd, &mut point);
+            let _ = unsafe { ScreenToClient(hwnd, &mut point) };
             let dip = sayit_overlay_core::ui::gesture::client_to_dip(
                 (point.x, point.y),
                 window_dpi(hwnd),
@@ -1684,7 +1787,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
         // 输入框获得焦点时自己画组字串：隐藏系统的组字窗口，只留候选窗。
         WM_IME_SETCONTEXT if ime_caret::<W>(hwnd).is_some() => {
             let lparam = LPARAM(lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize));
-            return DefWindowProcW(hwnd, message, wparam, lparam);
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         WM_IME_STARTCOMPOSITION if ime_caret::<W>(hwnd).is_some() => place_ime::<W>(hwnd),
         WM_IME_COMPOSITION if ime_caret::<W>(hwnd).is_some() => {
@@ -1714,7 +1817,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             let modifiers = modifiers();
             match key_of(wparam.0 as u16, modifiers) {
                 Some(key) => key_input::<W>(hwnd, KeyInput::Down { key, modifiers }, now),
-                None => return DefWindowProcW(hwnd, message, wparam, lparam),
+                None => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
             }
         }
         WM_CHAR => {
@@ -1745,7 +1848,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xFFFF) as u32;
             let suggested = if lparam.0 != 0 {
-                px_rect(*(lparam.0 as *const RECT))
+                px_rect(unsafe { *(lparam.0 as *const RECT) })
             } else {
                 PxRect::default()
             };
@@ -1772,7 +1875,7 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             with_state::<W, _>(hwnd, |state| {
                 state.cached_area = None;
             });
-            return DefWindowProcW(hwnd, message, wparam, lparam);
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         WM_SETCURSOR if (lparam.0 & 0xffff) == HTCLIENT as isize => {
             let cursor = with_state::<W, _>(hwnd, |state| {
@@ -1782,17 +1885,17 @@ unsafe extern "system" fn window_proc<W: OverlaySpec>(
             })
             .flatten();
             if let Some(cursor) = cursor {
-                SetCursor(cursor);
+                unsafe { SetCursor(cursor) };
             }
             return LRESULT(1);
         }
         WM_DESTROY => {
-            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut RefCell<Host<W>>;
+            let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut RefCell<Host<W>>;
             if !ptr.is_null() {
-                drop(Box::from_raw(ptr));
+                drop(unsafe { Box::from_raw(ptr) });
             }
         }
-        _ => return DefWindowProcW(hwnd, message, wparam, lparam),
+        _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
     LRESULT(0)
 }
@@ -2293,6 +2396,76 @@ mod tests {
                 || (external_resized, Some(96)),
             ),
             (external_resized, 96)
+        );
+    }
+
+    #[test]
+    fn follow_focus_with_explicit_anchor_switches_monitor_and_dpi_even_while_visible() {
+        let laptop = PxRect::new(0, 0, 1920, 1040);
+        let external = PxRect::new(1920, 0, 2560, 1400);
+        let anchor_on_external = PlacementAnchor::new(2400, 600);
+        // 旧通知仍在 A 屏（144 DPI）淡出期间，在 B 屏（96 DPI）下发新鼠标锚点：
+        // 必须立刻按锚点切换至 B 屏工作区与 96 DPI，避免被旧 A 屏边界钳死。
+        assert_eq!(
+            resolve_follow_focus_layout_with_anchor(
+                true,
+                Some(laptop),
+                144,
+                144,
+                Some(anchor_on_external),
+                |a| {
+                    assert_eq!(a, anchor_on_external);
+                    (external, Some(96))
+                },
+                || (laptop, Some(144)),
+                || (laptop, Some(144)),
+            ),
+            (external, 96)
+        );
+        // 显式锚点所在屏未返回有效 DPI 时，回退 fallback_dpi。
+        assert_eq!(
+            resolve_follow_focus_layout_with_anchor(
+                true,
+                Some(laptop),
+                144,
+                120,
+                Some(anchor_on_external),
+                |_| (external, None),
+                || (laptop, Some(144)),
+                || (laptop, Some(144)),
+            ),
+            (external, 120)
+        );
+        // 无显式锚点且处于可见态（锚点未变化）时，仍保持原锁定屏，不随焦点/鼠标漂移。
+        assert_eq!(
+            resolve_follow_focus_layout_with_anchor(
+                true,
+                Some(external),
+                96,
+                96,
+                None,
+                |_| panic!("should not query anchor monitor without anchor"),
+                || (laptop, Some(144)),
+                || (external, Some(96)),
+            ),
+            (external, 96)
+        );
+        // 从显式锚点（副屏 B 96 DPI）切回无锚点底部模式（主屏 A 144 DPI）：
+        // 即使旧窗仍在淡出（visible == true），锚点清空也必须按前景焦点屏重算工作区与 DPI。
+        let sync_visible = follow_focus_sync_visible_on_anchor_change(true, None);
+        assert!(!sync_visible);
+        assert_eq!(
+            resolve_follow_focus_layout_with_anchor(
+                sync_visible,
+                Some(external),
+                96,
+                96,
+                None,
+                |_| panic!("should not query anchor monitor after clearing anchor"),
+                || (laptop, Some(144)),
+                || (external, Some(96)),
+            ),
+            (laptop, 144)
         );
     }
 }

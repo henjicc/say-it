@@ -8,8 +8,11 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+#[cfg(not(sayit_sdk_host))]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(not(sayit_sdk_host))]
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -17,14 +20,60 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(not(sayit_sdk_host))]
 use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(not(sayit_sdk_host))]
 use tauri_plugin_opener::OpenerExt;
 use tokio::io::AsyncWriteExt;
 
 use crate::cancellation::CancellationFlag;
+#[cfg(not(sayit_sdk_host))]
 use crate::state::RuntimeState;
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) const UPDATER_STATE_CHANGED_EVENT: &str = "updater-state-changed";
+
+pub const PRODUCT_ID_PRODUCTION: &str = crate::nsh_wire::PRODUCT_ID_PRODUCTION;
+pub const PRODUCT_ID_NSH_BETA: &str = crate::nsh_wire::NSH_PRODUCT_ID;
+
+/// 每个发行产品线独立的更新归属与安装策略，防止测试版下载或启动正式版安装包。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdateProductPolicy {
+    pub product_id: &'static str,
+    pub allowed_channels: &'static [&'static str],
+    pub allowed_asset_prefixes: &'static [&'static str],
+    pub forbidden_asset_prefixes: &'static [&'static str],
+    pub install_supported: bool,
+}
+
+impl UpdateProductPolicy {
+    pub const PRODUCTION: Self = Self {
+        product_id: PRODUCT_ID_PRODUCTION,
+        allowed_channels: &["stable", "beta"],
+        allowed_asset_prefixes: &["SayIt_", "SayIt-", "say-it_", "say-it-"],
+        forbidden_asset_prefixes: &["SayIt-NSH-Beta", "SayItNshBeta", "sayit-nsh-beta"],
+        install_supported: true,
+    };
+
+    /// 原生 NSH 测试版独立身份：尚未建立独立发布通道，底层强制禁用下载与安装，绝不允许回退正式版资产。
+    pub const NSH_BETA: Self = Self {
+        product_id: PRODUCT_ID_NSH_BETA,
+        allowed_channels: &[crate::nsh_wire::NSH_UPDATER_CHANNEL],
+        allowed_asset_prefixes: crate::nsh_wire::NSH_UPDATER_ASSET_PREFIXES,
+        forbidden_asset_prefixes: &["SayIt_", "SayIt-", "say-it_", "say-it-"],
+        install_supported: crate::nsh_wire::NSH_UPDATER_INSTALL_SUPPORTED,
+    };
+
+    pub fn for_nsh_worker(product_id: &str) -> Result<Self, String> {
+        match product_id.trim() {
+            PRODUCT_ID_NSH_BETA => Ok(Self::NSH_BETA),
+            PRODUCT_ID_PRODUCTION => Err(
+                "原生测试版工作进程禁止以正式版产品身份执行更新操作，已拦截以防覆盖正式版".into(),
+            ),
+            other => Err(format!("未知或不受支持的更新产品身份：{other}")),
+        }
+    }
+}
 
 const UPDATER_FORMAT_VERSION: u32 = 1;
 const UPDATER_KEY_ID: &str = "henjicc-sayit-updater-v1";
@@ -32,7 +81,9 @@ const UPDATER_PUBLIC_KEY_BASE64: &str = "iO29iBDxg1JKC8L5At9Y953MrChEX0sSjdaLZFI
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 1024 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+#[cfg(not(sayit_sdk_host))]
 const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(8);
+#[cfg(not(sayit_sdk_host))]
 const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 const MANIFEST_SOURCES: &[(&str, &str)] = &[
@@ -48,6 +99,7 @@ const MANIFEST_SOURCES: &[(&str, &str)] = &[
 
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &["cnb.cool", "github.com"];
 
+#[cfg_attr(sayit_sdk_host, allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UpdaterPrefs {
     pub(crate) auto_check: bool,
@@ -67,6 +119,7 @@ impl Default for UpdaterPrefs {
     }
 }
 
+#[cfg_attr(sayit_sdk_host, allow(dead_code))]
 pub(crate) fn default_updater_prefs_value() -> Value {
     serde_json::json!({
         "autoCheck": true,
@@ -76,6 +129,7 @@ pub(crate) fn default_updater_prefs_value() -> Value {
     })
 }
 
+#[cfg_attr(sayit_sdk_host, allow(dead_code))]
 pub(crate) fn validate_updater_prefs_patch(value: &Value) -> Result<(), String> {
     let Some(obj) = value.as_object() else {
         return Err("更新设置必须是对象".into());
@@ -110,6 +164,7 @@ pub(crate) fn validate_updater_prefs_patch(value: &Value) -> Result<(), String> 
     Ok(())
 }
 
+#[cfg_attr(sayit_sdk_host, allow(dead_code))]
 fn parse_updater_prefs(value: &Value) -> UpdaterPrefs {
     let auto_check = value
         .get("autoCheck")
@@ -151,7 +206,7 @@ fn parse_updater_prefs(value: &Value) -> UpdaterPrefs {
     }
 }
 
-pub(crate) fn effective_channel(current_version: &str, channel_preference: Option<&str>) -> &'static str {
+pub fn effective_channel(current_version: &str, channel_preference: Option<&str>) -> &'static str {
     match channel_preference {
         Some("stable") => "stable",
         Some("beta") => "beta",
@@ -165,21 +220,22 @@ pub(crate) fn effective_channel(current_version: &str, channel_preference: Optio
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct AvailableUpdate {
-    pub(crate) version: String,
-    pub(crate) tag: String,
-    pub(crate) pub_date: String,
-    pub(crate) prerelease: bool,
-    pub(crate) notes: String,
-    pub(crate) release_url: String,
-    pub(crate) filename: String,
-    pub(crate) size_bytes: u64,
-    pub(crate) sha256: String,
-    pub(crate) urls: Vec<String>,
+pub struct AvailableUpdate {
+    pub version: String,
+    pub tag: String,
+    pub pub_date: String,
+    pub prerelease: bool,
+    pub notes: String,
+    pub release_url: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub urls: Vec<String>,
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpdaterSnapshot {
@@ -200,12 +256,14 @@ pub(crate) struct UpdaterSnapshot {
     pub(crate) error: Option<String>,
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) struct UpdaterRuntime {
     inner: Mutex<UpdaterInner>,
     /// 串行化对 `.part` 和安装包目录的磁盘写操作，避免取消后立即重下时与收尾中的旧任务并发写同一文件。
     download_io_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+#[cfg(not(sayit_sdk_host))]
 impl Default for UpdaterRuntime {
     fn default() -> Self {
         Self {
@@ -215,6 +273,7 @@ impl Default for UpdaterRuntime {
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 impl UpdaterRuntime {
     pub(crate) fn has_active_download(&self) -> bool {
         self.inner.lock().is_ok_and(|g| {
@@ -223,6 +282,7 @@ impl UpdaterRuntime {
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 struct UpdaterInner {
     phase: String,
     last_checked_at_ms: Option<u64>,
@@ -239,6 +299,7 @@ struct UpdaterInner {
     cancel_flag: Option<Arc<CancellationFlag>>,
 }
 
+#[cfg(not(sayit_sdk_host))]
 impl Default for UpdaterInner {
     fn default() -> Self {
         Self {
@@ -272,6 +333,8 @@ struct SignedManifestEnvelope {
 #[serde(rename_all = "camelCase")]
 struct UpdateManifest {
     format_version: u32,
+    #[serde(default)]
+    product: Option<String>,
     #[allow(dead_code)]
     generated_at: String,
     channels: UpdateChannels,
@@ -484,6 +547,7 @@ fn current_platform_spec() -> Option<(&'static str, &'static str)> {
 
 fn select_channel_release(manifest: &UpdateManifest, channel: &str) -> Result<Option<ManifestRelease>, String> {
     match channel {
+        "stable" => Ok(manifest.channels.stable.clone()),
         "beta" => match (&manifest.channels.stable, &manifest.channels.beta) {
             (Some(stable), Some(beta)) => {
                 if compare_semver(&beta.version, &stable.version)? == std::cmp::Ordering::Greater {
@@ -496,7 +560,7 @@ fn select_channel_release(manifest: &UpdateManifest, channel: &str) -> Result<Op
             (Some(stable), None) => Ok(Some(stable.clone())),
             (None, None) => Ok(None),
         },
-        _ => Ok(manifest.channels.stable.clone()),
+        other => Err(format!("不支持的更新通道：{other}")),
     }
 }
 
@@ -534,10 +598,109 @@ fn validate_safe_installer_filename(filename: &str, expected_ext: &str) -> Resul
     Ok(())
 }
 
+fn validate_manifest_product(
+    manifest: &UpdateManifest,
+    policy: &UpdateProductPolicy,
+) -> Result<(), String> {
+    // 既有正式版签名清单尚未写 product 字段，缺省视为正式版；非正式版产品必须显式匹配自身 product 标识。
+    let manifest_product = manifest
+        .product
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(PRODUCT_ID_PRODUCTION);
+    if manifest_product != policy.product_id {
+        return Err(format!(
+            "更新清单归属产品为 {manifest_product}，与当前产品 {} 不匹配，已拒绝使用",
+            policy.product_id
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_channel_for_product(
+    channel: &str,
+    policy: &UpdateProductPolicy,
+) -> Result<(), String> {
+    let trimmed = channel.trim();
+    if policy.allowed_channels.contains(&trimmed) {
+        Ok(())
+    } else {
+        Err(format!(
+            "更新通道「{trimmed}」不属于当前产品（{}）允许的通道范围",
+            policy.product_id
+        ))
+    }
+}
+
+pub fn validate_installer_asset_for_product(
+    filename: &str,
+    expected_ext: &str,
+    policy: &UpdateProductPolicy,
+) -> Result<(), String> {
+    validate_safe_installer_filename(filename, expected_ext)?;
+    let lower = filename.to_ascii_lowercase();
+    let matches_allowed = policy
+        .allowed_asset_prefixes
+        .iter()
+        .any(|prefix| lower.starts_with(&prefix.to_ascii_lowercase()));
+    if !matches_allowed {
+        return Err(format!(
+            "安装包「{filename}」不属于当前产品（{}），已拒绝操作",
+            policy.product_id
+        ));
+    }
+    // 禁止前缀检查必须排除比允许前缀更短的泛前缀误伤（例如 SayIt-NSH-Beta_ 起始含 SayIt-），
+    // 只拦截「未命中允许前缀」或「明确命中其他产品更长专用前缀」的情况。
+    let forbidden_hit = policy.forbidden_asset_prefixes.iter().any(|bad| {
+        let bad_lower = bad.to_ascii_lowercase();
+        lower.starts_with(&bad_lower)
+            && !policy.allowed_asset_prefixes.iter().any(|ok| {
+                let ok_lower = ok.to_ascii_lowercase();
+                lower.starts_with(&ok_lower) && ok_lower.len() > bad_lower.len()
+            })
+    });
+    if forbidden_hit {
+        return Err(format!(
+            "安装包「{filename}」归属其他产品线，禁止由当前产品（{}）处理",
+            policy.product_id
+        ));
+    }
+    Ok(())
+}
+
+pub fn verify_cached_installer_for_product(
+    updates_dir: &Path,
+    filename: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    expected_ext: &str,
+    policy: &UpdateProductPolicy,
+) -> Result<PathBuf, String> {
+    if !policy.install_supported {
+        return Err(format!(
+            "当前产品（{}）尚未建立独立发布通道，已禁用安装包校验与安装",
+            policy.product_id
+        ));
+    }
+    validate_installer_asset_for_product(filename, expected_ext, policy)?;
+    let path = updates_dir.join(filename);
+    if !path.is_file() {
+        return Err("安装包文件已丢失，请重新下载".into());
+    }
+    let expected_sha = expected_sha256.trim().to_ascii_lowercase();
+    let (size, sha) = compute_sha256_blocking(path.clone())?;
+    if size != expected_size || sha != expected_sha {
+        return Err("安装包完整性校验未通过，请重新下载".into());
+    }
+    Ok(path)
+}
+
 fn validate_and_build_available(
     release: ManifestRelease,
     platform_key: &str,
     expected_ext: &str,
+    policy: &UpdateProductPolicy,
 ) -> Result<AvailableUpdate, String> {
     let _ = parse_semver(&release.version)?;
     validate_https_allowed_url(&release.release_url)?;
@@ -545,7 +708,7 @@ fn validate_and_build_available(
         .assets
         .get(platform_key)
         .ok_or_else(|| format!("版本 {} 暂未提供当前系统（{platform_key}）的安装包", release.version))?;
-    validate_safe_installer_filename(&asset.filename, expected_ext)?;
+    validate_installer_asset_for_product(&asset.filename, expected_ext, policy)?;
     if asset.size_bytes == 0 || asset.size_bytes > MAX_INSTALLER_BYTES {
         return Err("安装包大小超出允许范围".into());
     }
@@ -573,10 +736,12 @@ fn validate_and_build_available(
     })
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn current_app_version(app: &AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -584,6 +749,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn updates_dir(app: &AppHandle) -> Result<PathBuf, String> {
     crate::application::data_root::data_subdir(app, "updates")
 }
@@ -606,6 +772,7 @@ fn compute_sha256_blocking(path: PathBuf) -> Result<(u64, String), String> {
     Ok((size, format!("{:x}", hasher.finalize())))
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn read_prefs_from_state(state: &RuntimeState) -> UpdaterPrefs {
     state
         .app_settings
@@ -614,6 +781,7 @@ fn read_prefs_from_state(state: &RuntimeState) -> UpdaterPrefs {
         .unwrap_or_default()
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn build_snapshot(app: &AppHandle, state: &RuntimeState) -> Result<UpdaterSnapshot, String> {
     let current_version = current_app_version(app);
     let prefs = read_prefs_from_state(state);
@@ -645,6 +813,7 @@ fn build_snapshot(app: &AppHandle, state: &RuntimeState) -> Result<UpdaterSnapsh
     })
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn emit_snapshot(app: &AppHandle, state: &RuntimeState) -> Result<UpdaterSnapshot, String> {
     let snapshot = build_snapshot(app, state)?;
     let _ = app.emit(UPDATER_STATE_CHANGED_EVENT, &snapshot);
@@ -762,11 +931,13 @@ async fn fetch_verified_manifest() -> Result<ManifestFetchOutcome, String> {
     Err(format!("检查更新失败，无法连接更新服务器（{}）", errors.join("；")))
 }
 
+#[cfg(not(sayit_sdk_host))]
 enum EvaluatedUpdate {
     UpToDate { source: Option<&'static str> },
     Available { source: &'static str, available: AvailableUpdate, ready_path: Option<PathBuf> },
 }
 
+#[cfg(not(sayit_sdk_host))]
 async fn evaluate_check(
     app: &AppHandle,
     current_version: &str,
@@ -778,6 +949,9 @@ async fn evaluate_check(
             return Ok(EvaluatedUpdate::UpToDate { source: None });
         }
     };
+    let policy = &UpdateProductPolicy::PRODUCTION;
+    validate_manifest_product(&manifest, policy)?;
+    validate_channel_for_product(channel, policy)?;
     let Some(release) = select_channel_release(&manifest, channel)? else {
         return Ok(EvaluatedUpdate::UpToDate { source: Some(source) });
     };
@@ -787,7 +961,7 @@ async fn evaluate_check(
     let Some((platform_key, expected_ext)) = current_platform_spec() else {
         return Err("当前系统暂不支持应用内下载安装包".into());
     };
-    let available = validate_and_build_available(release, platform_key, expected_ext)?;
+    let available = validate_and_build_available(release, platform_key, expected_ext, policy)?;
 
     // 检查是否已在本地完整下载并校验过同一安装包
     let mut ready_path = None;
@@ -813,6 +987,7 @@ async fn evaluate_check(
     })
 }
 
+#[cfg(not(sayit_sdk_host))]
 async fn run_check_for_updates(app: &AppHandle, manual: bool) -> Result<UpdaterSnapshot, String> {
     let state = app.state::<RuntimeState>();
     let current_version = current_app_version(app);
@@ -915,14 +1090,27 @@ async fn run_check_for_updates(app: &AppHandle, manual: bool) -> Result<UpdaterS
     build_snapshot(app, &state)
 }
 
-async fn download_from_url(
-    app: &AppHandle,
-    task_id: u64,
+fn content_range_matches_offset(resp: &reqwest::Response, expected_start: u64) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|raw| {
+            let prefix = format!("bytes {expected_start}-");
+            raw.starts_with(&prefix)
+        })
+}
+
+async fn download_from_url_core<F>(
     url: &str,
     part_path: &Path,
     expected_size: u64,
     cancel_flag: &CancellationFlag,
-) -> Result<(), String> {
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64),
+{
     let connect_t = Duration::from_secs(8);
     let read_t = Duration::from_secs(30);
     let client = build_http_client(connect_t, read_t)?;
@@ -951,13 +1139,24 @@ async fn download_from_url(
                 (existing > 0).then_some(existing),
             ) => res.map_err(|e| format!("连接失败：{}", e.format_chain()))?,
         };
-        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 && attempt == 0 {
+        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            && existing > 0
+            && attempt == 0
+        {
             let _ = tokio::fs::remove_file(part_path).await;
             existing = 0;
             continue;
         }
         let status = resp.status();
         let append = status == reqwest::StatusCode::PARTIAL_CONTENT && existing > 0;
+        if append && !content_range_matches_offset(&resp, existing) {
+            let _ = tokio::fs::remove_file(part_path).await;
+            existing = 0;
+            if attempt == 0 {
+                continue;
+            }
+            return Err("断点续传响应范围与本地偏移不一致".into());
+        }
         if !append && status != reqwest::StatusCode::OK {
             return Err(format!("服务器返回 HTTP {}", status.as_u16()));
         }
@@ -977,8 +1176,9 @@ async fn download_from_url(
         };
 
         let mut downloaded = existing;
-        let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-        let state = app.state::<RuntimeState>();
+        let mut last_emit = Instant::now()
+            .checked_sub(PROGRESS_EMIT_INTERVAL)
+            .unwrap_or_else(Instant::now);
         let mut stream = resp.bytes_stream();
 
         loop {
@@ -993,8 +1193,12 @@ async fn download_from_url(
             let Some(chunk_res) = chunk_opt else {
                 break;
             };
-            let chunk = chunk_res
-                .map_err(|e| format!("下载中断：{}", crate::providers::shared_http::format_error_chain(&e)))?;
+            let chunk = chunk_res.map_err(|e| {
+                format!(
+                    "下载中断：{}",
+                    crate::providers::shared_http::format_error_chain(&e)
+                )
+            })?;
             file.write_all(&chunk)
                 .await
                 .map_err(|e| format!("写入安装包失败：{e}"))?;
@@ -1005,22 +1209,7 @@ async fn download_from_url(
                 return Err("下载文件体积超出清单声明".into());
             }
             if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                let updated = state
-                    .updater_runtime
-                    .inner
-                    .lock()
-                    .map(|mut guard| {
-                        if guard.active_download_id == Some(task_id) {
-                            guard.downloaded_bytes = downloaded;
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if updated {
-                    let _ = emit_snapshot(app, &state);
-                }
+                on_progress(downloaded);
                 last_emit = Instant::now();
             }
         }
@@ -1028,15 +1217,41 @@ async fn download_from_url(
             .await
             .map_err(|e| format!("保存安装包失败：{e}"))?;
         drop(file);
-        if let Ok(mut guard) = state.updater_runtime.inner.lock() {
-            if guard.active_download_id == Some(task_id) {
-                guard.downloaded_bytes = downloaded;
-            }
-        }
-        let _ = emit_snapshot(app, &state);
+        on_progress(downloaded);
         return Ok(());
     }
     Err("断点续传失败".into())
+}
+
+#[cfg(not(sayit_sdk_host))]
+async fn download_from_url(
+    app: &AppHandle,
+    task_id: u64,
+    url: &str,
+    part_path: &Path,
+    expected_size: u64,
+    cancel_flag: &CancellationFlag,
+) -> Result<(), String> {
+    let state = app.state::<RuntimeState>();
+    download_from_url_core(url, part_path, expected_size, cancel_flag, |downloaded| {
+        let updated = state
+            .updater_runtime
+            .inner
+            .lock()
+            .map(|mut guard| {
+                if guard.active_download_id == Some(task_id) {
+                    guard.downloaded_bytes = downloaded;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if updated {
+            let _ = emit_snapshot(app, &state);
+        }
+    })
+    .await
 }
 
 fn source_label_from_url(url: &str) -> &'static str {
@@ -1061,6 +1276,7 @@ fn prune_other_installers(dir: &Path, keep_filename: &str) {
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn finish_download_if_owner<F>(app: &AppHandle, state: &RuntimeState, task_id: u64, apply: F)
 where
     F: FnOnce(&mut UpdaterInner),
@@ -1085,6 +1301,7 @@ where
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 async fn run_download_task(
     app: AppHandle,
     task_id: u64,
@@ -1245,6 +1462,7 @@ async fn run_download_task(
     });
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn get_updater_status(
     app: AppHandle,
@@ -1253,6 +1471,7 @@ pub(crate) fn get_updater_status(
     build_snapshot(&app, &state)
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) async fn check_for_updates(
     app: AppHandle,
@@ -1261,6 +1480,7 @@ pub(crate) async fn check_for_updates(
     run_check_for_updates(&app, manual.unwrap_or(true)).await
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn download_app_update(
     app: AppHandle,
@@ -1312,6 +1532,7 @@ pub(crate) fn download_app_update(
     Ok(snapshot)
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn cancel_app_update_download(
     app: AppHandle,
@@ -1336,6 +1557,7 @@ pub(crate) fn cancel_app_update_download(
     emit_snapshot(&app, &state)
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn dismiss_app_update_prompt(
     app: AppHandle,
@@ -1354,6 +1576,7 @@ pub(crate) fn dismiss_app_update_prompt(
     emit_snapshot(&app, &state)
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) async fn install_app_update(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
@@ -1379,37 +1602,21 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<(), String> {
     if path != expected_path || !path.is_file() {
         return Err("安装包文件已丢失，请重新下载".into());
     }
-
-    let check_path = path.clone();
-    let (size, sha) = tokio::task::spawn_blocking(move || compute_sha256_blocking(check_path))
-        .await
-        .map_err(|e| format!("安装前校验失败：{e}"))??;
-    if size != available.size_bytes || sha != available.sha256 {
-        return Err("安装包完整性校验未通过，请重新下载".into());
-    }
-
+    let dir_check = dir.clone();
+    let filename = available.filename.clone();
+    let expected_size = available.size_bytes;
+    let expected_sha = available.sha256.clone();
+    tokio::task::spawn_blocking(move || {
+        verify_and_launch_installer(&dir_check, &filename, expected_size, &expected_sha)
+    })
+    .await
+    .map_err(|e| format!("安装前校验失败：{e}"))??;
     #[cfg(windows)]
-    {
-        std::process::Command::new(&path)
-            .spawn()
-            .map_err(|e| format!("启动安装程序失败：{e}"))?;
-        app.exit(0);
-        return Ok(());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("打开安装包失败：{e}"))?;
-        return Ok(());
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        Err("当前平台暂不支持自动唤起安装".into())
-    }
+    app.exit(0);
+    Ok(())
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn reveal_app_update_file(
     app: AppHandle,
@@ -1435,6 +1642,7 @@ pub(crate) fn reveal_app_update_file(
 }
 
 /// 通知前端更新设置变化；切换通道时先清空旧通道的检查结果，避免广播旧版本误弹窗。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn notify_prefs_changed(app: &AppHandle, state: &RuntimeState, channel_changed: bool) {
     if channel_changed {
         if let Ok(mut guard) = state.updater_runtime.inner.lock() {
@@ -1458,6 +1666,7 @@ pub(crate) fn notify_prefs_changed(app: &AppHandle, state: &RuntimeState, channe
 }
 
 /// 供系统托盘菜单展示的聚合更新摘要（不发网络请求、不阻塞）。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn tray_update_summary(state: &RuntimeState) -> Option<String> {
     let prefs = read_prefs_from_state(state);
     let app_version = state.updater_runtime.inner.lock().ok().and_then(|guard| {
@@ -1516,7 +1725,263 @@ pub(crate) fn tray_update_summary(state: &RuntimeState) -> Option<String> {
     }
 }
 
-/// 启动后延迟执行一次静默更新检查，并在长驻期间每 24 小时后台复查软件、已安装本地模型与官方插件。
+pub enum StandaloneCheckOutcome {
+    UpToDate {
+        source: Option<String>,
+    },
+    Available {
+        source: String,
+        available: AvailableUpdate,
+        ready_path: Option<PathBuf>,
+    },
+}
+
+pub async fn check_for_updates_standalone(
+    policy: &UpdateProductPolicy,
+    current_version: &str,
+    channel_pref: Option<&str>,
+    updates_dir: &Path,
+) -> Result<StandaloneCheckOutcome, String> {
+    if !policy.install_supported {
+        return Err(format!(
+            "当前产品（{}）尚未建立独立发布通道，已禁用在线检查与安装以防覆盖正式版",
+            policy.product_id
+        ));
+    }
+    let channel = if policy.product_id == PRODUCT_ID_PRODUCTION {
+        effective_channel(current_version, channel_pref).to_owned()
+    } else {
+        channel_pref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "缺少独立产品更新通道".to_string())?
+            .to_owned()
+    };
+    validate_channel_for_product(&channel, policy)?;
+    let (source, manifest) = match fetch_verified_manifest().await? {
+        ManifestFetchOutcome::Found { source, manifest } => (source, manifest),
+        ManifestFetchOutcome::NotPublishedYet => {
+            return Ok(StandaloneCheckOutcome::UpToDate { source: None });
+        }
+    };
+    validate_manifest_product(&manifest, policy)?;
+    let Some(release) = select_channel_release(&manifest, &channel)? else {
+        return Ok(StandaloneCheckOutcome::UpToDate {
+            source: Some(source.into()),
+        });
+    };
+    if compare_semver(&release.version, current_version)? != std::cmp::Ordering::Greater {
+        return Ok(StandaloneCheckOutcome::UpToDate {
+            source: Some(source.into()),
+        });
+    }
+    let Some((platform_key, expected_ext)) = current_platform_spec() else {
+        return Err("当前系统暂不支持应用内下载安装包".into());
+    };
+    let available = validate_and_build_available(release, platform_key, expected_ext, policy)?;
+    let mut ready_path = None;
+    let check_dir = updates_dir.to_path_buf();
+    let check_name = available.filename.clone();
+    let check_size = available.size_bytes;
+    let check_sha = available.sha256.clone();
+    let check_policy = *policy;
+    if let Ok(Ok(verified)) = tokio::task::spawn_blocking(move || {
+        verify_cached_installer_for_product(
+            &check_dir,
+            &check_name,
+            check_size,
+            &check_sha,
+            expected_ext,
+            &check_policy,
+        )
+    })
+    .await
+    {
+        ready_path = Some(verified);
+    }
+    Ok(StandaloneCheckOutcome::Available {
+        source: source.into(),
+        available,
+        ready_path,
+    })
+}
+
+pub async fn download_update_standalone(
+    policy: &UpdateProductPolicy,
+    available: &AvailableUpdate,
+    updates_dir: &Path,
+    cancel_flag: &CancellationFlag,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    if !policy.install_supported {
+        return Err(format!(
+            "当前产品（{}）尚未建立独立发布通道，已禁止下载安装包以防误覆盖正式版",
+            policy.product_id
+        ));
+    }
+    let Some((_, expected_ext)) = current_platform_spec() else {
+        return Err("当前系统暂不支持应用内下载安装包".into());
+    };
+    validate_installer_asset_for_product(&available.filename, expected_ext, policy)?;
+    if available.size_bytes == 0 || available.size_bytes > MAX_INSTALLER_BYTES {
+        return Err("安装包大小超出允许范围".into());
+    }
+    let expected_sha = available.sha256.trim().to_ascii_lowercase();
+    if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("安装包校验哈希格式无效".into());
+    }
+    if available.urls.is_empty() {
+        return Err("更新清单未提供安装包下载地址".into());
+    }
+    for url in &available.urls {
+        validate_https_allowed_url(url)?;
+    }
+
+    tokio::fs::create_dir_all(updates_dir)
+        .await
+        .map_err(|e| format!("创建更新缓存目录失败：{e}"))?;
+    let final_path = updates_dir.join(&available.filename);
+    let part_path = updates_dir.join(format!("{}.part", available.filename));
+
+    if final_path.is_file() {
+        let check = final_path.clone();
+        if let Ok(Ok((size, sha))) =
+            tokio::task::spawn_blocking(move || compute_sha256_blocking(check)).await
+        {
+            if size == available.size_bytes && sha == expected_sha {
+                on_progress(available.size_bytes, available.size_bytes);
+                return Ok(final_path);
+            }
+        }
+    }
+
+    let mut last_errors = Vec::new();
+    for url in &available.urls {
+        let src = source_label_from_url(url);
+        for fresh_retry in 0..2 {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err("CANCELLED".into());
+            }
+            let had_partial = tokio::fs::metadata(&part_path)
+                .await
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+            if let Err(err) = download_from_url_core(
+                url,
+                &part_path,
+                available.size_bytes,
+                cancel_flag,
+                |downloaded| on_progress(downloaded, available.size_bytes),
+            )
+            .await
+            {
+                if err == "CANCELLED" || cancel_flag.load(Ordering::Acquire) {
+                    return Err("CANCELLED".into());
+                }
+                last_errors.push(format!("{src}: {err}"));
+                break;
+            }
+            let check = part_path.clone();
+            match tokio::task::spawn_blocking(move || compute_sha256_blocking(check))
+                .await
+                .map_err(|e| format!("校验任务异常：{e}"))
+                .and_then(|res| res)
+            {
+                Ok((size, hash)) if size == available.size_bytes && hash == expected_sha => {
+                    #[cfg(windows)]
+                    if final_path.exists() {
+                        let _ = tokio::fs::remove_file(&final_path).await;
+                    }
+                    tokio::fs::rename(&part_path, &final_path)
+                        .await
+                        .map_err(|e| format!("保存安装包失败：{e}"))?;
+                    prune_other_installers(updates_dir, &available.filename);
+                    return Ok(final_path);
+                }
+                Ok((size, _)) => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    if had_partial && fresh_retry == 0 {
+                        // 上一镜像残留的 .part 可能已损坏，清零后在本镜像重下一次。
+                        continue;
+                    }
+                    last_errors.push(format!(
+                        "{src}: 校验失败（大小或 SHA-256 不匹配，收到 {size} 字节）"
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    last_errors.push(format!("{src}: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    Err(format!("下载安装包失败（{}）", last_errors.join("；")))
+}
+
+pub fn verify_and_launch_installer(
+    updates_dir: &Path,
+    filename: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    verify_and_launch_installer_for_product(
+        &UpdateProductPolicy::PRODUCTION,
+        updates_dir,
+        filename,
+        expected_size,
+        expected_sha256,
+    )
+}
+
+pub fn verify_and_launch_installer_for_product(
+    policy: &UpdateProductPolicy,
+    updates_dir: &Path,
+    filename: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    let Some((_, expected_ext)) = current_platform_spec() else {
+        return Err("当前平台暂不支持自动唤起安装".into());
+    };
+    let path = verify_cached_installer_for_product(
+        updates_dir,
+        filename,
+        expected_size,
+        expected_sha256,
+        expected_ext,
+        policy,
+    )?;
+    #[cfg(windows)]
+    {
+        std::process::Command::new(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("打开安装包失败：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Err("当前平台暂不支持自动唤起安装".into())
+    }
+}
+
+/// 供测试和启动延迟检查使用。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn schedule_startup_check(app: AppHandle) {
     #[cfg(feature = "performance-acceptance")]
     {
@@ -1644,6 +2109,7 @@ mod tests {
         };
         let manifest = UpdateManifest {
             format_version: 1,
+            product: None,
             generated_at: "2026-12-06T00:00:00.000Z".into(),
             channels: UpdateChannels {
                 stable: Some(make_rel("2.0.0", false)),
@@ -1661,6 +2127,7 @@ mod tests {
 
         let stable_newer = UpdateManifest {
             format_version: 1,
+            product: None,
             generated_at: "2026-12-06T00:00:00.000Z".into(),
             channels: UpdateChannels {
                 stable: Some(make_rel("2.1.0", false)),
@@ -1703,5 +2170,120 @@ mod tests {
         assert!(validate_updater_prefs_patch(&serde_json::json!({
             "ignoredModelVersions": { "": "2.3.0" }
         })).is_err());
+    }
+
+    #[test]
+    fn product_isolation_blocks_wrong_product_channel_asset_and_stale_cache() {
+        // 1. NSH worker 拒绝正式版或未知产品身份。
+        assert_eq!(
+            UpdateProductPolicy::for_nsh_worker(PRODUCT_ID_NSH_BETA).unwrap(),
+            UpdateProductPolicy::NSH_BETA
+        );
+        assert!(UpdateProductPolicy::for_nsh_worker(PRODUCT_ID_PRODUCTION).is_err());
+        assert!(UpdateProductPolicy::for_nsh_worker("").is_err());
+
+        // 2. 清单产品归属校验：缺省 product 或正式版 product 不得用于 NSH 测试版。
+        let prod_manifest = UpdateManifest {
+            format_version: 1,
+            product: None,
+            generated_at: "2026-12-19T00:00:00Z".into(),
+            channels: UpdateChannels {
+                stable: None,
+                beta: None,
+            },
+        };
+        assert!(validate_manifest_product(&prod_manifest, &UpdateProductPolicy::PRODUCTION).is_ok());
+        assert!(validate_manifest_product(&prod_manifest, &UpdateProductPolicy::NSH_BETA).is_err());
+
+        let beta_manifest = UpdateManifest {
+            format_version: 1,
+            product: Some(PRODUCT_ID_NSH_BETA.into()),
+            generated_at: "2026-12-19T00:00:00Z".into(),
+            channels: UpdateChannels {
+                stable: None,
+                beta: None,
+            },
+        };
+        assert!(validate_manifest_product(&beta_manifest, &UpdateProductPolicy::NSH_BETA).is_ok());
+        assert!(validate_manifest_product(&beta_manifest, &UpdateProductPolicy::PRODUCTION).is_err());
+
+        // 3. 通道归属校验：正式版通道与原生测试版通道互不接受。
+        assert!(validate_channel_for_product("stable", &UpdateProductPolicy::PRODUCTION).is_ok());
+        assert!(validate_channel_for_product("beta", &UpdateProductPolicy::PRODUCTION).is_ok());
+        assert!(validate_channel_for_product("nsh-beta", &UpdateProductPolicy::PRODUCTION).is_err());
+        assert!(validate_channel_for_product("stable", &UpdateProductPolicy::NSH_BETA).is_err());
+        assert!(validate_channel_for_product("beta", &UpdateProductPolicy::NSH_BETA).is_err());
+        assert!(validate_channel_for_product("nsh-beta", &UpdateProductPolicy::NSH_BETA).is_ok());
+
+        // 4. 资产归属校验：测试版拒收正式版安装包，正式版拒收测试版安装包。
+        assert!(validate_installer_asset_for_product(
+            "SayIt_2.2.9_x64-setup.exe",
+            ".exe",
+            &UpdateProductPolicy::PRODUCTION
+        )
+        .is_ok());
+        assert!(validate_installer_asset_for_product(
+            "SayIt_2.2.9_x64-setup.exe",
+            ".exe",
+            &UpdateProductPolicy::NSH_BETA
+        )
+        .is_err());
+        assert!(validate_installer_asset_for_product(
+            "SayIt-NSH-Beta_0.1.0_x64-setup.exe",
+            ".exe",
+            &UpdateProductPolicy::NSH_BETA
+        )
+        .is_ok());
+        assert!(validate_installer_asset_for_product(
+            "SayIt-NSH-Beta_0.1.0_x64-setup.exe",
+            ".exe",
+            &UpdateProductPolicy::PRODUCTION
+        )
+        .is_err());
+
+        // 5. 旧缓存正式版安装包 + 当前测试版 install_supported=false 均在安装前被硬拦截。
+        let dir = std::env::temp_dir().join(format!("sayit-upd-iso-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prod_cached = dir.join("SayIt_2.2.9_x64-setup.exe");
+        let beta_cached = dir.join("SayIt-NSH-Beta_0.1.0_x64-setup.exe");
+        std::fs::write(&prod_cached, b"fake-prod-installer").unwrap();
+        std::fs::write(&beta_cached, b"fake-beta-installer").unwrap();
+        let (prod_size, prod_sha) = compute_sha256_blocking(prod_cached).unwrap();
+        let (beta_size, beta_sha) = compute_sha256_blocking(beta_cached).unwrap();
+
+        assert!(verify_cached_installer_for_product(
+            &dir,
+            "SayIt_2.2.9_x64-setup.exe",
+            prod_size,
+            &prod_sha,
+            ".exe",
+            &UpdateProductPolicy::NSH_BETA,
+        )
+        .is_err());
+        assert!(verify_and_launch_installer_for_product(
+            &UpdateProductPolicy::NSH_BETA,
+            &dir,
+            "SayIt-NSH-Beta_0.1.0_x64-setup.exe",
+            beta_size,
+            &beta_sha,
+        )
+        .is_err());
+        // 正式版缓存校验仍可正常通过自身归属资产。
+        assert!(verify_cached_installer_for_product(
+            &dir,
+            "SayIt_2.2.9_x64-setup.exe",
+            prod_size,
+            &prod_sha,
+            ".exe",
+            &UpdateProductPolicy::PRODUCTION,
+        )
+        .is_ok());
+        // 6. select_channel_release 对未知通道必须显式报错，绝不静默回退到 stable。
+        assert!(select_channel_release(&prod_manifest, "nsh-beta").is_err());
+        assert!(select_channel_release(&prod_manifest, "").is_err());
+        assert!(select_channel_release(&prod_manifest, "stable").is_ok());
+        assert!(select_channel_release(&prod_manifest, "beta").is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

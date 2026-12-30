@@ -22,11 +22,11 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ImePackManifest {
-    pub(crate) components: ImePackComponents,
+pub struct ImePackManifest {
+    pub components: ImePackComponents,
 }
 
-pub(crate) const GRAMMAR_MODEL_FILENAME: &str = "wanxiang-lts-zh-hans.gram";
+pub const GRAMMAR_MODEL_FILENAME: &str = "wanxiang-lts-zh-hans.gram";
 /// 优先加载的专属轻量输入法模型文件名（顺序代表优先级）。
 const PREFERRED_DEDICATED_IME_MODELS: &[&str] = &[
     "SayIt-IME-v1.1-0.6B-Q5_K_M.gguf",
@@ -35,47 +35,47 @@ const PREFERRED_DEDICATED_IME_MODELS: &[&str] = &[
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ImePackComponents {
-    pub(crate) dictionary: ComponentManifest,
-    pub(crate) rerank: ComponentManifest,
+pub struct ImePackComponents {
+    pub dictionary: ComponentManifest,
+    pub rerank: ComponentManifest,
     #[serde(default)]
-    pub(crate) grammar_model: Option<ComponentManifest>,
+    pub grammar_model: Option<ComponentManifest>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ComponentManifest {
-    pub(crate) status: String,
-    pub(crate) version: Option<String>,
-    pub(crate) files: Vec<ComponentFile>,
+pub struct ComponentManifest {
+    pub status: String,
+    pub version: Option<String>,
+    pub files: Vec<ComponentFile>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ComponentFile {
-    pub(crate) filename: String,
-    pub(crate) url: String,
-    pub(crate) sha256: String,
-    pub(crate) size: u64,
+pub struct ComponentFile {
+    pub filename: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
 }
 
 /// `<data_root>/ime/` 下的标准目录布局。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ImeDirs {
-    pub(crate) resources: PathBuf,
-    pub(crate) user_dir: PathBuf,
-    pub(crate) cache: PathBuf,
-    pub(crate) models_dir: PathBuf,
-    pub(crate) grammar: PathBuf,
-    pub(crate) generation: String,
+pub struct ImeDirs {
+    pub resources: PathBuf,
+    pub user_dir: PathBuf,
+    pub cache: PathBuf,
+    pub models_dir: PathBuf,
+    pub grammar: PathBuf,
+    pub generation: String,
 }
 
-pub(crate) fn load_ime_pack_manifest() -> Result<ImePackManifest, String> {
+pub fn load_ime_pack_manifest() -> Result<ImePackManifest, String> {
     serde_json::from_str(EMBEDDED_MANIFEST_JSON)
         .map_err(|e| format!("解析 ime-packs/windows-ime.json 失败：{e}"))
 }
 
-pub(crate) fn ime_dirs(data_root: &Path, version: &str) -> ImeDirs {
+pub fn ime_dirs(data_root: &Path, version: &str) -> ImeDirs {
     let root = data_root.join("ime");
     let msime = root.join("msime");
     ImeDirs {
@@ -89,7 +89,7 @@ pub(crate) fn ime_dirs(data_root: &Path, version: &str) -> ImeDirs {
 }
 
 /// 在 `<data_root>/ime/models/` 中查找已部署的专属轻量输入法 GGUF 模型。
-pub(crate) fn find_dedicated_ime_model(models_dir: &Path) -> Option<PathBuf> {
+pub fn find_dedicated_ime_model(models_dir: &Path) -> Option<PathBuf> {
     if !models_dir.is_dir() {
         return None;
     }
@@ -118,7 +118,7 @@ pub(crate) fn find_dedicated_ime_model(models_dir: &Path) -> Option<PathBuf> {
     others.pop()
 }
 
-pub(crate) fn default_ime_dirs(data_root: &Path) -> Result<ImeDirs, String> {
+pub fn default_ime_dirs(data_root: &Path) -> Result<ImeDirs, String> {
     let manifest = load_ime_pack_manifest()?;
     let version = manifest
         .components
@@ -200,7 +200,7 @@ pub(crate) fn visit_pinyin(
     Ok(())
 }
 
-pub(crate) fn dictionary_ready(dirs: &ImeDirs, dict: &ComponentManifest) -> bool {
+pub fn dictionary_ready(dirs: &ImeDirs, dict: &ComponentManifest) -> bool {
     dict.status == "ready"
         && !dict.files.is_empty()
         && dict.files.iter().all(|file| {
@@ -357,7 +357,7 @@ where
 }
 
 /// 校验并按需补齐水杉数据。代次从版本号派生，学习记录不随资源升级重置。
-#[cfg(windows)]
+#[cfg(all(windows, not(sayit_sdk_host)))]
 pub(crate) async fn ensure_dictionary_ready<F>(
     app: &tauri::AppHandle,
     on_progress: F,
@@ -367,13 +367,23 @@ where
 {
     crate::application::data_root::ensure_writable(app)?;
     let data_root = crate::application::data_root::data_root(app)?;
+    ensure_dictionary_ready_in(&data_root, on_progress).await
+}
 
+#[cfg(windows)]
+pub async fn ensure_dictionary_ready_in<F>(
+    data_root: &Path,
+    on_progress: F,
+) -> Result<ImeDirs, String>
+where
+    F: FnMut(ImeDownloadProgress),
+{
     let manifest = load_ime_pack_manifest()?;
     let dict = &manifest.components.dictionary;
     if dict.status != "ready" || dict.files.is_empty() {
         return Err("水杉词库清单尚未就绪".into());
     }
-    let dirs = default_ime_dirs(&data_root)?;
+    let dirs = default_ime_dirs(data_root)?;
     ensure_component_files(&dirs.resources, &dict.files, on_progress).await?;
     Ok(dirs)
 }
@@ -421,16 +431,27 @@ pub(super) async fn ensure_component_files(
 
 /// 按需下载并 SHA256 校验万象离线语法语言模型到 `<data_root>/ime/shared/wanxiang-lts-zh-hans.gram`。
 /// 若本地已存在且校验通过则秒级复用，不重复下载。
-#[cfg(windows)]
+#[cfg(all(windows, not(sayit_sdk_host)))]
 pub(crate) async fn ensure_grammar_model_ready<F>(
     app: &tauri::AppHandle,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(ImeDownloadProgress),
 {
     crate::application::data_root::ensure_writable(app)?;
     let data_root = crate::application::data_root::data_root(app)?;
+    ensure_grammar_model_ready_in(&data_root, on_progress).await
+}
+
+#[cfg(windows)]
+pub async fn ensure_grammar_model_ready_in<F>(
+    data_root: &Path,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(ImeDownloadProgress),
+{
     let manifest = load_ime_pack_manifest()?;
     let grammar = manifest
         .components
@@ -442,7 +463,7 @@ where
         .files
         .first()
         .ok_or_else(|| "离线语法语言模型清单缺少文件项".to_string())?;
-    let dest = default_ime_dirs(&data_root)?.grammar;
+    let dest = default_ime_dirs(data_root)?.grammar;
 
     let https_only = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {

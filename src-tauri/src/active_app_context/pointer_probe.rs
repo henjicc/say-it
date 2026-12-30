@@ -2,7 +2,6 @@
 //! 把动态上下文实际取到的文字（按坐标取行 → 控件名称 → 截图识别）和只用截图识别的结果放在一起，
 //! 看各个软件分别走到哪一级、准不准。只在开发者模式下由用户手动启动，不参与听写。
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -56,6 +55,8 @@ pub(crate) struct Pointing {
     /// 只用截图识别时的结果，用来对比。
     pub(crate) ocr_text: Option<String>,
     pub(crate) ocr_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ocr_error: Option<String>,
     /// 按坐标取到的整行和光标在行里的位置，取不到时 `line_error` 写原因。
     pub(crate) line: Option<LineAt>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +78,15 @@ pub(crate) struct ProbeReport {
     pub(crate) uia_max_ms: u64,
 }
 
+#[derive(Default)]
+pub(super) struct Reading {
+    pub(super) found: Option<(String, PointSource)>,
+    pub(super) result_ms: u64,
+    pub(super) ocr_text: Option<String>,
+    pub(super) ocr_ms: u64,
+    pub(super) ocr_error: Option<String>,
+}
+
 /// 采样 `duration`，`cancelled` 置位时提前结束。在调用线程上跑，调用方给它单独开线程。
 pub(crate) fn run(duration: Duration, cancelled: &AtomicBool) -> Result<ProbeReport, String> {
     let _com = ComScope::enter();
@@ -85,13 +95,22 @@ pub(crate) fn run(duration: Duration, cancelled: &AtomicBool) -> Result<ProbeRep
     let mut tracker = PointerTracker::new(cursor().unwrap_or_default());
     let mut report = ProbeReport::default();
     let mut next_sample = started;
-    let closed = Arc::new(AtomicBool::new(false));
     while started.elapsed() < duration && !cancelled.load(Ordering::Acquire) {
         std::thread::sleep(TRACK_INTERVAL);
+        if cancelled.load(Ordering::Acquire) || started.elapsed() >= duration {
+            break;
+        }
         let Some((x, y)) = cursor() else { continue };
         let t_ms = started.elapsed().as_millis() as u64;
+        if unsafe { automation.GetFocusedElement().and_then(|field| field.CurrentIsPassword()) }
+            .map_or(true, |secret| secret.as_bool())
+        {
+            tracker = PointerTracker::new((x, y));
+            next_sample = Instant::now();
+            continue;
+        }
         if Instant::now() >= next_sample {
-            next_sample += SAMPLE_INTERVAL;
+            next_sample = Instant::now() + SAMPLE_INTERVAL;
             let sampled = Instant::now();
             let (chain, error) = match uia_point::element_chain(&automation, x, y, MAX_ANCESTORS) {
                 Ok(chain) => (chain, None),
@@ -100,13 +119,14 @@ pub(crate) fn run(duration: Duration, cancelled: &AtomicBool) -> Result<ProbeRep
             report.samples.push(Sample { t_ms, x, y, uia_ms: sampled.elapsed().as_millis() as u64, chain, error });
         }
         let Some(((px, py), _gesture)) = tracker.push(t_ms, x, y) else { continue };
-        let result_started = Instant::now();
-        let found = super::dynamic_monitor::pointed_text((px, py), &[], &closed);
-        let result_ms = result_started.elapsed().as_millis() as u64;
-        let ocr_started = Instant::now();
-        let ocr_text = super::dynamic_monitor::window_at(px, py)
-            .and_then(|target| super::dynamic_monitor::ocr_pointed_text(target, (px, py), None, &closed));
-        let ocr_ms = ocr_started.elapsed().as_millis() as u64;
+        if cancelled.load(Ordering::Acquire) || started.elapsed() >= duration {
+            break;
+        }
+        let Reading { found, result_ms, ocr_text, ocr_ms, ocr_error } =
+            super::dynamic_monitor::probe_text(px, py, cancelled)?;
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
         let (line, line_error) = match uia_point::line_at(&automation, px, py) {
             Ok(line) => (Some(line), None),
             Err(error) => (None, Some(error)),
@@ -129,6 +149,7 @@ pub(crate) fn run(duration: Duration, cancelled: &AtomicBool) -> Result<ProbeRep
             result_ms,
             ocr_text,
             ocr_ms,
+            ocr_error,
             line,
             line_error,
             element: report.samples.last().and_then(|sample| sample.chain.first().cloned()),

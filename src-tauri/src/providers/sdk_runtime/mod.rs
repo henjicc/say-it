@@ -94,9 +94,9 @@ impl SdkHostBindings {
 
 #[cfg(test)]
 mod bundle_tests;
-#[cfg(test)]
+#[cfg(all(test, not(sayit_sdk_host)))]
 mod live_result;
-#[cfg(test)]
+#[cfg(all(test, not(sayit_sdk_host)))]
 mod live_tests;
-#[cfg(test)]
+#[cfg(all(test, not(sayit_sdk_host)))]
 mod tests;

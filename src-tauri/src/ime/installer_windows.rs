@@ -41,6 +41,10 @@ use winreg::RegKey;
 use crate::ime::ImeDownloadProgress;
 
 pub(crate) const SAYIT_TSF_CLSID: &str = "{7C4A91E2-8D35-4F0B-9A6E-2E5B1C8D4A10}";
+pub(crate) const PRODUCTION_INSTALL_SUBDIR: &str = "SayItIME";
+/// 当前分发的 `sayit-tsf-x64/x86.dll`（sayit-weasel v0.1.9）在编译期硬编码正式版 CLSID 与命名管道，
+/// 尚未提供具备独立 CLSID/TIP/Pipe 的测试版 DLL；在独立 DLL 就绪前必须禁用测试版系统级 IME 冲突操作。
+pub(crate) const NSH_BETA_TSF_DLL_ISOLATED: bool = false;
 pub(crate) const DLL_X64_FILENAME: &str = "sayit-tsf-x64.dll";
 pub(crate) const DLL_X86_FILENAME: &str = "sayit-tsf-x86.dll";
 pub(crate) const CLI_ARG_REGISTER: &str = "--ime-register";
@@ -55,38 +59,38 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WindowsImeManifest {
-    pub(crate) components: WindowsImeComponents,
+pub struct WindowsImeManifest {
+    pub components: WindowsImeComponents,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct WindowsImeComponents {
-    pub(crate) tsf_shell: TsfShellManifest,
+pub struct WindowsImeComponents {
+    pub tsf_shell: TsfShellManifest,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct TsfShellManifest {
-    pub(crate) status: String,
-    pub(crate) version: Option<String>,
+pub struct TsfShellManifest {
+    pub status: String,
+    pub version: Option<String>,
     #[allow(dead_code)]
-    pub(crate) source_repo: String,
+    pub source_repo: String,
     #[allow(dead_code)]
-    pub(crate) source_commit: Option<String>,
+    pub source_commit: Option<String>,
     #[serde(default)]
-    pub(crate) files: Vec<TsfShellFile>,
+    pub files: Vec<TsfShellFile>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct TsfShellFile {
+pub struct TsfShellFile {
     #[allow(dead_code)]
-    pub(crate) arch: String,
-    pub(crate) filename: String,
-    pub(crate) url: String,
-    pub(crate) sha256: String,
-    pub(crate) size: u64,
+    pub arch: String,
+    pub filename: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,13 +99,51 @@ pub(crate) enum ImeCliAction {
     Unregister,
 }
 
-pub(crate) fn load_windows_ime_manifest() -> Result<WindowsImeManifest, String> {
+pub(crate) fn path_touches_production_dir(path: &Path) -> bool {
+    path.components().any(|comp| {
+        if let std::path::Component::Normal(seg) = comp {
+            let text = seg.to_string_lossy();
+            ["SayItData", crate::nsh_wire::PRODUCT_ID_PRODUCTION, PRODUCTION_INSTALL_SUBDIR]
+                .iter()
+                .any(|bad| text.eq_ignore_ascii_case(bad))
+        } else {
+            false
+        }
+    })
+}
+
+/// NSH 工作进程调用任何 TSF 系统级操作（注册、卸载、启动管道服务）前的统一硬拦截入口。
+pub fn ensure_nsh_ime_isolated(
+    product_id: &str,
+    data_root: Option<&Path>,
+) -> Result<(), String> {
+    match product_id.trim() {
+        crate::nsh_wire::NSH_PRODUCT_ID => {}
+        crate::nsh_wire::PRODUCT_ID_PRODUCTION => {
+            return Err("原生测试版工作进程禁止以正式版身份操作 Windows TSF 输入法".into());
+        }
+        other => {
+            return Err(format!("未知的输入法产品身份「{other}」，已拒绝系统级操作"));
+        }
+    }
+    if let Some(root) = data_root {
+        if !root.is_absolute() || path_touches_production_dir(root) {
+            return Err("测试版输入法词库数据目录必须独立且不得指向正式版目录".into());
+        }
+    }
+    if !NSH_BETA_TSF_DLL_ISOLATED {
+        return Err(crate::nsh_wire::NSH_IME_ISOLATION_BLOCK_REASON.into());
+    }
+    Ok(())
+}
+
+pub fn load_windows_ime_manifest() -> Result<WindowsImeManifest, String> {
     serde_json::from_str(EMBEDDED_MANIFEST_JSON)
         .map_err(|e| format!("解析 ime-packs/windows-ime.json 失败：{e}"))
 }
 
 /// 通过 Win32 Known Folder API 获取受信任的系统 ProgramData 路径，不依赖可被篡改的环境变量。
-pub(crate) fn install_dir() -> Result<PathBuf, String> {
+pub fn install_dir() -> Result<PathBuf, String> {
     unsafe {
         let raw = SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None)
             .map_err(|e| format!("查询系统 ProgramData 目录失败：{e}"))?;
@@ -113,7 +155,7 @@ pub(crate) fn install_dir() -> Result<PathBuf, String> {
     }
 }
 
-pub(crate) fn is_tsf_registered() -> bool {
+pub fn is_tsf_registered() -> bool {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let clsid_key = format!(r"SOFTWARE\Classes\CLSID\{SAYIT_TSF_CLSID}\InprocServer32");
     let tip_key = format!(r"SOFTWARE\Microsoft\CTF\TIP\{SAYIT_TSF_CLSID}");
@@ -191,7 +233,7 @@ where
 }
 
 /// 在 main() 最顶部调用：若进程以提权辅助子命令启动，则静默执行并直接退出进程。
-pub(crate) fn handle_cli_subcommand_if_present() -> Option<i32> {
+pub fn handle_cli_subcommand_if_present() -> Option<i32> {
     match parse_cli_action(std::env::args()) {
         Ok(Some(ImeCliAction::Register { source_dir })) => {
             match execute_elevated_register(&source_dir) {
@@ -246,15 +288,26 @@ fn expected_tsf_sha256(manifest: &WindowsImeManifest, filename: &str) -> Result<
         .ok_or_else(|| format!("内置清单缺少 {filename} 的有效 SHA256"))
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) async fn ensure_tsf_dlls_cached<F>(
     app: &tauri::AppHandle,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(ImeDownloadProgress),
 {
     crate::application::data_root::ensure_writable(app)?;
+    let root = crate::application::data_root::data_root(app)?;
+    ensure_tsf_dlls_cached_in(&root, on_progress).await
+}
 
+pub async fn ensure_tsf_dlls_cached_in<F>(
+    data_root: &Path,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(ImeDownloadProgress),
+{
     let manifest = load_windows_ime_manifest()?;
     let tsf = manifest.components.tsf_shell;
     if tsf.status != "ready" || tsf.files.len() < 2 {
@@ -266,10 +319,7 @@ where
         .filter(|v| !v.is_empty())
         .ok_or_else(|| "Windows TSF 外壳清单缺少版本号".to_string())?;
 
-    let cache_dir = crate::application::data_root::data_root(app)?
-        .join("ime")
-        .join("tsf")
-        .join(version);
+    let cache_dir = data_root.join("ime").join("tsf").join(version);
     fs::create_dir_all(&cache_dir).map_err(|e| format!("创建输入法外壳缓存目录失败：{e}"))?;
 
     let total_bytes: u64 = tsf.files.iter().map(|f| f.size).sum();
@@ -408,7 +458,7 @@ where
     Ok(cache_dir)
 }
 
-pub(crate) fn invoke_elevated_register(source_dir: &Path) -> Result<(), String> {
+pub fn invoke_elevated_register(source_dir: &Path) -> Result<(), String> {
     let dir_str = source_dir.as_os_str().to_string_lossy();
     let params = format!(
         "{CLI_ARG_REGISTER} {CLI_ARG_SOURCE_DIR} {}",
@@ -417,7 +467,7 @@ pub(crate) fn invoke_elevated_register(source_dir: &Path) -> Result<(), String> 
     run_self_elevated(&params)
 }
 
-pub(crate) fn invoke_elevated_unregister() -> Result<(), String> {
+pub fn invoke_elevated_unregister() -> Result<(), String> {
     run_self_elevated(CLI_ARG_UNREGISTER)
 }
 
@@ -894,5 +944,33 @@ mod tests {
         assert!(deferred.is_none());
         assert!(!file.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nsh_beta_ime_isolation_blocks_shared_clsid_dir_pipe_and_unisolated_dll() {
+        let beta_data = PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit.nshbeta");
+        let prod_data = PathBuf::from(r"C:\Users\example\AppData\Local\com.henjicc.sayit");
+        let prod_install = PathBuf::from(r"C:\ProgramData\SayItIME");
+
+        assert!(ensure_nsh_ime_isolated(crate::nsh_wire::PRODUCT_ID_PRODUCTION, Some(&beta_data))
+            .unwrap_err()
+            .contains("正式版身份"));
+        assert!(ensure_nsh_ime_isolated("com.example.other", Some(&beta_data))
+            .unwrap_err()
+            .contains("未知"));
+        assert!(ensure_nsh_ime_isolated(crate::nsh_wire::NSH_PRODUCT_ID, Some(&prod_data))
+            .unwrap_err()
+            .contains("正式版目录"));
+        assert!(ensure_nsh_ime_isolated(crate::nsh_wire::NSH_PRODUCT_ID, Some(&prod_install))
+            .unwrap_err()
+            .contains("正式版目录"));
+        assert!(ensure_nsh_ime_isolated(
+            crate::nsh_wire::NSH_PRODUCT_ID,
+            Some(Path::new("relative/ime")),
+        )
+        .is_err());
+        assert!(ensure_nsh_ime_isolated(crate::nsh_wire::NSH_PRODUCT_ID, Some(&beta_data))
+            .unwrap_err()
+            .contains("sayit-tsf"));
     }
 }

@@ -1,3 +1,5 @@
+import models from "../../../../shared/translation-models.json";
+
 export interface TranslationModelOption {
   value: string;
   label: string;
@@ -8,8 +10,4 @@ export interface TranslationModelOption {
 /** 内置 Qwen-MT 翻译模型使用阿里云百炼的密钥。 */
 export const TRANSLATION_PROVIDER_ID = "bailian";
 
-export const TRANSLATION_MODEL_OPTIONS: TranslationModelOption[] = [
-  { value: "qwen-mt-flash", label: "Qwen-MT-Flash", supportsIncremental: true },
-  { value: "qwen-mt-plus", label: "Qwen-MT-Plus", supportsIncremental: false },
-  { value: "qwen-mt-lite", label: "Qwen-MT-Lite", supportsIncremental: true },
-];
+export const TRANSLATION_MODEL_OPTIONS: TranslationModelOption[] = models;

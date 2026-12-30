@@ -188,67 +188,75 @@ impl FileRecognitionProvider {
                 spec,
                 customization,
             } => {
-                if cancel
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                #[cfg(sayit_sdk_host)]
                 {
-                    return Err("录音识别已取消".into());
+                    let _ = (spec, customization);
+                    Err("本地语音识别由宿主直接提供".into())
                 }
-                let spec = spec.clone();
-                let customization = customization.clone();
-                let path = path.to_string();
-                let worker_cancel = cancel.clone();
-                let result = tauri::async_runtime::spawn_blocking(move || {
-                    let (segments, duration_ms) = super::local_asr::recognize_audio_file(
-                        &spec,
-                        &path,
-                        &customization,
-                        worker_cancel.as_deref(),
-                    )?;
-                    // 句段是 VAD 切出的一段话；字幕拆句与文稿对齐靠其中的逐字时间。
-                    let text = segments
-                        .iter()
-                        .map(|item| item.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let sentences = segments
-                        .iter()
-                        .map(|item| {
-                            let words = item
-                                .words
-                                .iter()
-                                .map(|word| {
-                                    serde_json::json!({
-                                        "beginTime": word.begin_ms,
-                                        "endTime": word.end_ms,
-                                        "text": word.text,
-                                        "punctuation": word.punctuation,
+                #[cfg(not(sayit_sdk_host))]
+                {
+                    if cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return Err("录音识别已取消".into());
+                    }
+                    let spec = spec.clone();
+                    let customization = customization.clone();
+                    let path = path.to_string();
+                    let worker_cancel = cancel.clone();
+                    let result = crate::async_rt::spawn_blocking(move || {
+                        let (segments, duration_ms) = super::local_asr::recognize_audio_file(
+                            &spec,
+                            &path,
+                            &customization,
+                            worker_cancel.as_deref(),
+                        )?;
+                        // 句段是 VAD 切出的一段话；字幕拆句与文稿对齐靠其中的逐字时间。
+                        let text = segments
+                            .iter()
+                            .map(|item| item.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let sentences = segments
+                            .iter()
+                            .map(|item| {
+                                let words = item
+                                    .words
+                                    .iter()
+                                    .map(|word| {
+                                        serde_json::json!({
+                                            "beginTime": word.begin_ms,
+                                            "endTime": word.end_ms,
+                                            "text": word.text,
+                                            "punctuation": word.punctuation,
+                                        })
                                     })
+                                    .collect::<Vec<_>>();
+                                serde_json::json!({
+                                    "beginTime": item.begin_ms,
+                                    "endTime": item.end_ms,
+                                    "text": item.text,
+                                    "words": words,
                                 })
-                                .collect::<Vec<_>>();
-                            serde_json::json!({
-                                "beginTime": item.begin_ms,
-                                "endTime": item.end_ms,
-                                "text": item.text,
-                                "words": words,
                             })
-                        })
-                        .collect::<Vec<_>>();
-                    serde_json::from_value(serde_json::json!({
-                        "durationMs": duration_ms,
-                        "transcripts": [{ "channelId": null, "text": text, "sentences": sentences }]
-                    }))
-                    .map_err(|error| error.to_string())
-                })
-                .await
-                .map_err(|error| format!("本地文件识别任务失败：{error}"))??;
-                if cancel
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-                {
-                    return Err("录音识别已取消".into());
+                            .collect::<Vec<_>>();
+                        serde_json::from_value(serde_json::json!({
+                            "durationMs": duration_ms,
+                            "transcripts": [{ "channelId": null, "text": text, "sentences": sentences }]
+                        }))
+                        .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .map_err(|error| format!("本地文件识别任务失败：{error}"))??;
+                    if cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return Err("录音识别已取消".into());
+                    }
+                    Ok(result)
                 }
-                Ok(result)
             }
         }
     }
@@ -301,10 +309,17 @@ impl OcrProvider {
         match self {
             #[cfg(target_os = "macos")]
             Self::System => {
-                let png = image_png.to_vec();
-                tokio::task::spawn_blocking(move || system_ocr_recognize(&png))
-                    .await
-                    .map_err(|error| format!("系统 OCR 工作线程失败：{error}"))?
+                #[cfg(not(sayit_sdk_host))]
+                {
+                    let png = image_png.to_vec();
+                    tokio::task::spawn_blocking(move || system_ocr_recognize(&png))
+                        .await
+                        .map_err(|error| format!("系统 OCR 工作线程失败：{error}"))?
+                }
+                #[cfg(sayit_sdk_host)]
+                {
+                    Err("本地 OCR 由宿主直接提供".into())
+                }
             }
             Self::Plugin { spec, profile } => {
                 let value = plugin_runtime::invoke(
@@ -323,10 +338,17 @@ impl OcrProvider {
                 parse_plugin_ocr_blocks(&value)
             }
             Self::PpOcr => {
-                let png = image_png.to_vec();
-                tokio::task::spawn_blocking(move || crate::ocr::ppocr::recognize_png(&png))
-                    .await
-                    .map_err(|error| format!("PP-OCR 工作线程失败：{error}"))?
+                #[cfg(not(sayit_sdk_host))]
+                {
+                    let png = image_png.to_vec();
+                    tokio::task::spawn_blocking(move || crate::ocr::ppocr::recognize_png(&png))
+                        .await
+                        .map_err(|error| format!("PP-OCR 工作线程失败：{error}"))?
+                }
+                #[cfg(sayit_sdk_host)]
+                {
+                    Err("本地 OCR 由宿主直接提供".into())
+                }
             }
             Self::Unavailable { reason, .. } => Err(reason.clone()),
         }
@@ -343,7 +365,7 @@ impl OcrProvider {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(sayit_sdk_host)))]
 fn system_ocr_recognize(png: &[u8]) -> Result<Vec<OcrTextBlock>, String> {
     crate::ocr::macos::recognize_png(png)
 }
@@ -765,7 +787,7 @@ mod tests {
         let mut profile = fake();
         profile.capabilities = vec!["ocr".into()];
         let provider = OcrProvider::Plugin { spec, profile };
-        let blocks = tauri::async_runtime::block_on(
+        let blocks = crate::async_rt::block_on(
             provider.recognize(&[1_u8, 2, 3, 4], "activeAppContext"),
         )
         .unwrap();

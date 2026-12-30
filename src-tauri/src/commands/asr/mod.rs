@@ -2,7 +2,7 @@
 mod apple_session;
 mod local_session;
 mod plugin_session;
-mod sdk_session;
+pub(crate) mod sdk_session;
 mod session_wait;
 mod startup;
 pub(crate) use startup::PreparedAsrStream;

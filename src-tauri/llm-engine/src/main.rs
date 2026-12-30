@@ -114,15 +114,34 @@ fn main() {
                     let started = std::time::Instant::now();
                     engine = None;
                     let loaded = engine.insert(engine::Engine::load(&request)?);
+                    let vram = loaded.vram_status();
                     Ok(json!({
                         "loadMs": started.elapsed().as_millis() as u64,
                         "gpu": loaded.on_gpu(),
                         "gpuDevice": loaded.gpu_device(),
                         "gpuTotalMb": loaded.gpu_total_mb(),
                         "gpuFreeMb": loaded.gpu_free_mb(),
+                        "gpuLocalUsedMb": vram.local_used_mb,
+                        "gpuNonLocalUsedMb": vram.non_local_used_mb,
+                        "vramReservedMb": loaded.vram_reserved_mb(),
                         "stagesMs": loaded.load_stages(),
                     }))
                 }),
+            Some("health") => match engine.as_ref() {
+                Some(loaded) => {
+                    let vram = loaded.vram_status();
+                    Ok(json!({
+                        "loaded": true,
+                        "gpu": loaded.on_gpu(),
+                        "gpuDevice": loaded.gpu_device(),
+                        "gpuLocalUsedMb": vram.local_used_mb,
+                        "gpuNonLocalUsedMb": vram.non_local_used_mb,
+                        "vramReservedMb": loaded.vram_reserved_mb(),
+                        "vramDemoted": vram.demoted,
+                    }))
+                }
+                None => Ok(json!({ "loaded": false })),
+            },
             Some("run") => serde_json::from_value::<engine::RunRequest>(command)
                 .map_err(|error| error.to_string())
                 .and_then(|request| {

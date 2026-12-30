@@ -211,7 +211,7 @@ impl ImeAiCompleter {
             return;
         }
         let completer = Arc::clone(self);
-        let handle = tauri::async_runtime::spawn(async move {
+        let handle = crate::async_rt::spawn(async move {
             tokio::time::sleep(COMPLETION_DEBOUNCE).await;
             if !completer.is_current(session_id, gen) {
                 return;
@@ -278,7 +278,7 @@ impl ImeAiCompleter {
         });
         if let Ok(mut map) = self.inflight.lock() {
             if self.is_current(session_id, gen) {
-                map.insert(session_id, handle.inner().abort_handle());
+                map.insert(session_id, handle.abort_handle());
             } else {
                 handle.abort();
             }

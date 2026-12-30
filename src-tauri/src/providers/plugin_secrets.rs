@@ -6,7 +6,11 @@ use super::plugin::PluginRuntimeSpec;
 const LEGACY_SESSION_FILE: &str = "session.dpapi";
 
 pub fn load_session(spec: &PluginRuntimeSpec) -> Result<Value, String> {
-    load_session_with_store(spec, &CredentialStoreHandle::default())
+    if let Some(store) = spec.credentials.as_ref() {
+        load_session_with_store(spec, store)
+    } else {
+        load_session_with_store(spec, &CredentialStoreHandle::default())
+    }
 }
 
 pub fn save_session(spec: &PluginRuntimeSpec, session: &Value) -> Result<(), String> {
@@ -169,5 +173,48 @@ mod tests {
         assert_eq!(load_session_with_store(&spec, &store).unwrap(), Value::Null);
         assert!(spec.data_dir.join(LEGACY_SESSION_FILE).exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_session_uses_bound_spec_credentials_without_global_vault() {
+        struct MemoryStore {
+            expected_key: CredentialKey,
+            value: Option<String>,
+        }
+
+        impl crate::providers::credential_store::CredentialStore for MemoryStore {
+            fn get(&self, key: &CredentialKey) -> Result<Option<String>, String> {
+                if key == &self.expected_key {
+                    Ok(self.value.clone())
+                } else {
+                    Err("凭据范围不匹配".into())
+                }
+            }
+            fn set(&self, _: &CredentialKey, _: &str) -> Result<(), String> {
+                Err("只读凭据".into())
+            }
+            fn delete(&self, _: &CredentialKey) -> Result<(), String> {
+                Err("只读凭据".into())
+            }
+        }
+
+        let root = std::env::temp_dir();
+        let session = serde_json::json!({
+            "cookies": [{ "name": "sid", "value": "scoped-token" }]
+        });
+        let key = CredentialKey::plugin_session("com.example.sdk-scoped").unwrap();
+        let store = CredentialStoreHandle::from_store(Arc::new(MemoryStore {
+            expected_key: key.clone(),
+            value: Some(session.to_string()),
+        }));
+        let spec = test_spec(&root, "com.example.sdk-scoped").bind_credentials(store);
+        assert_eq!(load_session(&spec).unwrap(), session);
+
+        let empty_store = CredentialStoreHandle::from_store(Arc::new(MemoryStore {
+            expected_key: key,
+            value: None,
+        }));
+        let empty_spec = test_spec(&root, "com.example.sdk-scoped").bind_credentials(empty_store);
+        assert_eq!(load_session(&empty_spec).unwrap(), Value::Null);
     }
 }

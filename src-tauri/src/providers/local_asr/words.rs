@@ -1,5 +1,13 @@
 //! 把 sherpa-onnx 的逐 token 时间整理成字幕与文稿对齐要的逐字（英文逐词）时间。
-use super::LocalWord;
+
+/// 句段内的一个字（英文为一个词），时间是整段音频里的毫秒。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalWord {
+    pub text: String,
+    pub begin_ms: u64,
+    pub end_ms: u64,
+    pub punctuation: Option<String>,
+}
 
 /// 一个字最多持续这么久；下一个字之前的停顿不算进上一个字。
 const MAX_WORD_MS: u64 = 1000;

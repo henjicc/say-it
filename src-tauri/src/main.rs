@@ -3,6 +3,7 @@
 mod active_app_context;
 mod application;
 mod asr_input;
+pub(crate) mod async_rt;
 mod audio_dsp;
 mod audio_prep;
 mod audio_storage;
@@ -21,6 +22,8 @@ mod ime;
 #[cfg(target_os = "macos")]
 mod macos_native;
 mod obs_overlay;
+mod nsh_sdk;
+mod nsh_wire;
 mod ocr;
 mod persistence;
 #[cfg(all(test, windows))]
@@ -259,10 +262,24 @@ fn exit_with_dev_launcher() {
         .expect("启动开发启动器监视线程失败");
 }
 
+pub(crate) fn app_context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
 fn main() {
+    let worker = std::env::current_exe().ok().is_some_and(|path| {
+        path.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("sayit-sdk"))
+    });
+    let sdk_arg = std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(nsh_wire::ARG));
+    // sayit-sdk 工作进程只允许经由匿名管道协议启动，绝不允许通过提权 CLI 子命令操作正式版 TSF 输入法。
+    if worker != sdk_arg {
+        std::process::exit(2);
+    }
     #[cfg(windows)]
-    if let Some(code) = ime::installer_windows::handle_cli_subcommand_if_present() {
-        std::process::exit(code);
+    if !worker {
+        if let Some(code) = ime::installer_windows::handle_cli_subcommand_if_present() {
+            std::process::exit(code);
+        }
     }
     #[cfg(target_os = "macos")]
     exit_with_dev_launcher();
@@ -292,6 +309,12 @@ fn main() {
     let _ = ASYNC_RUNTIME.set(async_runtime);
 
     let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // 无界面工作进程只使用匿名管道，不初始化 WebView、托盘、设置或系统快捷键。
+    if worker {
+        nsh_sdk::run();
+        return;
+    }
 
     #[cfg(windows)]
     {
@@ -978,7 +1001,7 @@ fn main() {
             #[cfg(debug_assertions)]
             application::dev_local_model::dev_local_status
         ])
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("error while building tauri application");
     #[cfg(target_os = "macos")]
     {
@@ -1033,6 +1056,7 @@ fn handle_exit_events(app: &tauri::AppHandle, event: tauri::RunEvent) {
             ime::shutdown(app);
             application::model_residency::disable_until_restart();
             providers::local_llm::release(None);
+            application::history::close_wal_anchor();
             app.state::<RuntimeState>().acp_runtime.shutdown_all();
             #[cfg(debug_assertions)]
             application::dev_local_model::shutdown();

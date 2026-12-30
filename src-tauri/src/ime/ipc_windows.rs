@@ -193,7 +193,7 @@ impl IpcServerHandle {
         sessions: Arc<SessionManager>,
     ) -> Result<Self, String> {
         let handle = tokio::runtime::Handle::try_current()
-            .unwrap_or_else(|_| tauri::async_runtime::handle().inner().clone());
+            .unwrap_or_else(|_| crate::async_rt::handle());
         Self::start_on_pipe_with_handle(pipe_name, sessions, handle)
     }
 

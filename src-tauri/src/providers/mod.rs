@@ -8,8 +8,42 @@ pub mod browser_session_capture;
 pub mod capabilities;
 pub mod credential_store;
 pub(crate) mod credential_vault;
+pub(crate) mod custom_llm;
+#[cfg(not(sayit_sdk_host))]
 pub mod local_asr;
-pub(crate) mod local_llm;
+#[cfg(sayit_sdk_host)]
+pub mod local_asr {
+    pub mod cache {
+        #[derive(Clone, Debug, serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct ResidencyStatus {
+            pub state: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub error: Option<String>,
+        }
+
+        pub fn supports_residency(engine: &str) -> bool {
+            matches!(
+                engine,
+                "sherpa-onnx-offline"
+                    | "transcribe-cpp"
+                    | "sherpa-onnx-online"
+                    | "sherpa-onnx-punctuation"
+                    | crate::providers::local_llm::ENGINE
+            )
+        }
+
+        pub fn status(
+            _spec: &crate::providers::plugin::LocalModelSpec,
+        ) -> Result<ResidencyStatus, String> {
+            Ok(ResidencyStatus {
+                state: "unloaded".into(),
+                error: None,
+            })
+        }
+    }
+}
+pub mod local_llm;
 pub mod model_download;
 pub mod plugin;
 pub mod plugin_capability;

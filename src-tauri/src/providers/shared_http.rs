@@ -1,8 +1,8 @@
 use std::sync::Mutex;
 
+use http;
 use hyper_util::client::proxy::matcher::Matcher;
 use serde_json::{json, Value};
-use tauri::http;
 
 /// 沿着 `std::error::Error::source()` 展开完整错误链并去重，避免 `reqwest::Error` 等封装错误
 /// 只显示顶层摘要而隐藏代理、TLS、DNS 或连接拒绝等真实原因。

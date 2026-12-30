@@ -16,6 +16,7 @@ const MEDIA_ALLOWED = [
   "src-tauri/resources/",
   "src-tauri/tests/fixtures/",
   "ui/public/",
+  "shared/subtitle-preview-backdrop.webp",
   // README 的图片与宣传片按文件名逐个登记。
   "docs/images/icon.png",
   "docs/images/01语音输入.jpg",

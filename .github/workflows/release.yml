@@ -7,6 +7,14 @@ on:
   # 手动触发默认只构建并上传安装包以提前验证；传入 publish_from_run_id 与 release_tag 时复用已通过的同提交构建产物直接发布。
   workflow_dispatch:
     inputs:
+      edition:
+        description: "打包版本（native = 原生版，webview = Tauri WebView 版）"
+        required: false
+        type: choice
+        default: "native"
+        options:
+          - native
+          - webview
       publish_from_run_id:
         description: "复用已构建成功的 Release Run ID 直接发布（留空则仅试跑构建）"
         required: false
@@ -76,7 +84,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: './src-tauri -> target'
+          workspaces: |
+            ./src-tauri -> target
+            ./native -> target
 
       - name: install frontend dependencies
         run: npm ci
@@ -85,10 +95,21 @@ jobs:
         shell: pwsh
         run: ./scripts/install-vulkan-sdk.ps1
 
-      - name: build Windows installer
+      - name: install NSIS
+        if: ${{ (inputs.edition || 'native') == 'native' }}
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: build Windows native installer
+        if: ${{ (inputs.edition || 'native') == 'native' }}
+        run: npm run native:build:win
+
+      - name: build Windows installer (WebView)
+        if: ${{ (inputs.edition || 'native') == 'webview' }}
         run: npm run tauri:build
 
-      - name: normalize Windows asset name
+      - name: normalize Windows asset name (WebView)
+        if: ${{ (inputs.edition || 'native') == 'webview' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -103,7 +124,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sayit-windows-x64
-          path: src-tauri/target/release/bundle/nsis/SayIt_*_x64-setup.exe
+          path: ${{ (inputs.edition || 'native') == 'native' && 'native/target/release/bundle/nsis/SayIt_*_x64-setup.exe' || 'src-tauri/target/release/bundle/nsis/SayIt_*_x64-setup.exe' }}
           if-no-files-found: error
 
   build-macos:
@@ -128,7 +149,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: './src-tauri -> target'
+          workspaces: |
+            ./src-tauri -> target
+            ./native -> target
           key: arm64
 
       - name: install native and frontend dependencies
@@ -139,17 +162,73 @@ jobs:
           echo "DMGBUILD_BIN=$RUNNER_TEMP/dmgbuild-venv/bin/dmgbuild" >> "$GITHUB_ENV"
           npm ci
 
-      - name: validate Apple system speech toolchain
-        run: node scripts/build-macos-speech.mjs --require-sdk-26
+      - name: build macOS native app bundle and disk image
+        if: ${{ (inputs.edition || 'native') == 'native' }}
+        env:
+          SAYIT_MAC_SIGNING_P12_BASE64: ${{ secrets.SAYIT_MAC_SIGNING_P12_BASE64 }}
+          SAYIT_MAC_SIGNING_P12_PASSWORD: ${{ secrets.SAYIT_MAC_SIGNING_P12_PASSWORD }}
+        run: npm run native:build:mac
 
-      # macOS 仅支持 Apple Silicon（arm64），发布包统一使用免费 ad-hoc 签名（由 scripts/run-tauri.mjs 设置 APPLE_SIGNING_IDENTITY="-"），
-      # 不接入 Apple Developer 证书与公证流程；DMG 改由 dmgbuild 纯代码生成 .DS_Store，避免无头 CI 跳过 Finder AppleScript。
-      - name: build macOS app bundle
-        run: npm run tauri:build -- --bundles app
-
-      - name: validate macOS bundle
+      - name: validate macOS native bundle and disk image
+        if: ${{ (inputs.edition || 'native') == 'native' }}
         env:
           EXPECTED_ARCH: arm64
+          HAS_MAC_SIGNING_P12: ${{ secrets.SAYIT_MAC_SIGNING_P12_BASE64 != '' }}
+        run: |
+          set -euo pipefail
+          app_path="$(find native/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$app_path"
+          binary="$app_path/Contents/MacOS/SayIt"
+          test "$(lipo -archs "$binary")" = "$EXPECTED_ARCH"
+          codesign --verify --deep --strict --verbose=2 "$app_path"
+          if [ "$HAS_MAC_SIGNING_P12" = "true" ]; then
+            codesign -d -r - "$app_path" 2>&1 | grep -q 'certificate leaf = H"'
+          fi
+          otool -L "$binary" | grep -q '@rpath/libsherpa-onnx-c-api.dylib'
+          otool -L "$binary" | grep -q '@rpath/libonnxruntime.dylib'
+          test -f "$app_path/Contents/Frameworks/libsherpa-onnx-c-api.dylib"
+          test -f "$app_path/Contents/Frameworks/libonnxruntime.dylib"
+          test -x "$app_path/Contents/MacOS/sayit-mcp"
+          test -x "$app_path/Contents/MacOS/sayit-llm"
+          test -x "$app_path/Contents/MacOS/sayit-apple-speech"
+          test ! -e "$app_path/Contents/MacOS/sayit-sdk"
+          nsh_app_json="$app_path/Contents/Resources/nsh/app.json"
+          test -f "$nsh_app_json"
+          NSH_APP_JSON="$nsh_app_json" node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(process.env.NSH_APP_JSON, "utf8"));
+            if (data.id !== "com.henjicc.sayit") throw new Error("unexpected nsh/app.json id: " + data.id);
+            if (typeof data.name !== "string" || !data.name.trim()) throw new Error("missing nsh/app.json name");
+          '
+          test -s "$app_path/Contents/Resources/Assets.car"
+          test "$(plutil -extract CFBundleIconName raw -o - "$app_path/Contents/Info.plist")" = "AppIcon"
+          test "$(plutil -extract LSMinimumSystemVersion raw -o - "$app_path/Contents/Info.plist")" = "15.5"
+          plutil -extract NSMicrophoneUsageDescription raw -o - "$app_path/Contents/Info.plist" >/dev/null
+          plutil -extract NSSpeechRecognitionUsageDescription raw -o - "$app_path/Contents/Info.plist" >/dev/null
+          plutil -extract NSScreenCaptureUsageDescription raw -o - "$app_path/Contents/Info.plist" >/dev/null
+          plutil -extract CFBundleDocumentTypes json -o - "$app_path/Contents/Info.plist" | grep -q 'sayit'
+          version="$(node -p "require('./package.json').version")"
+          final_dmg="native/target/release/bundle/dmg/SayIt_${version}_arm64.dmg"
+          node scripts/validate-macos-bundle.mjs --native "$final_dmg"
+
+      - name: validate Apple system speech toolchain (WebView)
+        if: ${{ (inputs.edition || 'native') == 'webview' }}
+        run: node scripts/build-macos-speech.mjs --require-sdk-26
+
+      # macOS 仅支持 Apple Silicon（arm64），发布包优先使用免费固定自签名证书（保留跨版本 TCC 权限），未配置 Secret 时自动回退 ad-hoc，
+      # 不接入付费 Apple Developer 证书与公证流程；DMG 改由 dmgbuild 纯代码生成 .DS_Store，避免无头 CI 跳过 Finder AppleScript。
+      - name: build macOS app bundle (WebView)
+        if: ${{ (inputs.edition || 'native') == 'webview' }}
+        env:
+          SAYIT_MAC_SIGNING_P12_BASE64: ${{ secrets.SAYIT_MAC_SIGNING_P12_BASE64 }}
+          SAYIT_MAC_SIGNING_P12_PASSWORD: ${{ secrets.SAYIT_MAC_SIGNING_P12_PASSWORD }}
+        run: npm run tauri:build -- --bundles app
+
+      - name: validate macOS bundle (WebView)
+        if: ${{ (inputs.edition || 'native') == 'webview' }}
+        env:
+          EXPECTED_ARCH: arm64
+          HAS_MAC_SIGNING_P12: ${{ secrets.SAYIT_MAC_SIGNING_P12_BASE64 != '' }}
         run: |
           set -euo pipefail
           app_path="$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit)"
@@ -157,6 +236,9 @@ jobs:
           binary="$app_path/Contents/MacOS/SayIt"
           test "$(lipo -archs "$binary")" = "$EXPECTED_ARCH"
           codesign --verify --deep --strict --verbose=2 "$app_path"
+          if [ "$HAS_MAC_SIGNING_P12" = "true" ]; then
+            codesign -d -r - "$app_path" 2>&1 | grep -q 'certificate leaf = H"'
+          fi
           otool -L "$binary" | grep -q '@rpath/libsherpa-onnx-c-api.dylib'
           otool -L "$binary" | grep -q '@rpath/libonnxruntime.dylib'
           test -f "$app_path/Contents/Frameworks/libsherpa-onnx-c-api.dylib"
@@ -170,7 +252,8 @@ jobs:
           plutil -extract NSScreenCaptureUsageDescription raw -o - "$app_path/Contents/Info.plist" >/dev/null
           plutil -extract CFBundleDocumentTypes json -o - "$app_path/Contents/Info.plist" | grep -q 'sayit'
 
-      - name: build and validate macOS disk image
+      - name: build and validate macOS disk image (WebView)
+        if: ${{ (inputs.edition || 'native') == 'webview' }}
         env:
           EXPECTED_ARCH: arm64
         run: |
@@ -183,7 +266,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sayit-macos-arm64
-          path: src-tauri/target/release/bundle/dmg/SayIt_*_arm64.dmg
+          path: ${{ (inputs.edition || 'native') == 'native' && 'native/target/release/bundle/dmg/SayIt_*_arm64.dmg' || 'src-tauri/target/release/bundle/dmg/SayIt_*_arm64.dmg' }}
           if-no-files-found: error
 
   publish:

@@ -14,6 +14,7 @@ serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 llama-cpp-sys-2 = { git = "https://github.com/henjicc/llama-cpp-rs.git", rev = "4bef28ede9d21b1cec66935d2639224dae9e89c0", default-features = false, features = ["vulkan"] }
+windows = { version = "0.58", features = ["Win32_Graphics_Dxgi"] }
 
 # Apple 平台上 llama.cpp 默认启用 Metal 并内嵌着色器库，不需要额外特性。
 [target.'cfg(target_os = "macos")'.dependencies]

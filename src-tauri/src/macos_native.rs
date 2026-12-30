@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+#[cfg(not(sayit_nsh_native))]
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
@@ -92,6 +93,39 @@ pub(crate) struct MacAccessibilityContext {
     pub(crate) caret_context: Option<String>,
     #[serde(default)]
     pub(crate) visible_text: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) truncated: bool,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) selection_truncated: bool,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) window_title: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_role: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_subrole: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_title: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_identifier: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_dom_identifier: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) focused_bounds: Option<MacAccessibilityBounds>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) selection_location: Option<usize>,
+    #[serde(default)]
+    #[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+    pub(crate) selection_length: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -229,6 +263,7 @@ unsafe extern "C" {
     fn sayit_macos_request_screen_capture();
     fn sayit_macos_main_bundle_identifier() -> *mut c_char;
     fn sayit_macos_running_from_translocated_or_volume() -> bool;
+    fn sayit_macos_clear_webkit_browsing_data_for_hosts(hosts_csv: *const c_char) -> bool;
     fn sayit_macos_show_permission_helper(
         kind: u32,
         title: *const c_char,
@@ -260,6 +295,7 @@ unsafe extern "C" {
         error: *mut *mut c_char,
     ) -> bool;
     fn sayit_macos_frontmost_window_json(error: *mut *mut c_char) -> *mut c_char;
+    fn sayit_macos_top_external_window_json(error: *mut *mut c_char) -> *mut c_char;
     fn sayit_macos_input_state(output: *mut NativeInputState) -> bool;
     fn sayit_macos_window_at_point_json(x: f64, y: f64, error: *mut *mut c_char) -> *mut c_char;
     fn sayit_macos_activate_application(process_id: u32, error: *mut *mut c_char) -> bool;
@@ -287,6 +323,7 @@ unsafe extern "C" {
         process_id: u32,
         max_chars: u32,
         include_visible_text: bool,
+        include_focus_metadata: bool,
         error: *mut *mut c_char,
     ) -> *mut c_char;
     fn sayit_macos_pointer_element_json(
@@ -376,6 +413,7 @@ unsafe extern "C" {
     fn sayit_macos_wait_clipboard_restored();
     fn sayit_macos_type_text(text: *const c_char, error: *mut *mut c_char) -> bool;
     fn sayit_macos_press_return(process_id: u32, error: *mut *mut c_char) -> bool;
+    fn sayit_macos_wait_modifiers_released(timeout_ms: u32) -> bool;
     fn sayit_macos_final_draft_observer_start(
         process_id: u32,
         max_chars: u32,
@@ -395,8 +433,8 @@ unsafe fn take_string(value: *mut c_char) -> Option<String> {
     if value.is_null() {
         return None;
     }
-    let result = CStr::from_ptr(value).to_string_lossy().into_owned();
-    sayit_macos_free_string(value);
+    let result = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
+    unsafe { sayit_macos_free_string(value) };
     Some(result)
 }
 
@@ -405,13 +443,13 @@ pub(crate) fn system_preferred_language() -> Option<String> {
 }
 
 unsafe fn native_result(value: *mut c_char, error: *mut c_char) -> Result<String, String> {
-    if let Some(value) = take_string(value) {
+    if let Some(value) = unsafe { take_string(value) } {
         if !error.is_null() {
-            let _ = take_string(error);
+            let _ = unsafe { take_string(error) };
         }
         Ok(value)
     } else {
-        Err(take_string(error).unwrap_or_else(|| "macOS 原生能力调用失败".into()))
+        Err(unsafe { take_string(error) }.unwrap_or_else(|| "macOS 原生能力调用失败".into()))
     }
 }
 
@@ -430,8 +468,9 @@ unsafe extern "C" fn final_draft_callback(
         4 => MacFinalDraftEventKind::Clicked,
         _ => return,
     };
-    let value = (!value.is_null()).then(|| CStr::from_ptr(value).to_string_lossy().into_owned());
-    let context = &*(context as *mut FinalDraftCallbackContext);
+    let value = (!value.is_null())
+        .then(|| unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned());
+    let context = unsafe { &*(context as *mut FinalDraftCallbackContext) };
     let _ = context.sender.send(MacFinalDraftEvent { kind, value });
 }
 
@@ -513,6 +552,15 @@ pub(crate) fn frontmost_window() -> Result<MacWindowInfo, String> {
     let value = unsafe { sayit_macos_frontmost_window_json(&mut error) };
     let json = unsafe { native_result(value, error)? };
     serde_json::from_str(&json).map_err(|error| format!("解析 macOS 前台窗口失败：{error}"))
+}
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+pub(crate) fn top_external_window() -> Result<MacWindowInfo, String> {
+    let mut error = ptr::null_mut();
+    let value = unsafe { sayit_macos_top_external_window_json(&mut error) };
+    let json = unsafe { native_result(value, error)? };
+    serde_json::from_str(&json).map_err(|error| format!("解析 macOS 顶层外部窗口失败：{error}"))
 }
 
 pub(crate) fn input_state() -> Option<MacInputState> {
@@ -635,10 +683,11 @@ pub(crate) fn copy_selection_text(process_id: u32) -> Result<String, String> {
     unsafe { native_result(value, error) }
 }
 
-pub(crate) fn accessibility_context(
+fn accessibility_context_inner(
     process_id: u32,
     max_chars: usize,
     include_visible_text: bool,
+    include_focus_metadata: bool,
 ) -> Result<MacAccessibilityContext, String> {
     let mut error = ptr::null_mut();
     let value = unsafe {
@@ -646,11 +695,29 @@ pub(crate) fn accessibility_context(
             process_id,
             max_chars.min(u32::MAX as usize) as u32,
             include_visible_text,
+            include_focus_metadata,
             &mut error,
         )
     };
     let json = unsafe { native_result(value, error)? };
     parse_accessibility_context(&json)
+}
+
+pub(crate) fn accessibility_context(
+    process_id: u32,
+    max_chars: usize,
+    include_visible_text: bool,
+) -> Result<MacAccessibilityContext, String> {
+    accessibility_context_inner(process_id, max_chars, include_visible_text, false)
+}
+
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+pub(crate) fn accessibility_context_with_focus_metadata(
+    process_id: u32,
+    max_chars: usize,
+    include_visible_text: bool,
+) -> Result<MacAccessibilityContext, String> {
+    accessibility_context_inner(process_id, max_chars, include_visible_text, true)
 }
 
 pub(crate) fn pointer_element(
@@ -719,6 +786,19 @@ pub(crate) fn running_from_translocated_or_volume() -> bool {
     unsafe { sayit_macos_running_from_translocated_or_volume() }
 }
 
+pub(crate) fn clear_webkit_browsing_data_for_hosts(hosts: &[String]) -> bool {
+    let joined = hosts
+        .iter()
+        .map(|h| h.trim())
+        .filter(|h| !h.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Ok(cstr) = CString::new(joined) else {
+        return false;
+    };
+    unsafe { sayit_macos_clear_webkit_browsing_data_for_hosts(cstr.as_ptr()) }
+}
+
 fn is_valid_tcc_bundle_id(bundle_id: &str) -> bool {
     !bundle_id.is_empty()
         && bundle_id.as_bytes()[0].is_ascii_alphanumeric()
@@ -729,10 +809,69 @@ fn is_valid_tcc_bundle_id(bundle_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-/// 正式版采用免费 ad-hoc 签名，版本升级后 cdhash 变更会让 TCC 留下「开关仍开着但 AXIsProcessTrusted 为 false」的僵尸记录。
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+const STALE_TCC_SERVICES: [&str; 4] = [
+    "Accessibility",
+    "ScreenCapture",
+    "ListenEvent",
+    "Microphone",
+];
+
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+fn tcc_service_canon(service: &str) -> Option<&'static str> {
+    STALE_TCC_SERVICES
+        .into_iter()
+        .find(|&allowed| allowed == service)
+}
+
+fn tcc_service_granted(service: &'static str) -> bool {
+    match service {
+        "Accessibility" => unsafe { sayit_macos_accessibility_permission(false) },
+        "ScreenCapture" => context_ocr_permissions(false).screen_recording,
+        "ListenEvent" => input_monitoring_granted(),
+        "Microphone" => microphone_authorization() == MicrophoneAuthorization::Allowed,
+        _ => true,
+    }
+}
+
+fn run_tccutil_reset(service: &'static str, bundle_id: &str) -> Result<(), String> {
+    let mut child = Command::new("/usr/bin/tccutil")
+        .args(["reset", service, bundle_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("启动 tccutil 清理失效 {service} 权限记录失败：{error}"))?;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "tccutil 清理失效 {service} 权限记录返回失败状态：{status}"
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("tccutil 清理失效 {service} 权限记录超时"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                return Err(format!("等待 tccutil 清理 {service} 退出失败：{error}"));
+            }
+        }
+    }
+}
+
+/// 正式版采用免费 ad-hoc 签名，版本升级后 cdhash 变更会让 TCC 留下「开关仍开着但权限探测为 false」的僵尸记录。
 /// 仅在当前进程确实未获辅助功能授权且拿得到合法 Bundle ID 时清理本应用的旧记录，再由调用方重新注册新 cdhash。
 pub(crate) fn reset_stale_accessibility_tcc() {
-    if unsafe { sayit_macos_accessibility_permission(false) } {
+    if tcc_service_granted("Accessibility") {
         return;
     }
     let Some(bundle_id) = main_bundle_identifier() else {
@@ -741,38 +880,60 @@ pub(crate) fn reset_stale_accessibility_tcc() {
     if !is_valid_tcc_bundle_id(&bundle_id) {
         return;
     }
-    let mut child = match Command::new("/usr/bin/tccutil")
-        .args(["reset", "Accessibility", &bundle_id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            crate::dlog!("[macos-permission] 启动 tccutil 清理失效辅助功能记录失败：{error}");
-            return;
-        }
+    if let Err(error) = run_tccutil_reset("Accessibility", &bundle_id) {
+        crate::dlog!("[macos-permission] {error}");
+    }
+}
+
+/// 仅对白名单内且当前探测确未授权的单条 macOS TCC 权限执行 `tccutil reset`，绝不误清已授权项。
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+pub(crate) fn reset_stale_tcc_permission(service: &str) -> Result<(), String> {
+    let Some(canon) = tcc_service_canon(service) else {
+        return Err(format!("不支持重置的 macOS 权限服务：{service}"));
     };
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    crate::dlog!("[macos-permission] tccutil 清理失效辅助功能记录超时");
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+    if tcc_service_granted(canon) {
+        return Ok(());
+    }
+    let Some(bundle_id) = main_bundle_identifier() else {
+        return Err("当前进程未以 .app 应用包运行，缺少有效 Bundle ID".into());
+    };
+    if !is_valid_tcc_bundle_id(&bundle_id) {
+        return Err(format!("无效的 macOS Bundle ID：{bundle_id}"));
+    }
+    run_tccutil_reset(canon, &bundle_id)
+}
+
+/// 批量清理当前进程所有探测未授权的白名单 TCC 僵尸记录，仅返回实际执行了重置的服务名，绝不触碰已授权项。
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+pub(crate) fn reset_all_stale_tcc_permissions() -> Result<Vec<&'static str>, String> {
+    let stale: Vec<&'static str> = STALE_TCC_SERVICES
+        .into_iter()
+        .filter(|&service| !tcc_service_granted(service))
+        .collect();
+    if stale.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(bundle_id) = main_bundle_identifier() else {
+        return Err("当前进程未以 .app 应用包运行，缺少有效 Bundle ID".into());
+    };
+    if !is_valid_tcc_bundle_id(&bundle_id) {
+        return Err(format!("无效的 macOS Bundle ID：{bundle_id}"));
+    }
+    let mut reset = Vec::with_capacity(stale.len());
+    let mut errors = Vec::new();
+    for service in stale {
+        match run_tccutil_reset(service, &bundle_id) {
+            Ok(()) => reset.push(service),
             Err(error) => {
-                crate::dlog!("[macos-permission] 等待 tccutil 退出失败：{error}");
-                return;
+                crate::dlog!("[macos-permission] {error}");
+                errors.push(error);
             }
         }
     }
+    if !errors.is_empty() {
+        return Err(errors.join("；"));
+    }
+    Ok(reset)
 }
 
 pub(crate) fn system_font_families() -> Result<Vec<String>, String> {
@@ -891,8 +1052,10 @@ fn permission_helper_copy(kind: MacPermissionHelperKind) -> PermissionHelperCopy
     }
 }
 
+#[cfg(not(sayit_nsh_native))]
 static PERMISSION_HELPER_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
+#[cfg(not(sayit_nsh_native))]
 unsafe extern "C" fn on_permission_granted(_context: *mut c_void, kind: u32) {
     let Some(app) = PERMISSION_HELPER_APP.get() else {
         return;
@@ -911,12 +1074,43 @@ unsafe extern "C" fn on_permission_granted(_context: *mut c_void, kind: u32) {
 }
 
 /// 在系统设置窗口旁显示非激活悬浮拖拽小窗，方便用户直接把应用拖进权限列表。
+#[cfg(not(sayit_nsh_native))]
 pub(crate) fn show_permission_drag_helper(app: &tauri::AppHandle, kind: MacPermissionHelperKind) {
     if PERMISSION_HELPER_APP.set(app.clone()).is_ok() {
         unsafe {
             sayit_macos_set_permission_granted_callback(on_permission_granted, ptr::null_mut());
         }
     }
+    show_permission_drag_helper_inner(kind);
+}
+
+#[cfg(sayit_nsh_native)]
+static NATIVE_PERMISSION_CALLBACK: OnceLock<fn(u32)> = OnceLock::new();
+
+#[cfg(sayit_nsh_native)]
+unsafe extern "C" fn on_native_permission_granted(_context: *mut c_void, kind: u32) {
+    if let Some(cb) = NATIVE_PERMISSION_CALLBACK.get() {
+        cb(kind);
+    }
+}
+
+#[cfg(sayit_nsh_native)]
+pub(crate) fn set_permission_granted_callback(cb: fn(u32)) {
+    let _ = NATIVE_PERMISSION_CALLBACK.set(cb);
+    unsafe {
+        sayit_macos_set_permission_granted_callback(on_native_permission_granted, ptr::null_mut());
+    }
+}
+
+#[cfg(sayit_nsh_native)]
+pub(crate) fn show_permission_drag_helper(kind: MacPermissionHelperKind) {
+    unsafe {
+        sayit_macos_set_permission_granted_callback(on_native_permission_granted, ptr::null_mut());
+    }
+    show_permission_drag_helper_inner(kind);
+}
+
+fn show_permission_drag_helper_inner(kind: MacPermissionHelperKind) {
     let copy = permission_helper_copy(kind);
     let Ok(title) = CString::new(copy.title) else { return };
     let Ok(subtitle) = CString::new(copy.subtitle) else { return };
@@ -1234,9 +1428,10 @@ pub(crate) unsafe fn start_system_audio(
     context: *mut c_void,
 ) -> Result<usize, String> {
     let mut error = ptr::null_mut();
-    let handle = sayit_macos_system_audio_start(callback, error_callback, context, &mut error);
+    let handle =
+        unsafe { sayit_macos_system_audio_start(callback, error_callback, context, &mut error) };
     if handle.is_null() {
-        Err(take_string(error).unwrap_or_else(|| "启动 macOS 系统音频采集失败".into()))
+        Err(unsafe { take_string(error) }.unwrap_or_else(|| "启动 macOS 系统音频采集失败".into()))
     } else {
         Ok(handle as usize)
     }
@@ -1350,6 +1545,113 @@ pub(crate) fn press_return(process_id: u32) -> Result<(), String> {
     }
 }
 
+/// 轮询等待 Shift / Control / Option / Command 修饰键松开或超时，防止合成按键与用户残余修饰键叠加。
+#[cfg_attr(not(sayit_nsh_native), allow(dead_code))]
+pub(crate) fn wait_modifiers_released(timeout_ms: u32) -> bool {
+    unsafe { sayit_macos_wait_modifiers_released(timeout_ms) }
+}
+
+#[cfg(sayit_nsh_native)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CgPoint {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(sayit_nsh_native)]
+unsafe extern "C" {
+    fn CGEventCreateMouseEvent(
+        source: *const c_void,
+        mouse_type: u32,
+        mouse_cursor_position: CgPoint,
+        mouse_button: u32,
+    ) -> *mut c_void;
+    fn CGEventCreateKeyboardEvent(
+        source: *const c_void,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> *mut c_void;
+    fn CGEventSetFlags(event: *mut c_void, flags: u64);
+    fn CGEventPost(tap: u32, event: *mut c_void);
+    fn CFRelease(cf: *const c_void);
+}
+
+/// 在指定 Quartz 屏幕坐标转发一次左键点击，用于悬浮球点击穿透激活下方输入框。
+#[cfg(sayit_nsh_native)]
+pub(crate) fn post_left_click_at(x: f64, y: f64) -> Result<(), String> {
+    const CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    const CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const CG_HID_EVENT_TAP: u32 = 0;
+    let pt = CgPoint { x, y };
+    unsafe {
+        let down = CGEventCreateMouseEvent(
+            ptr::null(),
+            CG_EVENT_LEFT_MOUSE_DOWN,
+            pt,
+            CG_MOUSE_BUTTON_LEFT,
+        );
+        if down.is_null() {
+            return Err("无法创建鼠标按下事件".into());
+        }
+        let up = CGEventCreateMouseEvent(
+            ptr::null(),
+            CG_EVENT_LEFT_MOUSE_UP,
+            pt,
+            CG_MOUSE_BUTTON_LEFT,
+        );
+        if up.is_null() {
+            CFRelease(down);
+            return Err("无法创建鼠标抬起事件".into());
+        }
+        CGEventPost(CG_HID_EVENT_TAP, down);
+        CGEventPost(CG_HID_EVENT_TAP, up);
+        CFRelease(down);
+        CFRelease(up);
+    }
+    Ok(())
+}
+
+/// `select` 时按住 Shift 连续按 `steps` 次左方向键回选上一次输入，否则按一次右方向键收起选区。
+#[cfg(sayit_nsh_native)]
+pub(crate) fn move_caret(steps: usize, select: bool) -> Result<(), String> {
+    const KVK_LEFT_ARROW: u16 = 123;
+    const KVK_RIGHT_ARROW: u16 = 124;
+    const CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+    const CG_HID_EVENT_TAP: u32 = 0;
+    let post_key = |vk: u16, flags: u64| -> Result<(), String> {
+        unsafe {
+            let down = CGEventCreateKeyboardEvent(ptr::null(), vk, true);
+            if down.is_null() {
+                return Err("无法创建按键按下事件".into());
+            }
+            CGEventSetFlags(down, flags);
+            let up = CGEventCreateKeyboardEvent(ptr::null(), vk, false);
+            if up.is_null() {
+                CFRelease(down);
+                return Err("无法创建按键抬起事件".into());
+            }
+            CGEventSetFlags(up, flags);
+            CGEventPost(CG_HID_EVENT_TAP, down);
+            CGEventPost(CG_HID_EVENT_TAP, up);
+            CFRelease(down);
+            CFRelease(up);
+        }
+        Ok(())
+    };
+    if !select {
+        return post_key(KVK_RIGHT_ARROW, 0);
+    }
+    for i in 0..steps {
+        post_key(KVK_LEFT_ARROW, CG_EVENT_FLAG_MASK_SHIFT)?;
+        if i % 16 == 15 {
+            std::thread::sleep(std::time::Duration::from_micros(600));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn acquire_system_mute() -> Result<Option<MacSavedMute>, String> {
     let mut saved = MacSavedMute::default();
     let mut error = std::ptr::null_mut();
@@ -1398,11 +1700,36 @@ mod tests {
             context.selection_bounds.as_ref().map(|value| value.x),
             Some(12.5)
         );
+        assert!(!context.truncated);
+        assert!(!context.selection_truncated);
+
+        let truncated = parse_accessibility_context(
+            r#"{"selectedText":"选区","truncated":true,"selectionTruncated":true}"#,
+        )
+        .unwrap();
+        assert!(truncated.truncated);
+        assert!(truncated.selection_truncated);
 
         let secure = parse_accessibility_context(r#"{"secure":true}"#).unwrap();
         assert!(secure.secure);
         assert_eq!(secure.selected_text, None);
         assert!(secure.visible_text.is_empty());
+
+        let fingerprint = parse_accessibility_context(
+            r#"{"windowTitle":"Tab A - Safari","focusedRole":"AXTextArea","focusedSubrole":"AXStandardText","focusedTitle":"输入框","focusedIdentifier":"editor","focusedDomIdentifier":"prompt-textarea","focusedBounds":{"x":10,"y":20,"width":300,"height":80},"selectionLocation":7,"selectionLength":0}"#,
+        )
+        .unwrap();
+        assert_eq!(fingerprint.window_title.as_deref(), Some("Tab A - Safari"));
+        assert_eq!(fingerprint.focused_role.as_deref(), Some("AXTextArea"));
+        assert_eq!(fingerprint.focused_subrole.as_deref(), Some("AXStandardText"));
+        assert_eq!(fingerprint.focused_title.as_deref(), Some("输入框"));
+        assert_eq!(fingerprint.focused_identifier.as_deref(), Some("editor"));
+        assert_eq!(
+            fingerprint.focused_dom_identifier.as_deref(),
+            Some("prompt-textarea")
+        );
+        assert_eq!(fingerprint.selection_location, Some(7));
+        assert_eq!(fingerprint.selection_length, Some(0));
     }
 
     #[test]
@@ -1428,6 +1755,17 @@ mod tests {
         assert!(!is_valid_tcc_bundle_id(".com.henjicc.sayit"));
         assert!(!is_valid_tcc_bundle_id("com.henjicc.sayit."));
         assert!(!is_valid_tcc_bundle_id("com.henjicc.sayit extra"));
+    }
+
+    #[test]
+    fn tcc_service_whitelist_allows_only_expected_services() {
+        for service in ["Accessibility", "ScreenCapture", "ListenEvent", "Microphone"] {
+            assert_eq!(tcc_service_canon(service), Some(service));
+        }
+        for rejected in ["", "All", "accessibility", "SystemPolicyAllFiles", "Camera"] {
+            assert_eq!(tcc_service_canon(rejected), None);
+            assert!(reset_stale_tcc_permission(rejected).is_err());
+        }
     }
 
     #[test]

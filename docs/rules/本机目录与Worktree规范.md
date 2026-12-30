@@ -4,7 +4,7 @@
 
 ## 一、三层本机目录边界
 
-仓库根目录除受工具/框架协议固定的目录（`.git`、`.github`、`.githooks`、`.cargo`、`.claude`、`.codex`、`.impeccable`、`node_modules`）与本机隐私词表 `private-guard.local.json` 外，所有不入库的本机目录统一按「删除代价」收敛到以下三层（均在 `.gitignore` 中忽略），**禁止在仓库根新建其他临时 `.xxx` 或中文临时目录**（`model-packs/files/` 仍留在 `model-packs/` 下供模型包描述文件相对路径引用）：
+仓库根目录除受工具/框架协议固定的目录（`.git`、`.github`、`.githooks`、`.cargo`、`.claude`、`.codex`、`node_modules`）与本机隐私词表 `private-guard.local.json` 外，所有不入库的本机目录统一按「删除代价」收敛到以下三层（均在 `.gitignore` 中忽略），**禁止在仓库根新建其他临时 `.xxx` 或中文临时目录**（`model-packs/files/` 仍留在 `model-packs/` 下供模型包描述文件相对路径引用）：
 
 | 目录 | 定位 | 典型内容 | 清理规则 |
 |---|---|---|---|

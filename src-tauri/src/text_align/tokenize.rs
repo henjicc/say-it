@@ -49,7 +49,7 @@ fn tokenize_text(text: &str) -> Vec<String> {
 
 /// 同 `tokenize_text`，额外返回每个 token 在原始字符串中的字节范围
 /// （用于“识别修正”结果按保留片段直接切原文子串，保留标点/间距原样）。
-pub(super) fn tokenize_with_spans(text: &str) -> Vec<(String, usize, usize)> {
+pub(crate) fn tokenize_with_spans(text: &str) -> Vec<(String, usize, usize)> {
     let mut tokens = Vec::new();
     let mut latin = String::new();
     let mut latin_start = 0usize;

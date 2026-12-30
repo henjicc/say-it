@@ -790,7 +790,7 @@ impl ImeAiReranker {
         let delay = rerank_debounce_delay(&base_response.preedit);
         let reranker = Arc::clone(self);
 
-        let handle = tauri::async_runtime::spawn(async move {
+        let handle = crate::async_rt::spawn(async move {
             tokio::time::sleep(delay).await;
             if !reranker.is_current(session_id, gen) {
                 return;
@@ -981,7 +981,7 @@ impl ImeAiReranker {
         });
         if let Ok(mut map) = self.inflight.lock() {
             if self.is_current(session_id, gen) {
-                map.insert(session_id, handle.inner().abort_handle());
+                map.insert(session_id, handle.abort_handle());
             } else {
                 handle.abort();
             }

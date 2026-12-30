@@ -619,6 +619,9 @@ pub struct Answer<L> {
     /// 当前正在交互/选中的富文本段：`None` 为本轮回答，`Some(i)` 为第 `i` 轮前序回答。
     active_rich_turn: Option<usize>,
     field: TextField<L>,
+    draft_session: String,
+    switch_draft: Option<fn(&str, &str, &str)>,
+    voice_as_draft: bool,
     scroll: Scroll,
     /// 流式输出期间是否跟随底部；用户向上滚动后立即解除，滚回最底才重新开启。
     follow_bottom: bool,
@@ -823,6 +826,9 @@ impl<L: Clone> Answer<L> {
             earlier_rich: Vec::new(),
             active_rich_turn: None,
             field: TextField::new(MAX_PROMPT_CHARS),
+            draft_session: String::new(),
+            switch_draft: None,
+            voice_as_draft: false,
             scroll: Scroll::default(),
             follow_bottom: true,
             history_scroll: Scroll::default(),
@@ -857,6 +863,18 @@ impl<L: Clone> Answer<L> {
             epoch: Instant::now(),
         }
     }
+    /// 切换会话前交出上一份输入草稿。折叠会释放正文资源，但不改变草稿的归属。
+    pub fn with_draft_switch(mut self, switch: fn(&str, &str, &str)) -> Self {
+        self.switch_draft = Some(switch);
+        self
+    }
+
+    /// 语音识别结果先填回输入框，由用户另行确认发送。
+    pub fn with_voice_draft(mut self) -> Self {
+        self.voice_as_draft = true;
+        self
+    }
+
     fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
     }
@@ -1485,6 +1503,9 @@ impl<L: Clone> Answer<L> {
         let loc = self.look.locale;
         let status = match (&self.view.error, self.view.text.is_empty()) {
             (Some(error), _) => Some((error.clone(), true)),
+            (None, true) if self.view.is_blank && !(self.view.vision_supported && self.view.web_supported) => {
+                Some((loc.tr("问我任何问题", "問我任何問題", "Ask anything").into(), false))
+            }
             (None, true) if self.view.is_blank => Some((
                 loc.tr(
                     "问我任何问题，支持看屏理解与联网检索",
@@ -2545,6 +2566,13 @@ impl<L: Clone> Answer<L> {
                 );
             }
             let hint = match (&self.view.hotkey, hotkey, self.look.locale) {
+                (_, _, loc) if self.voice_as_draft => loc
+                    .tr(
+                        "说完点这里填入 · Esc 取消",
+                        "說完點這裡填入 · Esc 取消",
+                        "Click to fill in · Esc to cancel",
+                    )
+                    .into(),
                 (Some(key), true, crate::look::Locale::ZhHans) => format!("松开 {key} 发送 · Esc 取消"),
                 (Some(key), true, crate::look::Locale::ZhHant) => format!("放開 {key} 送出 · Esc 取消"),
                 (Some(key), true, crate::look::Locale::En) => format!("Release {key} to send · Esc to cancel"),
@@ -3222,6 +3250,15 @@ where
             self.dpi = cx.dpi;
         }
         let mut ops = Vec::new();
+        if let (Some(switch), Command::Show { view, .. } | Command::Update(view)) =
+            (self.switch_draft, &command)
+        {
+            if self.draft_session != view.session_id {
+                switch(&self.draft_session, self.field.text(), &view.session_id);
+                self.field.set_text("");
+                self.draft_session.clone_from(&view.session_id);
+            }
+        }
         match command {
             Command::Show {
                 view,
@@ -3500,7 +3537,9 @@ where
                     self.steps_open = false;
                     self.reasoning_open = false;
                     self.voice = None;
-                    self.field.set_text("");
+                    if self.switch_draft.is_none() {
+                        self.field.set_text("");
+                    }
                     self.clear_body_selection();
                     self.scroll = Scroll::default();
                     self.follow_bottom = true;
@@ -4444,6 +4483,28 @@ mod tests {
         .unwrap();
         assert_eq!(grown.y + grown.height, 1040 - 12);
         assert!(grown.height > first.height);
+    }
+
+    #[test]
+    fn folded_draft_belongs_to_its_session_after_layout_is_released() {
+        let mut model = Answer::new(96, &Look::WINDOWS_LEGACY)
+            .with_draft_switch(|old, text, next| {
+                if !old.is_empty() {
+                    assert_eq!((old, text, next), ("s1", "暂存", "s2"));
+                }
+            });
+        let show = |id: &str| Command::Show {
+            view: AnswerView { session_id: id.into(), ..view("答") },
+            pointer: (0, 0), work: WORK, focus: true, motion: MotionKind::Appear,
+            dock_rect: None, open_history: false,
+        };
+        model.apply(show("s1"), &cx(&FakeText));
+        key(&mut model, KeyInput::Text("暂存".into()));
+        model.release_hidden_resources();
+        model.apply(show("s1"), &cx(&FakeText));
+        assert_eq!(model.field.text(), "暂存");
+        model.apply(show("s2"), &cx(&FakeText));
+        assert!(model.field.is_empty());
     }
 
     #[test]

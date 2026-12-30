@@ -1,21 +1,24 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
+use crate::application::diagnostics::{event as transcribe_event, redact_paths};
 use crate::cancellation::CancellationFlag;
 
 use serde_json::Value;
 use sherpa_onnx::{
     OfflineRecognizer, OfflineRecognizerConfig, OfflineSenseVoiceModelConfig, OnlineRecognizer,
-    OnlineRecognizerConfig, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
+    SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
 };
 
 use super::model_download;
 use super::plugin::{LocalModelSpec, ModelPackManifest};
 use super::RequestCustomization;
 
-const SAMPLE_RATE: i32 = 16_000;
+mod online;
+pub use online::{LocalAsrOutput, OnlineSession};
+use online::{check_cancel, float_param, int_param, lock_recognizer, string_param, SAMPLE_RATE};
 
 pub mod cache;
 mod file;
@@ -23,17 +26,12 @@ pub(crate) mod itn;
 pub(crate) mod opening;
 mod punctuation;
 pub(crate) mod screen_vocab;
-mod transcribe;
+pub(crate) mod transcribe;
+use transcribe::{append_rolling_context, MAX_ROLLING_CONTEXT_CHARS};
 mod words;
 pub(crate) use file::recognize_audio_file;
 pub(crate) use itn::apply_chinese_itn;
 pub use punctuation::add_punctuation;
-
-#[derive(Default)]
-pub struct LocalAsrOutput {
-    pub partial: Option<String>,
-    pub finals: Vec<String>,
-}
 
 /// 一个 VAD 句段的识别结果与它在整段音频里的位置。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,14 +43,7 @@ pub struct LocalSegment {
     pub words: Vec<LocalWord>,
 }
 
-/// 句段内的一个字（英文为一个词），时间是整段音频里的毫秒。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalWord {
-    pub text: String,
-    pub begin_ms: u64,
-    pub end_ms: u64,
-    pub punctuation: Option<String>,
-}
+pub use words::LocalWord;
 
 /// 整句识别的文字与时间粒度（引擎给不出时为空）。
 struct Recognized {
@@ -67,14 +58,6 @@ enum RecognizedTiming {
     SherpaTokens(Vec<(String, f32)>),
     TimedWords(Vec<(String, i64, i64)>),
 }
-
-pub struct OnlineSession {
-    // 流先析构，最后一个会话释放时识别器仍然有效。
-    stream: sherpa_onnx::OnlineStream,
-    recognizer: Arc<Mutex<OnlineRecognizer>>,
-    last_partial: String,
-}
-
 impl OnlineSession {
     pub fn create_realtime(
         spec: &LocalModelSpec,
@@ -84,111 +67,18 @@ impl OnlineSession {
         let cache::Recognizer::Online(recognizer) = shared.as_ref() else {
             return Err("模型引擎不是在线 ASR".into());
         };
-        let recognizer = recognizer.clone();
-        let stream = lock_recognizer(&recognizer, cancel)?.create_stream();
-        Ok(Self {
-            recognizer,
-            stream,
-            last_partial: String::new(),
-        })
+        Self::from_recognizer(recognizer.clone(), cancel)
     }
-
-    pub fn accept(
-        &mut self,
-        samples: &[f32],
-        cancel: Option<&CancellationFlag>,
-    ) -> Result<LocalAsrOutput, String> {
-        self.stream.accept_waveform(SAMPLE_RATE, samples);
-        self.decode_ready(cancel)
-    }
-
-    pub fn finish(mut self, cancel: Option<&CancellationFlag>) -> Result<LocalAsrOutput, String> {
-        // 流式 Paraformer / Zipformer 编码器带右向看窗，收尾前补 400ms 静音以完整吐出尾字。
-        let tail_silence = vec![0.0f32; (SAMPLE_RATE as usize) * 400 / 1000];
-        self.stream.accept_waveform(SAMPLE_RATE, &tail_silence);
-        self.stream.input_finished();
-        let mut output = self.decode_ready(cancel)?;
-        let recognizer = lock_recognizer(&self.recognizer, cancel)?;
-        if let Some(result) = recognizer.get_result(&self.stream) {
-            let text = result.text.trim();
-            if !text.is_empty() && output.finals.last().is_none_or(|last| last != text) {
-                output.finals.push(text.to_string());
-            }
-        }
-        output.partial = None;
-        Ok(output)
-    }
-
-    fn decode_ready(
-        &mut self,
-        cancel: Option<&CancellationFlag>,
-    ) -> Result<LocalAsrOutput, String> {
-        // sherpa 类型声明了 Send/Sync，但未承诺共享识别器并发 decode；每步单独串行化。
-        loop {
-            let recognizer = lock_recognizer(&self.recognizer, cancel)?;
-            if !recognizer.is_ready(&self.stream) {
-                break;
-            }
-            recognizer.decode(&self.stream);
-        }
-        let recognizer = lock_recognizer(&self.recognizer, cancel)?;
-        let mut output = LocalAsrOutput::default();
-        let result = recognizer.get_result(&self.stream);
-        if recognizer.is_endpoint(&self.stream) {
-            if let Some(result) = result {
-                let text = result.text.trim();
-                if !text.is_empty() {
-                    output.finals.push(text.to_string());
-                }
-            }
-            recognizer.reset(&self.stream);
-            self.last_partial.clear();
-        } else if let Some(result) = result {
-            let text = result.text.trim();
-            if !text.is_empty() && text != self.last_partial {
-                self.last_partial = text.to_string();
-                output.partial = Some(text.to_string());
-            }
-        }
-        Ok(output)
-    }
-}
-
-fn check_cancel(cancel: Option<&CancellationFlag>) -> Result<(), String> {
-    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        Err("本地语音识别已取消".into())
-    } else {
-        Ok(())
-    }
-}
-
-fn lock_recognizer<'a, T>(
-    recognizer: &'a Mutex<T>,
-    cancel: Option<&CancellationFlag>,
-) -> Result<MutexGuard<'a, T>, String> {
-    let guard = recognizer.lock().map_err(|_| "本地识别器锁失败")?;
-    // 等待另一个实时句段时，停止或超时可能已经取消了本次会话。
-    check_cancel(cancel)?;
-    Ok(guard)
 }
 
 fn create_online_recognizer(spec: &LocalModelSpec) -> Result<OnlineRecognizer, String> {
     ensure_ready(spec)?;
-    let mut config = OnlineRecognizerConfig::default();
-    config.model_config.paraformer.encoder = Some(param_path(spec, "encoder")?);
-    config.model_config.paraformer.decoder = Some(param_path(spec, "decoder")?);
-    config.model_config.tokens = Some(param_path(spec, "tokens")?);
-    config.model_config.num_threads = int_param(&spec.params, "numThreads", 2);
-    config.model_config.provider = Some("cpu".into());
-    config.decoding_method = Some(string_param(
+    let config = online::paraformer_config(
+        param_path(spec, "encoder")?,
+        param_path(spec, "decoder")?,
+        param_path(spec, "tokens")?,
         &spec.params,
-        "decodingMethod",
-        "greedy_search",
-    ));
-    config.enable_endpoint = true;
-    config.rule1_min_trailing_silence = float_param(&spec.params, "rule1MinTrailingSilence", 2.4);
-    config.rule2_min_trailing_silence = float_param(&spec.params, "rule2MinTrailingSilence", 1.2);
-    config.rule3_min_utterance_length = float_param(&spec.params, "rule3MinUtteranceLength", 20.0);
+    );
     let recognizer = OnlineRecognizer::create(&config)
         .ok_or("创建 sherpa-onnx 在线识别器失败；请检查模型包文件与参数")?;
     Ok(recognizer)
@@ -297,10 +187,12 @@ impl OfflineEngine {
                     .as_ref()
                     .and_then(|slot| slot.lock().ok().map(|guard| guard.clone()))
                     .unwrap_or_default();
+                let _gpu_turn = recognizer.on_gpu().then(crate::providers::local_llm::asr_gpu_turn);
                 let output = recognizer.recognize(
                     samples,
                     mode,
-                    &self.customization,
+                    self.customization.hotwords.iter().map(|item| item.text.as_str()),
+                    &self.customization.context,
                     &dynamic_terms,
                     rolling_context,
                     draft,
@@ -325,8 +217,11 @@ fn create_segment_recognizer(spec: &LocalModelSpec) -> Result<SegmentRecognizer,
     match spec.engine.as_str() {
         "sherpa-onnx-offline" => create_offline_recognizer(spec)
             .map(|value| SegmentRecognizer::Sherpa(Arc::new(Mutex::new(value)))),
-        "transcribe-cpp" => transcribe::create_recognizer(spec)
-            .map(|value| SegmentRecognizer::Transcribe(Arc::new(value))),
+        "transcribe-cpp" => {
+            ensure_ready(spec)?;
+            transcribe::create_recognizer(&param_path(spec, "model")?, &spec.params, &spec.plugin_id)
+                .map(|value| SegmentRecognizer::Transcribe(Arc::new(value)))
+        }
         engine => Err(format!("模型引擎 {engine} 不是整句 ASR")),
     }
 }
@@ -442,9 +337,6 @@ fn pad_silence_for_sherpa(samples: &[f32]) -> Vec<f32> {
     padded.resize(padded.len() + REALTIME_TRAIL_SILENCE_SAMPLES, 0.0);
     padded
 }
-
-/// 跨句段传递给本地识别模型的近期文本窗口上限（按字符数截断），保持术语与语境连贯同时控制提示长度。
-const MAX_ROLLING_CONTEXT_CHARS: usize = 80;
 
 impl OfflineVadSession {
     pub fn create_realtime(
@@ -700,41 +592,6 @@ fn recognize_file_segments(
     Ok(results)
 }
 
-fn append_rolling_context(buf: &mut String, segment_text: &str, max_chars: usize) {
-    let text = segment_text.trim();
-    if text.is_empty() || max_chars == 0 {
-        return;
-    }
-    if buf.chars().last().is_some_and(|ch| ch.is_ascii_alphanumeric())
-        && text.chars().next().is_some_and(|ch| ch.is_ascii_alphanumeric())
-    {
-        buf.push(' ');
-    }
-    buf.push_str(text);
-    let total = buf.chars().count();
-    if total > max_chars {
-        if let Some((byte_idx, _)) = buf.char_indices().nth(total - max_chars) {
-            buf.drain(..byte_idx);
-        }
-        // 若截断点落在一句话中间，尽量推进到前 20 字内的子句分隔符后，避免向 ASR 注入残词开头。
-        let min_keep = max_chars / 2;
-        if let Some(cut_after) = buf
-            .char_indices()
-            .take(20)
-            .find_map(|(idx, ch)| {
-                matches!(ch, '。' | '？' | '！' | '，' | '；' | '\n')
-                    .then_some(idx + ch.len_utf8())
-            })
-        {
-            let rest = buf[cut_after..].trim_start();
-            if rest.chars().count() >= min_keep {
-                let trim_offset = buf.len() - rest.len();
-                buf.drain(..trim_offset);
-            }
-        }
-    }
-}
-
 fn samples_to_ms(samples: u64) -> u64 {
     samples.saturating_mul(1_000) / SAMPLE_RATE as u64
 }
@@ -767,32 +624,8 @@ fn param_path(spec: &LocalModelSpec, key: &str) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn string_param(value: &Value, key: &str, fallback: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or(fallback)
-        .to_string()
-}
-
 fn bool_param(value: &Value, key: &str, fallback: bool) -> bool {
     value.get(key).and_then(Value::as_bool).unwrap_or(fallback)
-}
-
-fn int_param(value: &Value, key: &str, fallback: i32) -> i32 {
-    value
-        .get(key)
-        .and_then(Value::as_i64)
-        .and_then(|value| i32::try_from(value).ok())
-        .unwrap_or(fallback)
-}
-
-fn float_param(value: &Value, key: &str, fallback: f32) -> f32 {
-    value
-        .get(key)
-        .and_then(Value::as_f64)
-        .map(|value| value as f32)
-        .unwrap_or(fallback)
 }
 
 #[cfg(test)]

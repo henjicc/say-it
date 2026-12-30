@@ -332,6 +332,7 @@ fn default_host_api_version() -> u32 {
     PLUGIN_HOST_API_VERSION
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn plugins_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     crate::application::data_root::data_subdir(app, "plugins")
 }
@@ -341,6 +342,7 @@ pub fn plugins_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 /// 同一个数据根下，所以 `rename` 到 `plugins/` 仍是同卷移动。放在外面是因为
 /// `plugins/` 会被 `load_registry_from_with_trust` 当作已安装插件扫描——暂存目录
 /// 里有完整的 manifest.json，一旦残留就会被当成已安装插件加载。
+#[cfg(not(sayit_sdk_host))]
 pub fn plugin_staging_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     crate::application::data_root::data_subdir(app, "plugin-staging")
 }
@@ -354,6 +356,7 @@ fn is_staging_dir_name(name: &std::ffi::OsStr) -> bool {
 ///
 /// 进程被杀、断电或 Windows 下"文件被占用"都会让清理失败，残骸会一直占着磁盘；
 /// 旧版本还会把它们建在 `plugins/` 内部，所以这里两个位置都扫。
+#[cfg(not(sayit_sdk_host))]
 pub fn cleanup_plugin_staging(app: &tauri::AppHandle) -> Result<(), String> {
     let mut failures = Vec::new();
     let mut sweep = |root: PathBuf, only_dot_prefixed: bool| {
@@ -385,6 +388,7 @@ pub fn cleanup_plugin_staging(app: &tauri::AppHandle) -> Result<(), String> {
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn load_registry(app: &tauri::AppHandle) -> Result<PluginRegistry, String> {
     super::model_download::remember_hashes_in(crate::application::data_root::data_file(
         app,
@@ -399,7 +403,7 @@ pub fn load_registry_from(root: &Path) -> Result<PluginRegistry, String> {
     load_registry_from_with_trust(root, &HashMap::new())
 }
 
-fn load_registry_from_with_trust(
+pub(crate) fn load_registry_from_with_trust(
     root: &Path,
     trusted: &HashMap<String, String>,
 ) -> Result<PluginRegistry, String> {
@@ -439,6 +443,7 @@ pub struct LoadedPluginEntry {
     loaded: Result<InstalledPlugin, String>,
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn load_single_installed_plugin(
     app: &tauri::AppHandle,
     plugin_id: &str,
@@ -523,9 +528,10 @@ fn validate_manifest(root: &Path, manifest: &PluginManifest) -> Result<Vec<Model
     }
     validate_id("插件", &manifest.id)?;
     validate_id("供应商", &manifest.provider.id)?;
-    if manifest.name.trim().is_empty() || manifest.version.trim().is_empty() {
+    if manifest.name.trim().is_empty() {
         return Err("插件名称和版本不能为空".into());
     }
+    validate_version(&manifest.version)?;
     if !manifest.provider.capabilities.iter().any(|capability| {
         matches!(
             capability.as_str(),
@@ -1238,6 +1244,27 @@ pub(crate) fn validate_id(label: &str, id: &str) -> Result<(), String> {
     }
 }
 
+pub(crate) fn validate_version(version: &str) -> Result<(), String> {
+    let trimmed = version.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed == version
+        && trimmed.len() <= 64
+        && !trimmed.starts_with('.')
+        && !trimmed.contains("..")
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "插件或模型包版本号非法（仅允许字母、数字与 . - _ +，不含路径分隔符或 ..）：{version}"
+        ))
+    }
+}
+
 fn validate_action_id(id: &str) -> Result<(), String> {
     let valid = !id.is_empty()
         && id.len() <= 64
@@ -1913,6 +1940,17 @@ impl PluginRegistry {
         !self.errors.is_empty()
     }
 
+    /// 用临时注册表试装候选目录，同 ID 的旧版本由注册入口排除。
+    pub(crate) fn check_replacement(mut self, root: &Path, id: &str, keys: &HashMap<String,String>) -> Result<(),String> {
+        let loaded = load_manifest(root, &root.join(MANIFEST_FILE_NAME), keys);
+        self.errors.clear();
+        self.register_loaded_plugin(root, id, loaded);
+        match self.errors.pop() {
+            Some(error) => Err(error.message),
+            None => Ok(()),
+        }
+    }
+
     pub fn remove_plugin(&mut self, plugin_id: &str) -> bool {
         let before = self.plugins.len();
         self.plugins.retain(|plugin| plugin.manifest.id != plugin_id);
@@ -2061,7 +2099,7 @@ fn models_dir_from_plugin_root(plugin_root: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -2092,7 +2130,12 @@ mod tests {
 
     #[test]
     fn minimal_llm_fixture_matches_v5_sdk_contract() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugin-llm-v5");
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = if cfg!(sayit_sdk_host) {
+            manifest_dir.join("../../tests/fixtures/plugin-llm-v5")
+        } else {
+            manifest_dir.join("tests/fixtures/plugin-llm-v5")
+        };
         let manifest = validate_plugin_dir(&root).unwrap();
         assert_eq!(manifest.api_version, PLUGIN_API_VERSION);
         assert_eq!(manifest.capabilities[0].kind, "llm");
@@ -2116,7 +2159,7 @@ mod tests {
         assert!(validate_id("插件", "Upper").is_err());
     }
 
-    fn write_plugin_fixture(dir: &Path, id: &str, version: &str) {
+    pub(crate) fn write_plugin_fixture(dir: &Path, id: &str, version: &str) {
         let connector = dir.join("connector");
         std::fs::create_dir_all(&connector).unwrap();
         std::fs::write(connector.join("index.js"), b"export default () => ({})").unwrap();

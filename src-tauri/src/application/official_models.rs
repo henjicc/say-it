@@ -3,17 +3,24 @@
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(not(sayit_sdk_host))]
 use tauri::Emitter;
 
+#[cfg(not(sayit_sdk_host))]
 use crate::application::plugin_management::{
     download_model_pack_files, install_provider_plugin, list_provider_plugins,
 };
 use crate::providers::model_download;
 use crate::providers::shared_http::{format_error_chain, reqwest_error_diagnostics};
-use crate::providers::plugin::{plugin_staging_dir, safe_model_file_path, PluginRegistrySnapshot};
+#[cfg(not(sayit_sdk_host))]
+use crate::providers::plugin::{plugin_staging_dir, PluginRegistrySnapshot};
+use crate::providers::plugin::safe_model_file_path;
+#[cfg(not(sayit_sdk_host))]
 use crate::state::RuntimeState;
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) const OFFICIAL_MODEL_CATALOG_UPDATED_EVENT: &str = "official-model-catalog-updated";
+#[cfg(not(sayit_sdk_host))]
 pub(crate) const OFFICIAL_PLUGIN_CATALOG_UPDATED_EVENT: &str = "official-plugin-catalog-updated";
 
 const REPO_BASE: &str = "https://modelscope.cn/models/henjicc/sayit-models/resolve/master";
@@ -23,10 +30,13 @@ const MAX_MANIFEST_PACK_BYTES: u64 = 1024 * 1024;
 const MAX_OFFICIAL_PLUGIN_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 本次运行最近一次读到的官方目录。主窗口关掉会销毁页面，重开时先拿它显示，再联网刷新。
+#[cfg(not(sayit_sdk_host))]
 static LAST_CATALOG: std::sync::Mutex<Option<Vec<OfficialModelPack>>> = std::sync::Mutex::new(None);
+#[cfg(not(sayit_sdk_host))]
 static LAST_PLUGIN_CATALOG: std::sync::Mutex<Option<Vec<OfficialProviderPlugin>>> =
     std::sync::Mutex::new(None);
 /// 串行化官方 JS 插件的安装与注册表重载，避免多插件同时更新时目录替换与全量扫描交错。
+#[cfg(not(sayit_sdk_host))]
 static PLUGIN_INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Deserialize)]
@@ -45,31 +55,31 @@ struct PluginCatalog {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct OfficialModelPack {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) version: String,
-    pub(crate) size_bytes: u64,
+pub struct OfficialModelPack {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub size_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) notes: Option<String>,
+    pub notes: Option<String>,
     manifest: CatalogFile,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct OfficialProviderPlugin {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) version: String,
-    pub(crate) size_bytes: u64,
+pub struct OfficialProviderPlugin {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub size_bytes: u64,
     #[serde(default)]
-    pub(crate) capabilities: Vec<String>,
+    pub capabilities: Vec<String>,
     #[serde(default)]
-    pub(crate) allowed_hosts: Vec<String>,
+    pub allowed_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) notes: Option<String>,
+    pub notes: Option<String>,
     package: CatalogFile,
 }
 
@@ -211,7 +221,13 @@ async fn fetch_catalog(client: &reqwest::Client) -> Result<Vec<OfficialModelPack
     Ok(catalog.packs)
 }
 
-async fn fetch_plugin_catalog(
+pub async fn fetch_model_catalog(
+    client: &reqwest::Client,
+) -> Result<Vec<OfficialModelPack>, String> {
+    fetch_catalog(client).await
+}
+
+pub async fn fetch_plugin_catalog(
     client: &reqwest::Client,
 ) -> Result<Vec<OfficialProviderPlugin>, String> {
     let response = send_official_get(client, "plugins.json", "读取官方插件目录失败").await?;
@@ -219,31 +235,18 @@ async fn fetch_plugin_catalog(
     parse_plugin_catalog_bytes(&bytes)
 }
 
-/// 按点分数字段比较模型包版本号，只有目录版本更高才算有更新。
-pub(crate) fn is_newer_model_version(candidate: &str, installed: &str) -> bool {
-    let parse = |raw: &str| {
-        raw.trim()
-            .trim_start_matches(['v', 'V'])
-            .split('.')
-            .map(|part| part.parse::<u64>().unwrap_or(0))
-            .collect::<Vec<_>>()
-    };
-    let left = parse(candidate);
-    let right = parse(installed);
-    for index in 0..left.len().max(right.len()) {
-        let diff = left.get(index).copied().unwrap_or(0) as i128
-            - right.get(index).copied().unwrap_or(0) as i128;
-        if diff != 0 {
-            return diff > 0;
-        }
-    }
-    false
+#[path = "model_version.rs"]
+mod version;
+pub fn is_newer_model_version(candidate: &str, installed: &str) -> bool {
+    version::is_newer_model_version(candidate, installed)
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn cached_official_catalog() -> Option<Vec<OfficialModelPack>> {
     LAST_CATALOG.lock().ok().and_then(|guard| guard.clone())
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) async fn refresh_official_catalog(
     app: &tauri::AppHandle,
 ) -> Result<Vec<OfficialModelPack>, String> {
@@ -254,10 +257,12 @@ pub(crate) async fn refresh_official_catalog(
     Ok(packs)
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn cached_official_plugin_catalog() -> Option<Vec<OfficialProviderPlugin>> {
     LAST_PLUGIN_CATALOG.lock().ok().and_then(|guard| guard.clone())
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) async fn refresh_official_plugin_catalog(
     app: &tauri::AppHandle,
 ) -> Result<Vec<OfficialProviderPlugin>, String> {
@@ -270,6 +275,7 @@ pub(crate) async fn refresh_official_plugin_catalog(
     Ok(plugins)
 }
 
+#[cfg_attr(sayit_sdk_host, allow(dead_code))]
 fn count_newer_installed_versions<T>(
     installed: Vec<(String, String)>,
     catalog: &[T],
@@ -292,6 +298,7 @@ fn count_newer_installed_versions<T>(
 }
 
 /// 统计已安装且存在更高目录版本、且未被用户忽略该版本的本地模型数量（不发网络请求）。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn count_available_model_updates(
     state: &RuntimeState,
     ignored_model_versions: &HashMap<String, String>,
@@ -313,6 +320,7 @@ pub(crate) fn count_available_model_updates(
 }
 
 /// 统计已安装且存在更高目录版本、且未被用户忽略该版本的官方 JS 插件数量（不发网络请求）。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn count_available_plugin_updates(
     state: &RuntimeState,
     ignored_versions: &HashMap<String, String>,
@@ -333,6 +341,7 @@ pub(crate) fn count_available_plugin_updates(
     )
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) async fn list_official_model_packs(
     app: tauri::AppHandle,
@@ -341,11 +350,13 @@ pub(crate) async fn list_official_model_packs(
 }
 
 /// 本次运行里读到过的官方目录；还没读过时为空。不联网。
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn cached_official_model_packs() -> Result<Option<Vec<OfficialModelPack>>, String> {
     Ok(LAST_CATALOG.lock().map_err(|_| "官方模型目录缓存锁失败")?.clone())
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) async fn list_official_provider_plugins(
     app: tauri::AppHandle,
@@ -354,6 +365,7 @@ pub(crate) async fn list_official_provider_plugins(
 }
 
 /// 本次运行里读到过的官方插件目录；还没读过时为空。不联网。
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) fn cached_official_provider_plugins(
 ) -> Result<Option<Vec<OfficialProviderPlugin>>, String> {
@@ -363,16 +375,7 @@ pub(crate) fn cached_official_provider_plugins(
         .clone())
 }
 
-/// 从官方插件目录下载并安装经官方内置公钥签名的 `.sayit` 供应商插件（支持首次安装与更新）。
-#[tauri::command]
-pub(crate) async fn install_official_provider_plugin(
-    app: tauri::AppHandle,
-    plugin_id: String,
-    state: tauri::State<'_, RuntimeState>,
-) -> Result<PluginRegistrySnapshot, String> {
-    crate::application::data_root::ensure_writable(&app)?;
-    // 复用下载租约实现同 ID 互斥，并阻止安装期间卸载或迁移数据目录。
-    let _lease = model_download::begin_download(&plugin_id)?;
+pub async fn download_official_plugin(plugin_id: &str) -> Result<(OfficialProviderPlugin, Vec<u8>), String> {
     let client = model_download::https_client()?;
     let catalog = fetch_plugin_catalog(&client).await?;
     let plugin = catalog
@@ -388,6 +391,40 @@ pub(crate) async fn install_official_provider_plugin(
     {
         return Err("官方插件包与目录校验不一致，请稍后重试".into());
     }
+    Ok((plugin, bytes))
+}
+
+pub async fn download_official_model_pack(pack_id: &str) -> Result<(OfficialModelPack, Vec<u8>), String> {
+    let client = model_download::https_client()?;
+    let catalog = fetch_catalog(&client).await?;
+    let pack = catalog
+        .into_iter()
+        .find(|item| item.id == pack_id)
+        .ok_or_else(|| format!("官方模型目录里没有 {pack_id}"))?;
+    let response = send_official_get(&client, &pack.manifest.path, "下载模型包清单失败").await?;
+    let max_bytes = (pack.manifest.size_bytes as usize).min(MAX_MANIFEST_PACK_BYTES as usize);
+    let bytes =
+        read_bounded_response(response, max_bytes, "模型包清单", &pack.manifest.path).await?;
+    if bytes.len() as u64 != pack.manifest.size_bytes
+        || !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(&pack.manifest.sha256)
+    {
+        return Err("模型包清单与官方目录不一致，请稍后重试".into());
+    }
+    Ok((pack, bytes))
+}
+
+/// 从官方插件目录下载并安装经官方内置公钥签名的 `.sayit` 供应商插件（支持首次安装与更新）。
+#[cfg(not(sayit_sdk_host))]
+#[tauri::command]
+pub(crate) async fn install_official_provider_plugin(
+    app: tauri::AppHandle,
+    plugin_id: String,
+    state: tauri::State<'_, RuntimeState>,
+) -> Result<PluginRegistrySnapshot, String> {
+    crate::application::data_root::ensure_writable(&app)?;
+    // 复用下载租约实现同 ID 互斥，并阻止安装期间卸载或迁移数据目录。
+    let _lease = model_download::begin_download(&plugin_id)?;
+    let (plugin, bytes) = download_official_plugin(&plugin_id).await?;
     let path =
         plugin_staging_dir(&app)?.join(format!(".official-plugin-{}.sayit", uuid::Uuid::new_v4()));
     std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
@@ -434,6 +471,7 @@ pub(crate) async fn install_official_provider_plugin(
 }
 
 /// 下载并安装签名清单包（官方密钥已内置信任），再按清单下载权重。
+#[cfg(not(sayit_sdk_host))]
 #[tauri::command]
 pub(crate) async fn install_official_model_pack(
     app: tauri::AppHandle,

@@ -392,12 +392,12 @@ describe("AddProviderModal", () => {
 describe("ProviderPanel (Custom LLM)", () => {
   afterEach(cleanup);
 
-  it("自定义 OpenAI 服务详情页支持失焦自动保存重命名，清空失焦恢复原名且保存中继续输入不丢字", async () => {
+  it.each(["Ollama LAN", "自定义 OpenAI 兼容接口"])("自定义服务清空失焦恢复原名，保存中改为 %s 时保留最后输入", async (nextName) => {
     let resolveFirst!: (value: { id: string; displayName: string }) => void;
     renameProvider
       .mockReset()
       .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
-      .mockResolvedValueOnce({ id: "llm-custom-1", displayName: "Ollama LAN" });
+      .mockResolvedValueOnce({ id: "llm-custom-1", displayName: nextName });
     const customProfile: ProviderProfile = {
       id: "llm-custom-1",
       kind: "llm:custom",
@@ -424,13 +424,12 @@ describe("ProviderPanel (Custom LLM)", () => {
     fireEvent.blur(nameInput);
     await waitFor(() => expect(renameProvider).toHaveBeenCalledWith("llm-custom-1", "Ollama"));
 
-    fireEvent.change(nameInput, { target: { value: "Ollama LAN" } });
-    resolveFirst({ id: "llm-custom-1", displayName: "Ollama" });
-    await Promise.resolve();
-    expect(nameInput.value).toBe("Ollama LAN");
-
+    fireEvent.change(nameInput, { target: { value: nextName } });
     fireEvent.blur(nameInput);
-    await waitFor(() => expect(renameProvider).toHaveBeenLastCalledWith("llm-custom-1", "Ollama LAN"));
+    profiles = [{ ...customProfile, displayName: "Ollama" }];
+    resolveFirst({ id: "llm-custom-1", displayName: "Ollama" });
+    await waitFor(() => expect(renameProvider).toHaveBeenLastCalledWith("llm-custom-1", nextName));
+    expect(nameInput.value).toBe(nextName);
   });
 });
 

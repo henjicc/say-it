@@ -171,7 +171,7 @@ impl HostState {
         let worker_stop = stop.clone();
         let cancelled = self.cancelled.clone();
         let deadline = self.deadline.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::async_rt::spawn(async move {
             let send_fut = async move {
                 if proxied {
                     super::reject_forbidden_proxied_dns(&url).await?;

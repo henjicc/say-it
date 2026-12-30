@@ -2,15 +2,20 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(sayit_sdk_host))]
 use futures_util::StreamExt;
+#[cfg(not(sayit_sdk_host))]
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+#[cfg(not(sayit_sdk_host))]
 use tauri::Emitter;
+#[cfg(not(sayit_sdk_host))]
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use super::plugin::{safe_model_file_path, ModelPackFileManifest, ModelPackManifest};
 
+#[cfg(not(sayit_sdk_host))]
 const PROGRESS_EVENT: &str = "model-pack-progress";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +257,7 @@ pub struct PackInspection {
     pub downloaded_bytes: u64,
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DownloadProgress<'a> {
@@ -264,6 +270,7 @@ struct DownloadProgress<'a> {
     state: &'a str,
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub fn models_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     crate::application::data_root::data_subdir(app, "models")
 }
@@ -372,6 +379,7 @@ pub(crate) async fn send_https_get(
         .await
 }
 
+#[cfg(not(sayit_sdk_host))]
 async fn cleanup_partial_files(model_dir: &Path, pack: &ModelPackManifest) {
     for file in &pack.files {
         let Ok(relative) = safe_model_file_path(&file.path) else {
@@ -384,6 +392,7 @@ async fn cleanup_partial_files(model_dir: &Path, pack: &ModelPackManifest) {
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 async fn finish_cancelled_pack(
     app: &tauri::AppHandle,
     plugin_id: &str,
@@ -407,6 +416,7 @@ async fn finish_cancelled_pack(
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 async fn finish_cancelled_file(
     app: Option<&tauri::AppHandle>,
     plugin_id: &str,
@@ -433,6 +443,7 @@ async fn finish_cancelled_file(
     }
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub async fn download_pack(
     app: &tauri::AppHandle,
     plugin_id: &str,
@@ -514,6 +525,7 @@ pub async fn download_pack(
     Ok(DownloadOutcome::Completed)
 }
 
+#[cfg(not(sayit_sdk_host))]
 #[allow(clippy::too_many_arguments)]
 async fn download_file(
     client: &reqwest::Client,
@@ -751,6 +763,7 @@ async fn download_file(
     Ok(DownloadOutcome::Completed)
 }
 
+#[cfg(not(sayit_sdk_host))]
 fn emit_progress(
     app: &tauri::AppHandle,
     plugin_id: &str,
@@ -882,6 +895,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[cfg(not(sayit_sdk_host))]
     #[test]
     fn downloader_resumes_with_http_range_and_verifies_hash() {
         use std::io::{Read as _, Write as _};
@@ -936,6 +950,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(not(sayit_sdk_host))]
     #[test]
     fn pause_keeps_partial_and_cancel_removes_it() {
         use std::io::{Read as _, Write as _};
@@ -1029,6 +1044,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(sayit_sdk_host))]
     #[test]
     fn corrupt_full_length_partial_is_reset_and_redownloaded_without_range() {
         use std::io::{Read as _, Write as _};

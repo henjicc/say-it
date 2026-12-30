@@ -4,38 +4,15 @@ use std::time::{Duration, Instant};
 pub(crate) const NATIVE_TEXT_CAPTURE_TIMEOUT: Duration = Duration::from_millis(800);
 pub(crate) const OCR_CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const DICTATION_RESOLVE_WAIT: Duration = Duration::from_millis(150);
-pub(crate) const DEFAULT_MAX_CHARS: usize = 3_000;
+#[path = "blocked.rs"]
+mod blocked;
+pub(crate) use blocked::{is_blocked_app_name, normalized_app_stem, BUILTIN_SENSITIVE_APPS, DEFAULT_MAX_CHARS};
 /// 软件提供的文字不足这么多字时截图识别补上，见 `CapturedActiveAppContext::needs_ocr_supplement`。
 const NATIVE_ENOUGH_CHARS: usize = 200;
 pub(crate) const ABSOLUTE_MAX_CHARS: usize = 6_000;
 pub(crate) const SUMMARY_PREVIEW_CHARS: usize = 500;
 /// 窗口截图长边像素上限的默认值；调试窗口可临时覆盖，见 `CaptureOptions::max_capture_side_override`。
 pub(crate) const DEFAULT_MAX_CAPTURE_SIDE: u32 = 1_600;
-
-/// 内置敏感安全软件兜底名单（即使用户未在黑名单里手动配置也不得采集屏幕上下文或截图）。
-pub(crate) const BUILTIN_SENSITIVE_APPS: &[&str] = &[
-    "1password",
-    "keepass",
-    "keepassxc",
-    "bitwarden",
-    "enpass",
-    "lastpass",
-    "dashlane",
-    "roboform",
-    "credentialuibroker",
-    "keychain access",
-    "passwords",
-    "securityagent",
-    "localauthenticationuiagent",
-    "strongbox",
-    "macpass",
-    "nordpass",
-    "protonpass",
-    "proton pass",
-];
-
-/// 本地化系统敏感应用显示名（精确匹配，避免短词条误伤其他应用）。
-const BUILTIN_SENSITIVE_EXACT_NAMES: &[&str] = &["密码", "钥匙串访问"];
 
 /// macOS 敏感应用与系统密码授权进程的 Bundle ID 前缀/精确值（小写比较）。
 pub(crate) const BUILTIN_SENSITIVE_BUNDLE_IDS: &[&str] = &[
@@ -57,41 +34,6 @@ pub(crate) const BUILTIN_SENSITIVE_BUNDLE_IDS: &[&str] = &[
     "ch.protonmail.pass",
     "me.proton.pass",
 ];
-
-pub(crate) fn normalized_app_stem(raw: &str) -> String {
-    let trimmed = raw.trim();
-    // 同时按 `/` 与 `\` 取末段，避免非 Windows 平台处理 Windows 路径时把整条路径当成文件名。
-    let file_name = trimmed
-        .rsplit(['\\', '/'])
-        .find(|segment| !segment.is_empty())
-        .unwrap_or(trimmed);
-    let lower = file_name.trim().to_ascii_lowercase();
-    lower
-        .strip_suffix(".exe")
-        .or_else(|| lower.strip_suffix(".app"))
-        .unwrap_or(&lower)
-        .trim()
-        .to_string()
-}
-
-pub(crate) fn is_blocked_app_name(name: &str, blocked_apps: &[String]) -> bool {
-    let stem = normalized_app_stem(name);
-    if stem.is_empty() {
-        return false;
-    }
-    if BUILTIN_SENSITIVE_EXACT_NAMES.contains(&stem.as_str())
-        || BUILTIN_SENSITIVE_APPS
-            .iter()
-            .any(|builtin| stem == *builtin || stem.contains(builtin))
-    {
-        return true;
-    }
-    // 用户自定义名单按规范化应用名精确匹配，避免短词条（如 "qq"、"code"）误拦其他软件。
-    blocked_apps.iter().any(|entry| {
-        let blocked = normalized_app_stem(entry);
-        !blocked.is_empty() && stem == blocked
-    })
-}
 
 pub(crate) fn is_blocked_app_bundle_id(bundle_id: &str, blocked_apps: &[String]) -> bool {
     let normalized = bundle_id.trim().to_ascii_lowercase();

@@ -1,4 +1,4 @@
-use rusqlite::{config::DbConfig, params, Connection, ErrorCode, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +11,7 @@ const HISTORY_AUDIO_DIR: &str = "history-audio";
 const RECOVERY_NOTICE_FILE: &str = "history-recovery.json";
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 const MAX_PAGE_SIZE: u32 = 100;
+const WAL_AUTO_TRUNCATE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const HISTORY_EVENT: &str = "history-changed";
 
 static WRITES_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -146,6 +147,86 @@ static INITIALIZED_DB_PATHS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<PathBuf>>,
 > = std::sync::OnceLock::new();
 
+/// 正式历史库的空闲 WAL 锚点连接（不持有任何事务）：
+/// 1. 保持 `-shm` 常驻内存，让短连接关闭时不触发同步落盘 checkpoint，同时保留 `nBackfill`
+///    使 WAL 满 1000 页后能正常回卷并按 `journal_size_limit` 截短，消除 WAL 无限膨胀与冷恢复卡顿；
+/// 2. 迁移、损坏恢复与退出时先释放该锚点连接再做 `wal_checkpoint(TRUNCATE)`，确保 Windows 下无文件锁。
+static WAL_ANCHOR: std::sync::OnceLock<std::sync::Mutex<Option<(PathBuf, Connection)>>> =
+    std::sync::OnceLock::new();
+
+fn wal_anchor() -> &'static std::sync::Mutex<Option<(PathBuf, Connection)>> {
+    WAL_ANCHOR.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn wal_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn normalize_anchor_path(path: &Path) -> PathBuf {
+    let resolved = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|canon| canon.join(name))
+            .unwrap_or_else(|_| path.to_path_buf()),
+        _ => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+    };
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+fn ensure_wal_anchor(path: &Path) {
+    if WRITES_PAUSED.load(Ordering::Acquire) {
+        return;
+    }
+    let key = normalize_anchor_path(path);
+    let mut slot = wal_anchor()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // 持锁后再次复查暂停标记，防止与 `pause_for_data_root_migration` 竞态重开旧库句柄。
+    if WRITES_PAUSED.load(Ordering::Acquire) {
+        return;
+    }
+    if slot.as_ref().is_some_and(|(p, _)| *p == key) {
+        return;
+    }
+    slot.take();
+    if let Ok(conn) = Connection::open(path) {
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA journal_size_limit=4194304;
+             PRAGMA busy_timeout=3000;",
+        );
+        *slot = Some((key, conn));
+    }
+}
+
+fn drop_wal_anchor(path: Option<&Path>) {
+    let mut slot = wal_anchor()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let should_drop = match path {
+        Some(target) => {
+            let key = normalize_anchor_path(target);
+            slot.as_ref().is_some_and(|(p, _)| *p == key)
+        }
+        None => true,
+    };
+    if should_drop {
+        slot.take();
+    }
+}
+
+pub(crate) fn close_wal_anchor() {
+    drop_wal_anchor(None);
+}
+
 fn initialized_db_paths() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
     INITIALIZED_DB_PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
@@ -188,18 +269,13 @@ fn open_path_detailed(path: &Path) -> Result<Connection, OpenHistoryError> {
             .unwrap_or(false);
     let connection =
         Connection::open(path).map_err(|error| map_open_err("打开历史数据库失败", error))?;
-    // 每次读写都开一条新连接；默认最后一条连接关闭时会把 WAL 合回主库并删掉它，下次写入再重建，
-    // 两步都要同步落盘，数据目录在机械硬盘上时一次写入约 140ms，卡在听写松手后的关键路径上。
-    // 关闭时不合并，WAL 照常在满 1000 页时由提交自动合并，合并后按 journal_size_limit 截短；
-    // 迁移前的 TRUNCATE checkpoint、迁移与重置都已连同 -wal / -shm 一起处理。
-    connection
-        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-        .map_err(|error| map_open_err("配置历史数据库失败", error))?;
     if already_initialized {
+        // `journal_size_limit` 是连接级 PRAGMA，每条连接都要设置才能在自动 checkpoint 后把 WAL 截短到 4 MiB。
         connection
             .execute_batch(
                 "PRAGMA foreign_keys=ON;
                  PRAGMA synchronous=NORMAL;
+                 PRAGMA journal_size_limit=4194304;
                  PRAGMA busy_timeout=3000;",
             )
             .map_err(|error| map_open_err("配置历史数据库连接失败", error))?;
@@ -316,6 +392,13 @@ fn open_path_detailed(path: &Path) -> Result<Connection, OpenHistoryError> {
         )
         .map_err(|error| map_open_err("初始化历史数据库失败", error))?;
     migrate_history_schema(&connection)?;
+    if std::fs::metadata(wal_path_for(path))
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+        > WAL_AUTO_TRUNCATE_THRESHOLD_BYTES
+    {
+        let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
     if let Ok(mut guard) = initialized_db_paths().lock() {
         guard.insert(path.to_path_buf());
     }
@@ -498,8 +581,15 @@ pub(crate) fn open_for_write(app: &AppHandle) -> Result<Connection, String> {
 pub(crate) fn open(app: &AppHandle) -> Result<Connection, String> {
     let path = history_path(app)?;
     match open_path_detailed(&path) {
-        Ok(connection) => Ok(connection),
-        Err(error) if error.corrupt => recover_corrupt_database(app, &path, &error.message),
+        Ok(connection) => {
+            ensure_wal_anchor(&path);
+            Ok(connection)
+        }
+        Err(error) if error.corrupt => {
+            let recovered = recover_corrupt_database(app, &path, &error.message)?;
+            ensure_wal_anchor(&path);
+            Ok(recovered)
+        }
         Err(error) => Err(error.message),
     }
 }
@@ -518,6 +608,7 @@ fn recover_corrupt_path(
     notice_path: &Path,
     original_error: &str,
 ) -> Result<Connection, String> {
+    drop_wal_anchor(Some(path));
     forget_initialized_db_path(path);
     let suffix = format!("corrupt-{}", now_seconds());
     for candidate in [
@@ -1741,11 +1832,19 @@ fn cleanup_expired_with_connection(
 }
 
 pub(crate) fn pause_for_data_root_migration(app: &AppHandle) -> Result<(), String> {
-    WRITES_PAUSED.store(true, Ordering::Release);
-    if !history_path(app)?.exists() {
+    let path = history_path(app)?;
+    {
+        // 在持有锚点锁期间原子置位暂停并释放锚点，消除并发 `open()` 重建旧库锚点的 TOCTOU 窗口。
+        let mut slot = wal_anchor()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        WRITES_PAUSED.store(true, Ordering::SeqCst);
+        slot.take();
+    }
+    if !path.exists() {
         return Ok(());
     }
-    open(app)?
+    open_path(&path)?
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
         .map_err(|error| format!("迁移前整理历史数据库失败：{error}"))
 }
@@ -1901,25 +2000,64 @@ mod tests {
         assert!(history_recording_allowed(&prefs, "Editor", "editor.exe"));
     }
 
-    /// 最后一条连接关闭时不把 WAL 合回主库：机械硬盘上这一步要上百毫秒，卡在听写松手之后。
+    /// 持有 WAL 锚点连接时，短连接关闭不把 WAL 同步合回主库（避开机械硬盘上百毫秒卡顿），
+    /// 同时保留 `-shm` 让 WAL 满 1000 页后正常回卷截短，释放锚点并 TRUNCATE 后可无锁清理。
     #[test]
-    fn closing_the_last_connection_keeps_the_wal_instead_of_checkpointing() {
-        let path = std::env::temp_dir().join(format!("sayit-history-wal-{}.sqlite3", Uuid::new_v4()));
+    fn wal_anchor_avoids_close_checkpoint_and_keeps_wal_bounded() {
+        struct AnchorGuard(PathBuf);
+        impl Drop for AnchorGuard {
+            fn drop(&mut self) {
+                drop_wal_anchor(Some(&self.0));
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("sayit-history-wal-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(HISTORY_FILE);
+        let _guard = AnchorGuard(path.clone());
+        let init = open_path(&path).unwrap();
+        drop(init);
+        ensure_wal_anchor(&path);
+
         let connection = open_path(&path).unwrap();
         connection
             .execute("INSERT INTO usage_totals (id, successful_actions) VALUES (1, 1)", [])
             .unwrap();
         drop(connection);
-        let wal = PathBuf::from(format!("{}-wal", path.display()));
-        assert!(std::fs::metadata(&wal).is_ok_and(|meta| meta.len() > 0));
+        let wal = wal_path_for(&path);
+        assert!(
+            std::fs::metadata(&wal).is_ok_and(|meta| meta.len() > 0),
+            "锚点保活时短连接关闭应保留 WAL 而不做同步合并"
+        );
         let count: i64 = open_path(&path)
             .unwrap()
             .query_row("SELECT COUNT(*) FROM usage_totals", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+
+        let payload = "测试听写内容".repeat(500);
+        for i in 0..700i64 {
+            let conn = open_path(&path).unwrap();
+            conn.execute(
+                "INSERT INTO history_entries (id, created_at, task_kind, source_text, output_text, status)
+                 VALUES (?1, ?2, 'dictation', ?3, ?3, 'completed')",
+                params![format!("entry-{i}"), 1_700_000_000 + i, payload],
+            )
+            .unwrap();
         }
+        let wal_bytes = std::fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0);
+        assert!(
+            wal_bytes <= 8 * 1024 * 1024,
+            "锚点连接下 WAL 应自动回卷截短，实际 {} bytes",
+            wal_bytes
+        );
+
+        drop_wal_anchor(Some(&path));
+        open_path(&path)
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        assert_eq!(std::fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0), 0);
+        std::fs::remove_dir_all(&dir).expect("释放锚点并 truncate 后应可直接删除目录");
     }
 
     #[test]

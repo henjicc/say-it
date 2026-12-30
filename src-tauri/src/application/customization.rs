@@ -9,36 +9,38 @@
 //! 插入 `{{hotwords}}` 变量。热词不会被隐式塞进上下文。
 
 use crate::providers::capabilities::HotwordEntry;
+#[cfg(not(sayit_sdk_host))]
 use crate::providers::RequestCustomization;
+#[cfg(not(sayit_sdk_host))]
 use crate::state::RuntimeState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// 上下文模板中引用全局热词的变量。与智能处理提示词一样使用英文小写占位符。
-pub(crate) const HOTWORDS_PLACEHOLDER: &str = "{{hotwords}}";
+pub const HOTWORDS_PLACEHOLDER: &str = "{{hotwords}}";
 
 /// 单条热词的权重取值范围，与阿里云百炼一致；不支持权重的供应商忽略该字段。
 const MIN_WEIGHT: i32 = 1;
 const MAX_WEIGHT: i32 = 5;
 
-const MAX_HOTWORDS: usize = 500;
+pub const MAX_HOTWORDS: usize = 500;
 const MAX_HOTWORD_CHARS: usize = 64;
 const MAX_CONTEXT_TEMPLATE_CHARS: usize = 4_000;
 
 /// 上下文送给供应商时的字符上限。阿里云百炼文档规定单轮上下文不超过 400 字符，
 /// 超出部分服务端会静默从末尾截断；这里主动截断以便日志和预览与实际生效内容一致。
-pub(crate) const MAX_CONTEXT_CHARS: usize = 400;
+pub const MAX_CONTEXT_CHARS: usize = 400;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
-pub(crate) struct CustomizationPrefs {
-    pub(crate) hotwords: Vec<HotwordEntry>,
-    pub(crate) context_template: String,
+pub struct CustomizationPrefs {
+    pub hotwords: Vec<HotwordEntry>,
+    pub context_template: String,
 }
 
 /// 热词在上下文里的呈现形式：空格分隔的纯词列表。
 /// 阿里云文档说明上下文按词表匹配生效，`text` 必须包含音频里的原词，不带权重。
-pub(crate) fn hotwords_as_text(hotwords: &[HotwordEntry]) -> String {
+pub fn hotwords_as_text(hotwords: &[HotwordEntry]) -> String {
     hotwords
         .iter()
         .map(|item| item.text.trim())
@@ -56,7 +58,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 /// 上下文完全由模板决定：模板留空就不下发上下文，模板里没有 `{{hotwords}}` 就不带热词。
 /// 热词要不要出现在上下文里是用户的显式选择，不做隐式合并。
-pub(crate) fn render_context(prefs: &CustomizationPrefs) -> String {
+pub fn render_context(prefs: &CustomizationPrefs) -> String {
     let template = prefs.context_template.trim();
     if template.is_empty() {
         return String::new();
@@ -65,7 +67,7 @@ pub(crate) fn render_context(prefs: &CustomizationPrefs) -> String {
     truncate_chars(rendered.trim(), MAX_CONTEXT_CHARS)
 }
 
-pub(crate) fn normalize(prefs: &CustomizationPrefs) -> CustomizationPrefs {
+pub fn normalize(prefs: &CustomizationPrefs) -> CustomizationPrefs {
     let mut seen = std::collections::HashSet::new();
     let hotwords = prefs
         .hotwords
@@ -87,7 +89,7 @@ pub(crate) fn normalize(prefs: &CustomizationPrefs) -> CustomizationPrefs {
     }
 }
 
-pub(crate) fn validate_customization_settings_value(value: &Value) -> Result<(), String> {
+pub fn validate_customization_settings_value(value: &Value) -> Result<(), String> {
     let prefs: CustomizationPrefs = serde_json::from_value(value.clone())
         .map_err(|error| format!("热词与上下文配置格式错误：{error}"))?;
     if prefs.hotwords.len() > MAX_HOTWORDS {
@@ -110,6 +112,7 @@ pub(crate) fn validate_customization_settings_value(value: &Value) -> Result<(),
     Ok(())
 }
 
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn prefs(state: &RuntimeState) -> CustomizationPrefs {
     state
         .app_settings
@@ -123,6 +126,7 @@ pub(crate) fn prefs(state: &RuntimeState) -> CustomizationPrefs {
 
 /// 模型声明的定制能力。内置模型查注册表，插件与模型包查插件注册表，
 /// 两处都查不到时按「都不支持」处理，避免向不认识这些字段的模型塞内容。
+#[cfg(not(sayit_sdk_host))]
 fn capabilities_of(state: &RuntimeState, model: &str) -> (bool, bool) {
     if let Some(info) = crate::providers::registry::model_info(model) {
         return (
@@ -145,6 +149,7 @@ fn capabilities_of(state: &RuntimeState, model: &str) -> (bool, bool) {
 /// 支持上下文的模型才拿到渲染后的 `context`。两者互不影响，可同时下发。
 /// 已启用的快捷短语触发词会自动以中等权重并入本次下发的热词（不改写用户保存的热词表），
 /// 以提升语音短语触发词的识别命中率。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn resolve_for_model(state: &RuntimeState, model: &str) -> RequestCustomization {
     let (supports_vocabulary, supports_context) = capabilities_of(state, model);
     if !supports_vocabulary && !supports_context {
@@ -192,6 +197,7 @@ pub(crate) fn resolve_for_model(state: &RuntimeState, model: &str) -> RequestCus
 }
 
 /// 写入全局热词与上下文并落盘。走 `update_app_settings` 以复用同一条校验与持久化路径。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn store(
     app: &tauri::AppHandle,
     state: &tauri::State<'_, RuntimeState>,
@@ -211,6 +217,7 @@ pub(crate) fn store(
 /// 0.4.x 之前热词按供应商存在 `profile.config.hotwords`。加载时把这份数据搬进全局配置：
 /// 全局还是空的就合并写入，避免用户升级后热词凭空消失；无论是否写入都从供应商配置里
 /// 移除该键，防止留下两份互相矛盾的热词。`vocabularyIds` 是厂商侧词表 ID，仍留在供应商配置。
+#[cfg(not(sayit_sdk_host))]
 pub(crate) fn migrate_legacy_provider_hotwords(
     settings: &mut crate::application::settings::AppSettings,
     providers: &mut crate::providers::ProviderSettings,
@@ -314,6 +321,7 @@ mod tests {
             .contains("权重"));
     }
 
+    #[cfg(not(sayit_sdk_host))]
     #[test]
     fn legacy_provider_hotwords_are_merged_once() {
         let mut settings = crate::application::settings::AppSettings::default();

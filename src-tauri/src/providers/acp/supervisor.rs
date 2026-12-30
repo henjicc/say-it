@@ -754,7 +754,7 @@ impl AcpRuntime {
         if let Some(worker) = worker {
             if worker.conn.is_alive() && worker.conn.init_info().supports_close {
                 // 在 worker 轮次锁内串行发送 `session/close`，避免与紧随其后的 `session/load` 乱序竞态。
-                tauri::async_runtime::spawn(async move {
+                crate::async_rt::spawn(async move {
                     let _guard = worker.turn_lock.lock().await;
                     if worker.conn.is_alive() {
                         let _ = worker
@@ -773,11 +773,23 @@ impl AcpRuntime {
 
     /// 配置变更或删除供应商时清理对应常驻子进程与绑定会话。
     pub fn invalidate_provider(&self, provider_id: &str) {
+        for worker in self.take_provider_workers(provider_id) {
+            worker.conn.kill_nonblocking();
+        }
+    }
+
+    /// 同步终止该供应商的全部子进程树（用于短命探测进程退出前，避免异步杀树线程被截断泄漏孤儿孙进程）。
+    pub fn invalidate_provider_blocking(&self, provider_id: &str) {
+        for worker in self.take_provider_workers(provider_id) {
+            worker.conn.kill_immediately();
+        }
+    }
+
+    fn take_provider_workers(&self, provider_id: &str) -> Vec<Arc<PooledWorker>> {
         if let Ok(mut sessions) = self.sessions.lock() {
             sessions.retain(|_, s| s.worker_key.provider_id != provider_id);
         }
-        let victims: Vec<Arc<PooledWorker>> = self
-            .workers
+        self.workers
             .lock()
             .ok()
             .map(|mut map| {
@@ -788,10 +800,7 @@ impl AcpRuntime {
                     .collect();
                 keys.into_iter().filter_map(|k| map.remove(&k)).collect()
             })
-            .unwrap_or_default();
-        for worker in victims {
-            worker.conn.kill_nonblocking();
-        }
+            .unwrap_or_default()
     }
 
     /// 更新常驻保活开关，不打断进行中的轮次；关闭后在空闲回收时自动退出。
@@ -835,7 +844,7 @@ impl AcpRuntime {
             sessions.retain(|_, s| !victims.iter().any(|(k, _)| *k == s.worker_key));
         }
         for (_, worker) in victims {
-            tauri::async_runtime::spawn(async move {
+            crate::async_rt::spawn(async move {
                 worker.conn.shutdown().await;
             });
         }
@@ -853,6 +862,22 @@ impl AcpRuntime {
             .unwrap_or_default();
         for worker in victims {
             worker.conn.kill_nonblocking();
+        }
+    }
+
+    /// 同步终止全部 ACP 子进程树，供短命/独立常驻 worker 退出前确保不泄漏孙进程。
+    pub fn shutdown_all_blocking(&self) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.clear();
+        }
+        let victims: Vec<Arc<PooledWorker>> = self
+            .workers
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().map(|(_, w)| w).collect())
+            .unwrap_or_default();
+        for worker in victims {
+            worker.conn.kill_immediately();
         }
     }
 }
