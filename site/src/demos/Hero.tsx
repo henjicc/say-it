@@ -1,7 +1,7 @@
 import { useMemo, useRef, type ReactNode, type RefObject } from "react";
 import { Captions, Languages, MessageCircleQuestionMark, Mic, NotebookPen, PencilLine } from "lucide-react";
 import { Headline } from "@site/components/Headline";
-import { BilibiliIcon, GitHubIcon, StarIcon } from "@site/components/Icons";
+import { BilibiliIcon, GitHubIcon, QqGroupQr, QqIcon, StarIcon } from "@site/components/Icons";
 import { SpokenText } from "@site/components/SpokenText";
 import { Typed } from "@site/components/Typed";
 import { VoiceWave } from "@site/components/VoiceWave";
@@ -46,7 +46,7 @@ export function Hero({ messages, downloads, downloadsRef, stars }: {
   downloadsRef: RefObject<HTMLDivElement | null>;
   stars: number | null;
 }) {
-  const { title, name, lead, starNote, biliName, biliNote, scenes } = messages.hero;
+  const { title, name, lead, starNote, biliName, biliNote, qqName, qqNote, scenes } = messages.hero;
   const ref = useRef<HTMLElement>(null);
   const inView = useInView(ref);
   const durations = useMemo(() => scenes.flatMap(sceneDurations), [scenes]);
@@ -81,6 +81,14 @@ export function Hero({ messages, downloads, downloadsRef, stars }: {
             <span className="hero-link-copy">
               <b><span>{biliName}</span></b>
               <small>{biliNote}</small>
+            </span>
+          </a>
+          <a className="hero-link hero-link-qq" href={REPO_LINKS.qqGroup} target="_blank" rel="noreferrer">
+            <span className="hero-link-qr"><QqGroupQr /></span>
+            <span className="hero-link-icon is-qq"><QqIcon className="" /></span>
+            <span className="hero-link-copy">
+              <b><span>{qqName}</span></b>
+              <small>{qqNote}</small>
             </span>
           </a>
         </div>

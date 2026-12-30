@@ -1,6 +1,6 @@
 import { Blocks } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AppleIcon, BilibiliIcon, StarIcon, WindowsIcon } from "./components/Icons";
+import { AppleIcon, BilibiliIcon, QqIcon, StarIcon, WindowsIcon } from "./components/Icons";
 import { ScrollThumb } from "./components/ScrollThumb";
 import { PluginSkillModal } from "./components/PluginSkillModal";
 import { TopBar } from "./components/TopBar";
@@ -192,6 +192,7 @@ export default function App() {
           <div className="thanks">
             <a href={REPO_LINKS.github} target="_blank" rel="noreferrer"><StarIcon className="h-4 w-4" />{messages.download.star}</a>
             <a href={REPO_LINKS.bilibili} target="_blank" rel="noreferrer"><BilibiliIcon />{messages.download.follow}</a>
+            <a href={REPO_LINKS.qqGroup} target="_blank" rel="noreferrer"><QqIcon />{messages.download.qqGroup}</a>
           </div>
           <div className="end-wave">{endInView && <VoiceWave speaking />}</div>
           <footer>

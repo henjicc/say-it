@@ -212,6 +212,17 @@ html[lang="en"] .hero h1 { font-size: min(7.4vw, 15vh, 124px); letter-spacing: -
 }
 .hero-link-icon svg { width: 25px; height: 25px; }
 .hero-link-icon.is-bili svg { width: 24px; height: 24px; }
+.hero-link-icon.is-qq { display: none; }
+.hero-link-qr {
+  display: grid; place-items: center; flex: none;
+  width: 58px; height: 58px; padding: 4px;
+  border: 1px solid var(--si-line-strong); border-radius: 6px;
+  background: #ffffff; color: #0f172a;
+  transition: border-color 180ms var(--ease-out), background-color 180ms var(--ease-out);
+}
+html[data-tone="dark"] .hero-link-qr { background: #f4f4f5; color: #111214; }
+.hero-link-qr svg { display: block; width: 100%; height: 100%; }
+.hero-link-qq { gap: 12px; }
 .hero-link-copy { display: flex; flex-direction: column; gap: 3px; line-height: 1.25; }
 .hero-link-copy b {
   display: inline-flex; align-items: center; gap: 9px;
@@ -232,12 +243,13 @@ html[lang="en"] .hero h1 { font-size: min(7.4vw, 15vh, 124px); letter-spacing: -
 }
 .hero-link:hover .hero-link-icon, .hero-link:hover .hero-link-copy b { color: var(--si-fg-hover); }
 .hero-link:hover .hero-link-icon.is-bili { color: #fb7299; }
+.hero-link:hover .hero-link-qr { border-color: var(--si-accent); background: #ffffff; }
 .hero-link:hover .hero-link-copy b em { transform: scale(1.06); }
 .hero-link:hover .hero-link-copy b em.is-star { color: var(--si-star-hover); }
 .hero-link:hover .hero-link-copy small { color: var(--si-fg); text-decoration: underline; text-underline-offset: 4px; }
 .wave { color: var(--si-wave); --wave-on: var(--si-accent); pointer-events: none; }
 .hero-get .wave { flex: 1; min-width: 0; height: 100%; }
-@media (max-width: 1120px) and (min-width: 821px) {
+@media (max-width: 1260px) and (min-width: 821px) {
   .hero-get { flex-wrap: wrap; row-gap: 10px; height: auto; padding-right: var(--edge); }
   .hero-social { margin-left: 0; }
   .hero-get .wave { flex: 1 0 120px; height: 60px; }
@@ -514,6 +526,8 @@ footer a:hover { color: #fff; }
   .hero-get .btn-solid { flex: 1.5; }
   .hero-social { margin: 2px 0 0; gap: 8px 20px; }
   .hero-link { height: auto; padding: 6px 2px; gap: 8px; }
+  .hero-link-qr { display: none; }
+  .hero-link-icon.is-qq { display: grid; }
   .hero-link-icon svg, .hero-link-icon.is-bili svg { width: 19px; height: 19px; }
   .hero-link-copy { flex-direction: row; align-items: center; gap: 6px; }
   .hero-link-copy b { gap: 6px; font-size: 14px; }

@@ -43,6 +43,8 @@ export interface SiteMessages {
     starNote: string;
     biliName: string;
     biliNote: string;
+    qqName: string;
+    qqNote: string;
     scenes: readonly HeroScene[];
   };
   orb: { title: string; say: string; placeholder: string; chats: readonly { from: string; reply: string }[] };
@@ -96,6 +98,7 @@ export interface SiteMessages {
     meta: string;
     star: string;
     follow: string;
+    qqGroup: string;
     githubWin: string;
     githubMac: string;
     changelog: string;
@@ -130,6 +133,8 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       starNote: "去 GitHub 点个 Star 支持一下",
       biliName: "哔哩哔哩",
       biliNote: "求关注！求关注！",
+      qqName: "QQ 交流群",
+      qqNote: "扫码或点击加群",
       scenes: [
         {
           id: "type", name: "语音输入", word: "打字",
@@ -250,6 +255,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       meta: "免费开源 · Windows 10 / 11 · Apple 芯片 Mac",
       star: "点个 Star 支持一下",
       follow: "在 B 站关注我",
+      qqGroup: "加入 QQ 交流群",
       githubWin: "Windows 备用下载",
       githubMac: "macOS 备用下载",
       changelog: "更新日志",
@@ -272,6 +278,8 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       starNote: "Star on GitHub to support us",
       biliName: "Bilibili",
       biliNote: "Follow on Bilibili!",
+      qqName: "QQ Group",
+      qqNote: "Scan or click to join",
       scenes: [
         {
           id: "type", name: "Voice typing", word: "type",
@@ -392,6 +400,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       meta: "Free and open source · Windows 10 / 11 · Apple silicon Mac",
       star: "Star on GitHub",
       follow: "Follow on Bilibili",
+      qqGroup: "Join QQ Group",
       githubWin: "Windows via GitHub",
       githubMac: "macOS via GitHub",
       changelog: "Changelog",
