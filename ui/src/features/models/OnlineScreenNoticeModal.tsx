@@ -69,6 +69,9 @@ export function isVisionCapableLlm(profile: ProviderProfile, model: string): boo
     || lowerModel.includes("qwen4-35b-a3b")
     || lowerModel.includes("minimax-m4")
     || lowerModel.includes("minimax-m3.1-flash")
+    // V4.1 Flash 在各供应商均支持图片，V4 Flash 与 V4 Pro 只支持文字，不能按 flash 匹配。
+    || lowerModel.includes("deepseek-v4.1-flash")
+    || lowerModel.includes("deepseek-v4-1-flash")
     || lowerModel.includes("omni")
     || lowerModel.includes("vl")
   );
