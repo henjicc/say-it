@@ -595,11 +595,8 @@ pub struct UpdaterPrefs {
 impl Default for UpdaterPrefs {
     fn default() -> Self {
         Self {
-            channel: if env!("CARGO_PKG_VERSION").contains('-') {
-                "auto".into()
-            } else {
-                "stable".into()
-            },
+            // 未经用户手动指定时保持 "auto"，读回后按安装包版本是否预发布动态决定有效通道。
+            channel: "auto".into(),
             auto_check: true,
             ignored_app_version: String::new(),
             dismissed_update_signature: String::new(),

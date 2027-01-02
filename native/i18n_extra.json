@@ -6334,5 +6334,9 @@
   "需云端模型": [
     "需雲端模型",
     "Cloud model required"
+  ],
+  "自定义提示音文件不能超过 20 MB": [
+    "自訂提示音檔案不能超過 20 MB",
+    "Custom cue sound file cannot exceed 20 MB"
   ]
 }

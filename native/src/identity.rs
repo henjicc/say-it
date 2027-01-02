@@ -23,6 +23,10 @@ pub const DISPLAY_VERSION: &str = if IS_BETA {
     env!("CARGO_PKG_VERSION")
 };
 
+pub fn is_prerelease_version(version: &str) -> bool {
+    version.contains('-')
+}
+
 pub const APP_TITLE: &str = if IS_BETA {
     "说吧！测试版"
 } else {
@@ -288,6 +292,9 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             assert_eq!(AUTOSTART_APP_NAME, "SayIt");
         }
+        assert!(is_prerelease_version("3.0.0-beta.1"));
+        assert!(is_prerelease_version("2.3.0-rc.1"));
+        assert!(!is_prerelease_version("2.3.0"));
     }
 
     #[cfg(any(windows, target_os = "macos"))]

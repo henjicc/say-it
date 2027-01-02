@@ -3097,11 +3097,10 @@ pub fn export_diagnostic_bundle_dialog(
         crate::identity::UPDATER_DEFAULT_CHANNEL.to_owned()
     } else {
         s.prefs.with_untracked(|p| {
-            let ch = p.updater.channel.trim();
-            if ch.is_empty() {
-                crate::identity::UPDATER_DEFAULT_CHANNEL.to_owned()
+            if is_effective_beta_channel(&p.updater.channel, app_version()) {
+                "beta".to_owned()
             } else {
-                ch.to_owned()
+                "stable".to_owned()
             }
         })
     };
@@ -3219,6 +3218,39 @@ pub(crate) fn cancel_download_in(
     }
 }
 
+fn combine_manual_update_errors(
+    app_err: &str,
+    model_err: &str,
+    plugin_err: &str,
+    timed_out: bool,
+) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for raw in [app_err, model_err, plugin_err] {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !parts.contains(&trimmed) {
+            parts.push(trimmed);
+        }
+    }
+    if timed_out {
+        parts.push("检查更新超时，请稍后重试");
+    }
+    parts.join("；")
+}
+
+fn unignore_version_on_manual_check(
+    updater: &mut crate::application::UpdaterPrefs,
+    found_version: &str,
+) -> bool {
+    let found = found_version.trim();
+    if !found.is_empty() && updater.ignored_app_version == found {
+        updater.ignored_app_version.clear();
+        updater.dismissed_update_signature.clear();
+        true
+    } else {
+        false
+    }
+}
+
 pub fn check_updates_now(s: Studio, manual: bool) {
     if s.preview {
         return;
@@ -3275,16 +3307,8 @@ pub fn check_updates_now(s: Studio, manual: bool) {
                 .flatten()
                 .unwrap_or_default();
             let plugin_err = s.plugins.catalog_error.try_get().unwrap_or_default();
-            let combined_err = if timed_out {
-                "检查更新超时，请稍后重试".to_owned()
-            } else {
-                match (model_err.trim().is_empty(), plugin_err.trim().is_empty()) {
-                    (true, true) => String::new(),
-                    (false, true) => model_err,
-                    (true, false) => plugin_err,
-                    (false, false) => format!("{model_err}；{plugin_err}"),
-                }
-            };
+            let combined_err =
+                combine_manual_update_errors("", &model_err, &plugin_err, timed_out);
             s.update_check.update(|u| {
                 u.checking = false;
                 if combined_err.is_empty() {
@@ -3321,10 +3345,10 @@ pub fn check_updates_now(s: Studio, manual: bool) {
     let channel = if crate::identity::IS_BETA {
         Some(crate::identity::UPDATER_DEFAULT_CHANNEL.to_owned())
     } else {
-        let ch = s
-            .prefs
-            .with_untracked(|p| p.updater.channel.trim().to_owned());
-        (!ch.is_empty()).then_some(ch)
+        s.prefs.with_untracked(|p| {
+            let ch = p.updater.channel.trim();
+            matches!(ch, "stable" | "beta").then(|| ch.to_owned())
+        })
     };
     let version = app_version().to_owned();
     let my_gen = s.update_gen.with(|g| {
@@ -3348,12 +3372,16 @@ pub fn check_updates_now(s: Studio, manual: bool) {
         if s.update_gen.get() != my_gen {
             return;
         }
+        let mut found_version_for_unignore: Option<String> = None;
+        let mut app_err = String::new();
         s.update_check.update(|u| {
             if u.downloading || u.installing {
                 u.checking = false;
                 return;
             }
-            u.checking = false;
+            if !manual {
+                u.checking = false;
+            }
             match res {
                 Ok(engine::cloud::wire::UpdaterReply::Disabled { .. }) => {
                     u.checked = true;
@@ -3391,9 +3419,11 @@ pub fn check_updates_now(s: Studio, manual: bool) {
                         u.wire_available = None;
                         u.ready_path = None;
                         u.installer_opened = false;
+                        app_err = err.clone();
                         u.error = err;
                         return;
                     }
+                    found_version_for_unignore = Some(available.version.clone());
                     let same_ready = u.ready_path.is_some() && u.ready_path == ready_path;
                     u.checked = true;
                     u.source = Some(source);
@@ -3413,41 +3443,73 @@ pub fn check_updates_now(s: Studio, manual: bool) {
                 }
                 Ok(_) => {
                     if manual {
-                        u.error = "无效的更新检查响应".into();
+                        app_err = "无效的更新检查响应".into();
+                        u.error = app_err.clone();
                     }
                 }
                 Err(err) => {
                     if manual {
+                        app_err = err.clone();
                         u.error = err;
                     }
                 }
             }
         });
-        if manual && !s.exiting.get() && s.update_gen.get() == my_gen {
-            let app_has_update = s.update_check.with_untracked(|u| {
-                u.available.as_ref().is_some_and(|rel| {
-                    s.prefs
-                        .with_untracked(|p| p.updater.ignored_app_version != rel.version)
-                        || u.ready_path.is_some()
-                })
+        if manual
+            && let Some(ver) = found_version_for_unignore.as_deref()
+            && s.prefs
+                .with_untracked(|p| p.updater.ignored_app_version == ver)
+        {
+            s.prefs.update(|p| {
+                unignore_version_on_manual_check(&mut p.updater, ver);
             });
-            if !app_has_update {
-                let mut waited = 0u32;
-                while !s.exiting.get() && s.update_gen.get() == my_gen && waited < 150 {
-                    let loading_models = s.downloads.online_loading.try_get().unwrap_or(false);
-                    let loading_plugins = s.plugins.refreshing();
-                    if !loading_models && !loading_plugins {
-                        break;
-                    }
-                    timer(Duration::from_millis(80)).await;
-                    waited += 1;
+        }
+        if manual && !s.exiting.get() && s.update_gen.get() == my_gen {
+            let mut waited = 0u32;
+            let mut timed_out = false;
+            while !s.exiting.get() && s.update_gen.get() == my_gen {
+                let loading_models = s.downloads.online_loading.try_get().unwrap_or(false);
+                let loading_plugins = s.plugins.refreshing();
+                if !loading_models && !loading_plugins {
+                    break;
                 }
+                if waited >= 150 {
+                    timed_out = true;
+                    break;
+                }
+                timer(Duration::from_millis(80)).await;
+                waited += 1;
             }
             if !s.exiting.get() && s.update_gen.get() == my_gen {
+                let model_err = s
+                    .downloads
+                    .online_error
+                    .try_get()
+                    .flatten()
+                    .unwrap_or_default();
+                let plugin_err = s.plugins.catalog_error.try_get().unwrap_or_default();
+                let combined_err =
+                    combine_manual_update_errors(&app_err, &model_err, &plugin_err, timed_out);
                 let installed = s.installed.get_untracked();
                 let extra_count = s.prefs.with_untracked(|p| {
                     s.downloads.visible_update_count_untracked(p, installed)
                         + s.plugins.update_count_untracked(p)
+                });
+                let app_has_update = s.update_check.with_untracked(|u| {
+                    u.available.as_ref().is_some_and(|rel| {
+                        s.prefs
+                            .with_untracked(|p| p.updater.ignored_app_version != rel.version)
+                            || u.ready_path.is_some()
+                    })
+                });
+                s.update_check.update(|u| {
+                    u.checking = false;
+                    if !u.downloading && !u.installing {
+                        u.error = combined_err.clone();
+                        if !combined_err.is_empty() && !app_has_update && extra_count == 0 {
+                            u.checked = false;
+                        }
+                    }
                 });
                 if (app_has_update || extra_count > 0)
                     && !s.prefs.with_untracked(|p| p.needs_setup)
@@ -3470,6 +3532,15 @@ fn start_update_download(s: Studio) {
         });
         return;
     }
+    if s.migrating_data_root.get_untracked()
+        || s.resetting.get_untracked()
+        || is_data_root_op_active()
+    {
+        s.update_check.update(|u| {
+            u.error = "数据目录正在迁移或重置中，请稍后重试".into();
+        });
+        return;
+    }
     let Some(wire) = s.update_check.with_untracked(|u| {
         (!u.downloading && !u.installing)
             .then(|| u.wire_available.clone())
@@ -3481,13 +3552,10 @@ fn start_update_download(s: Studio) {
         s.update_check.update(|u| u.error = err);
         return;
     }
-    let dir = match updates_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            s.update_check.update(|u| u.error = e);
-            return;
-        }
-    };
+    if let Err(e) = updates_dir() {
+        s.update_check.update(|u| u.error = e);
+        return;
+    }
     let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
     if let Ok(mut guard) = s.update_cancel.get().lock() {
         if let Some(prev) = guard.replace(cancel.clone()) {
@@ -3506,6 +3574,8 @@ fn start_update_download(s: Studio) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel_run = cancel.clone();
         let work = nsh_core::element::blocking(move || {
+            let _write_guard = try_enter_data_write()?;
+            let dir = updates_dir()?;
             engine::cloud::updater_download(wire, dir, &cancel_run, |downloaded, total| {
                 let _ = tx.send((downloaded, total));
             })
@@ -4593,8 +4663,27 @@ pub fn mcp_section(s: Studio) -> View {
 
 fn is_effective_beta_channel(channel: &str, version: &str) -> bool {
     let ch = channel.trim();
-    let is_prerelease = version.contains('-');
+    let is_prerelease = crate::identity::is_prerelease_version(version);
     ch == "beta" || ((ch == "auto" || ch.is_empty()) && is_prerelease)
+}
+
+fn apply_channel_change(
+    updater: &mut crate::application::UpdaterPrefs,
+    current_version: &str,
+    target_beta: bool,
+) -> bool {
+    let next = if target_beta { "beta" } else { "stable" };
+    let was_beta = is_effective_beta_channel(&updater.channel, current_version);
+    if was_beta == target_beta {
+        if updater.channel != next {
+            updater.channel = next.into();
+        }
+        return false;
+    }
+    updater.channel = next.into();
+    updater.ignored_app_version.clear();
+    updater.dismissed_update_signature.clear();
+    true
 }
 
 pub fn update_section(s: Studio) -> View {
@@ -4640,7 +4729,7 @@ pub fn update_section(s: Studio) -> View {
                         .items_center()
                         .gap(px(8.))
                         .child(line(format!("v{version}"), 13., t.muted))
-                        .when(crate::identity::IS_BETA, |v| {
+                        .when(crate::identity::is_prerelease_version(version), |v| {
                             v.child(
                                 view()
                                     .rounded(px(4.))
@@ -4784,24 +4873,30 @@ pub fn update_section(s: Studio) -> View {
                         }
                     },
                     move |i| {
-                        if !UPDATER_INSTALL_SUPPORTED {
+                        if !UPDATER_INSTALL_SUPPORTED
+                            || s.update_check
+                                .with_untracked(|u| u.checking || u.downloading || u.installing)
+                        {
                             return;
                         }
-                        let next = if i == 1 { "beta" } else { "stable" };
-                        if s.prefs.with_untracked(|p| p.updater.channel == next) {
-                            return;
-                        }
+                        let target_beta = i == 1;
+                        let mut switched = false;
                         s.prefs.update(|p| {
-                            p.updater.channel = next.into();
+                            switched = apply_channel_change(&mut p.updater, version, target_beta);
                         });
+                        if !switched {
+                            return;
+                        }
                         s.update_gen.with(|g| *g = g.wrapping_add(1));
                         s.update_check.set(UpdateSnapshot::default());
+                        check_updates_now(s, false);
                     },
                 )
                 .w(px(140.))
                 .disabled(move || {
                     !UPDATER_INSTALL_SUPPORTED
-                        || s.update_check.with(|u| u.checking || u.downloading)
+                        || s.update_check
+                            .with(|u| u.checking || u.downloading || u.installing)
                 }),
             )
             .tooltip(tip(if UPDATER_INSTALL_SUPPORTED {
@@ -8056,6 +8151,62 @@ mod tests {
         assert!(!is_effective_beta_channel("auto", "2.3.0"));
         assert!(is_effective_beta_channel("", "2.3.0-rc.1"));
         assert!(!is_effective_beta_channel("", "2.3.0"));
+    }
+
+    #[test]
+    fn updater_channel_switch_manual_unignore_catalog_errors_and_download_guard() {
+        let _serial = test_data_root_lock();
+        let mut prefs = crate::application::UpdaterPrefs::default();
+        assert_eq!(prefs.channel, "auto");
+        prefs.ignored_app_version = "2.4.0".into();
+        prefs.dismissed_update_signature = "app:2.4.0".into();
+
+        // auto 默认态下在正式版点击已高亮的「正式版」不应误清忽略或触发重检
+        assert!(!apply_channel_change(&mut prefs, "2.3.0", false));
+        assert_eq!(prefs.channel, "stable");
+        assert_eq!(prefs.ignored_app_version, "2.4.0");
+        assert_eq!(prefs.dismissed_update_signature, "app:2.4.0");
+
+        // 真正切换到测试版：清空旧通道忽略与已阅签名，返回 true 触发重检
+        assert!(apply_channel_change(&mut prefs, "2.3.0", true));
+        assert_eq!(prefs.channel, "beta");
+        assert!(prefs.ignored_app_version.is_empty());
+        assert!(prefs.dismissed_update_signature.is_empty());
+
+        // 忽略某版本后，手动检查发现该版本时解除忽略使其重新可见
+        prefs.ignored_app_version = "2.4.0-beta.1".into();
+        prefs.dismissed_update_signature = "app:2.4.0-beta.1".into();
+        assert!(!unignore_version_on_manual_check(&mut prefs, "2.4.0-beta.2"));
+        assert_eq!(prefs.ignored_app_version, "2.4.0-beta.1");
+        assert!(unignore_version_on_manual_check(&mut prefs, "2.4.0-beta.1"));
+        assert!(prefs.ignored_app_version.is_empty());
+        assert!(prefs.dismissed_update_signature.is_empty());
+
+        // 手动检查汇总主程序/模型/插件目录错误
+        assert_eq!(
+            combine_manual_update_errors("", "模型目录拉取失败", "插件目录超时", false),
+            "模型目录拉取失败；插件目录超时"
+        );
+        assert_eq!(
+            combine_manual_update_errors("网络错误", "", "", true),
+            "网络错误；检查更新超时，请稍后重试"
+        );
+        assert_eq!(
+            combine_manual_update_errors("", "模型目录拉取失败", "", true),
+            "模型目录拉取失败；检查更新超时，请稍后重试"
+        );
+        assert_eq!(combine_manual_update_errors("", "", "", false), "");
+
+        // 下载更新与迁移/重置数据互斥（复用现有 DATA_ROOT_GATE 写入守卫）
+        {
+            let _lock = MigrateLock::acquire_with_timeout(Duration::from_millis(50))
+                .expect("acquire migrate lock");
+            let err = try_enter_data_write()
+                .err()
+                .expect("迁移锁持有期间应阻止写入");
+            assert!(err.contains("迁移或重置"));
+        }
+        assert!(try_enter_data_write().is_ok());
     }
 
     #[test]

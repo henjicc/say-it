@@ -73,11 +73,12 @@ fn samples(dir: Option<&Path>, id: &str, slot: usize) -> Result<(Vec<f32>, u32),
         use std::io::Read;
         let path = dir.ok_or("无法打开提示音目录")?.join(FILES[slot]);
         let mut data = Vec::new();
+        let limit = crate::engine::MAX_CUE_INPUT_BYTES as usize;
         std::fs::File::open(path)
-            .and_then(|f| f.take(2 * 1024 * 1024 + 1).read_to_end(&mut data))
+            .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut data))
             .map_err(|e| format!("无法读取自定义提示音：{e}"))?;
-        if data.len() > 2 * 1024 * 1024 {
-            return Err("自定义提示音文件不能超过 2 MB".into());
+        if data.len() > limit {
+            return Err("自定义提示音文件不能超过 20 MB".into());
         }
         file = data;
         &file[..]

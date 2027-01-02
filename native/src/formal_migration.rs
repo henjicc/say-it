@@ -22,8 +22,25 @@ const UPGRADE_NOTICE_KEY: &str = "native_upgrade_notice_pending_v1";
 /// 并将此前旧配置中的 0（关闭）与 60_000 ms 一并归一化为 10 分钟。
 const MIC_KEEP_ALIVE_SCHEMA_VERSION: u64 = 11;
 
-static PENDING_UPGRADE_NOTICE_ON_COMMIT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static PENDING_MIGRATION_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(crate) struct ImportedMigration {
+    pub(crate) prefs: Preferences,
+    pub(crate) storage_items: Vec<(String, String)>,
+}
+
+pub(crate) fn take_migration_notice() -> Option<String> {
+    PENDING_MIGRATION_NOTICE
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
+fn set_migration_notice(notice: Option<String>) {
+    if let Ok(mut slot) = PENDING_MIGRATION_NOTICE.lock() {
+        *slot = notice;
+    }
+}
 
 fn should_arm_upgrade_notice(
     is_beta: bool,
@@ -65,6 +82,8 @@ struct PendingPluginRoutes {
     ocr: Option<(Option<String>, String)>,
     ocr_legacy_approved: Vec<String>,
     extra_local_asr: std::collections::BTreeMap<Recognition, String>,
+    profile_asr: std::collections::BTreeMap<String, (Option<String>, String)>,
+    profile_llm: std::collections::BTreeMap<String, (String, String)>,
     grant_online_context: bool,
 }
 
@@ -78,6 +97,8 @@ impl PendingPluginRoutes {
             && self.ocr.is_none()
             && self.ocr_legacy_approved.is_empty()
             && self.extra_local_asr.is_empty()
+            && self.profile_asr.is_empty()
+            && self.profile_llm.is_empty()
             && !self.grant_online_context
     }
 }
@@ -85,8 +106,8 @@ impl PendingPluginRoutes {
 pub(crate) fn import_once(
     current: Option<&Preferences>,
     fresh: &Preferences,
-) -> Result<Option<Preferences>, String> {
-    PENDING_UPGRADE_NOTICE_ON_COMMIT.store(false, std::sync::atomic::Ordering::Release);
+) -> Result<Option<ImportedMigration>, String> {
+    set_migration_notice(None);
     if crate::settings::storage_get_item(MARKER)?.is_some() {
         return Ok(None);
     }
@@ -111,7 +132,10 @@ pub(crate) fn import_once(
         {
             let mut repaired = existing.clone();
             repaired.paste = true;
-            return Ok(Some(repaired));
+            return Ok(Some(ImportedMigration {
+                prefs: repaired,
+                storage_items: marker_entries("v20"),
+            }));
         }
         mark_all_markers("no-formal-state")?;
         return Ok(None);
@@ -183,7 +207,7 @@ pub(crate) fn import_once(
     }
     let mut imported: Preferences =
         serde_json::from_value(target).map_err(|e| format!("正式版偏好迁移失败：{e}"))?;
-    if import_llm || import_v19 || import_v20 {
+    if is_first_webview_to_native {
         copy_default_llm(&mut imported, &state);
     }
     if import_triggers_v14 {
@@ -229,6 +253,7 @@ pub(crate) fn import_once(
             let _ = migrate_disabled_formal_plugins(target_dir, &state);
         }
     }
+    let mut pending_plugin_routes_encoded: Option<String> = None;
     if import_v20 {
         imported.sync_provider_services_preserving_unscanned();
         if let Some(dir) = crate::services::directory()
@@ -243,7 +268,7 @@ pub(crate) fn import_once(
         if !pending.is_empty()
             && let Ok(encoded) = serde_json::to_string(&pending)
         {
-            let _ = crate::settings::storage_set_item(PENDING_PLUGIN_ROUTES_KEY, &encoded);
+            pending_plugin_routes_encoded = Some(encoded);
         }
         if imported.expression.trim().is_empty()
             && let Some(formal_root) = state.get("_formal_root_dir").and_then(Value::as_str)
@@ -255,12 +280,28 @@ pub(crate) fn import_once(
         if let Some(target_dir) = active_dir.as_deref()
             && let Some(formal_root) = state.get("_formal_root_dir").and_then(Value::as_str)
         {
-            let _ = migrate_custom_cue_audio(Path::new(formal_root), target_dir);
+            let report = migrate_custom_cue_audio(
+                Path::new(formal_root),
+                target_dir,
+                &mut imported.cues.tones,
+            );
+            if let Some(notice) = report.user_notice() {
+                set_migration_notice(Some(notice));
+            }
         }
     }
     if imported == current {
-        mark_all_markers("no-compatible-settings")?;
+        let mut items = marker_entries("no-compatible-settings");
+        if let Some(encoded) = pending_plugin_routes_encoded {
+            items.push((PENDING_PLUGIN_ROUTES_KEY.into(), encoded));
+        }
+        crate::settings::storage_set_items_atomic(&items)
+            .map_err(|e| format!("迁移标记写入失败：{e}"))?;
         return Ok(None);
+    }
+    let mut storage_items = marker_entries("v20");
+    if let Some(encoded) = pending_plugin_routes_encoded {
+        storage_items.push((PENDING_PLUGIN_ROUTES_KEY.into(), encoded));
     }
     if should_arm_upgrade_notice(
         crate::identity::IS_BETA,
@@ -269,38 +310,35 @@ pub(crate) fn import_once(
         is_first_webview_to_native,
         imported.needs_setup,
     ) {
-        PENDING_UPGRADE_NOTICE_ON_COMMIT.store(true, std::sync::atomic::Ordering::Release);
+        storage_items.push((UPGRADE_NOTICE_KEY.into(), "1".into()));
     }
-    Ok(Some(imported))
+    Ok(Some(ImportedMigration {
+        prefs: imported,
+        storage_items,
+    }))
+}
+
+fn marker_entries(marker_value: &str) -> Vec<(String, String)> {
+    vec![
+        (BASE_IMPORTED.into(), "v8".into()),
+        (ROUTES_IMPORTED.into(), "v9".into()),
+        (INDICATOR_IMPORTED.into(), "v10".into()),
+        (DEFAULT_LLM_IMPORTED.into(), "v11".into()),
+        (HISTORY_PREFS_IMPORTED.into(), "v13".into()),
+        (TRIGGERS_V14_IMPORTED.into(), "v14".into()),
+        (INJECT_METHOD_V15_IMPORTED.into(), "v15".into()),
+        (CONTEXT_BLOCKED_V16_IMPORTED.into(), "v16".into()),
+        (PROFILES_RULES_V17_IMPORTED.into(), "v17".into()),
+        (PRIVACY_POLISH_V18_IMPORTED.into(), "v18".into()),
+        (FORMAL_V19_BACKFILL.into(), "v19".into()),
+        (FORMAL_V20_BACKFILL.into(), "v20".into()),
+        (MARKER.into(), marker_value.into()),
+    ]
 }
 
 fn mark_all_markers(marker_value: &str) -> Result<(), String> {
-    for (key, val) in [
-        (BASE_IMPORTED, "v8"),
-        (ROUTES_IMPORTED, "v9"),
-        (INDICATOR_IMPORTED, "v10"),
-        (DEFAULT_LLM_IMPORTED, "v11"),
-        (HISTORY_PREFS_IMPORTED, "v13"),
-        (TRIGGERS_V14_IMPORTED, "v14"),
-        (INJECT_METHOD_V15_IMPORTED, "v15"),
-        (CONTEXT_BLOCKED_V16_IMPORTED, "v16"),
-        (PROFILES_RULES_V17_IMPORTED, "v17"),
-        (PRIVACY_POLISH_V18_IMPORTED, "v18"),
-        (FORMAL_V19_BACKFILL, "v19"),
-        (FORMAL_V20_BACKFILL, "v20"),
-    ] {
-        let _ = crate::settings::storage_set_item(key, val);
-    }
-    crate::settings::storage_set_item(MARKER, marker_value)
+    crate::settings::storage_set_items_atomic(&marker_entries(marker_value))
         .map_err(|e| format!("迁移标记写入失败：{e}"))
-}
-
-pub(crate) fn mark_imported() -> Result<(), String> {
-    mark_all_markers("v20")?;
-    if PENDING_UPGRADE_NOTICE_ON_COMMIT.swap(false, std::sync::atomic::Ordering::AcqRel) {
-        let _ = crate::settings::storage_set_item(UPGRADE_NOTICE_KEY, "1");
-    }
-    Ok(())
 }
 
 /// 在首次 `Packages::Scan` 填充 `p.extensions` 后调用，把迁移阶段暂存的插件 LLM/ASR/OCR
@@ -497,6 +535,61 @@ fn apply_pending_plugin_routes_inner(
         }) {
             p.select_extra_local_asr(usage, pack.manifest.id.clone());
             pending.extra_local_asr.remove(&usage);
+            changed = true;
+        }
+    }
+
+    let profile_asr_ids: Vec<String> = pending.profile_asr.keys().cloned().collect();
+    for prof_id in profile_asr_ids {
+        let Some((opt_pid, model)) = pending.profile_asr.get(&prof_id).cloned() else {
+            continue;
+        };
+        let Some(prof) = p.profiles.iter_mut().find(|item| item.id == prof_id) else {
+            pending.profile_asr.remove(&prof_id);
+            continue;
+        };
+        if p.execution == ExecutionMode::Local || prof.asr_model.is_some() {
+            pending.profile_asr.remove(&prof_id);
+        } else if let Some(ext) = p.extensions.iter().find(|ext| {
+            opt_pid.as_deref().is_none_or(|id| ext.id == id)
+                && ext.models.iter().any(|m| {
+                    matches!(m.category.as_str(), "file" | "realtime")
+                        && m.id == model
+                        && (m.scenes.is_empty()
+                            || crate::engine::cloud::scene_matches(&m.scenes, Recognition::Dictation))
+                })
+        }) {
+            prof.asr_model = Some(format!("plugin:{}:{}:{}", ext.id, ext.digest, model));
+            pending.profile_asr.remove(&prof_id);
+            changed = true;
+        } else if p.execution != ExecutionMode::Cloud
+            && let Some(pack) = extra_packs.iter().find(|pack| {
+                pack.kind() == crate::packs::ExtraPackKind::Asr
+                    && (pack.manifest.id == model
+                        || pack.manifest.models.iter().any(|m| m.id == model))
+                    && pack.supports_scene(Recognition::Dictation)
+            })
+        {
+            prof.asr_model = Some(pack.manifest.id.clone());
+            pending.profile_asr.remove(&prof_id);
+            changed = true;
+        }
+    }
+
+    let profile_llm_ids: Vec<String> = pending.profile_llm.keys().cloned().collect();
+    for prof_id in profile_llm_ids {
+        let Some((pid, model)) = pending.profile_llm.get(&prof_id).cloned() else {
+            continue;
+        };
+        let Some(prof_idx) = p.profiles.iter().position(|item| item.id == prof_id) else {
+            pending.profile_llm.remove(&prof_id);
+            continue;
+        };
+        if p.execution == ExecutionMode::Local || p.profiles[prof_idx].llm_route.is_some() {
+            pending.profile_llm.remove(&prof_id);
+        } else if let Some(route) = find_plugin_llm_route(p, &pid, &model) {
+            p.profiles[prof_idx].llm_route = Some(route);
+            pending.profile_llm.remove(&prof_id);
             changed = true;
         }
     }
@@ -1228,7 +1321,7 @@ fn apply_mapping_for_active_dir(
         dict,
         &["smartProcessingEnabled"],
     );
-    copy_local_polish(target, current, fresh, dict);
+    copy_local_polish(target, current, fresh, state, dict);
     copy_input_preferences(target, current, fresh, state, dict);
     copy_u32(
         target,
@@ -2303,10 +2396,35 @@ fn copy_v19_providers(target: &mut Value, current: &Value, fresh: &Value, state:
     }
 }
 
+fn copy_obs_overlay_port(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
+    let Some(obs) = state.get("obs_overlay").and_then(Value::as_object) else {
+        return;
+    };
+    const LEGACY_DEFAULT_OBS_OVERLAY_PORT: u16 = 57321;
+    let parsed_port = obs.get("port").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
+    if let Some(overlay_port) = parsed_port
+        .filter(|&p| (1024..=65535).contains(&p))
+        .map(|p| p as u16)
+        .filter(|&p| p != LEGACY_DEFAULT_OBS_OVERLAY_PORT && p != crate::broadcast::PORT)
+    {
+        set_if_default(
+            target,
+            current,
+            fresh,
+            &["broadcast", "overlay_port"],
+            Value::from(overlay_port),
+        );
+    }
+}
+
 fn copy_v19_obs_overlay(target: &mut Value, current: &Value, fresh: &Value, state: &Value) {
     let Some(obs) = state.get("obs_overlay").and_then(Value::as_object) else {
         return;
     };
+    copy_obs_overlay_port(target, current, fresh, state);
     if let Some(host) = obs
         .get("obsHost")
         .or_else(|| obs.get("host"))
@@ -2497,8 +2615,26 @@ fn copy_v19_transcription(target: &mut Value, current: &Value, fresh: &Value, st
                 .map(str::trim)
                 .unwrap_or("");
             let route_key = crate::engine::Task::Optimize.usage();
-            if pid == "default" {
-                if has_effective_cloud_default_llm(state) {
+            if let Some(local) = resolve_builtin_local_polish(state, pid, model) {
+                set_if_default(
+                    target,
+                    current,
+                    fresh,
+                    &["assistant_models", route_key],
+                    serde_json::to_value(local).expect("本地整理模型可序列化"),
+                );
+            } else if pid == "default" {
+                if let Some(pack_id) = resolve_extra_local_polish_pack_id(state, pid, model) {
+                    if !state_is_cloud_execution_mode(state) {
+                        set_map_entry_if_absent(
+                            target,
+                            current,
+                            "extra_local_polish",
+                            route_key,
+                            Value::String(pack_id),
+                        );
+                    }
+                } else if has_effective_cloud_default_llm(state) {
                     set_map_entry_if_absent(
                         target,
                         current,
@@ -2507,17 +2643,20 @@ fn copy_v19_transcription(target: &mut Value, current: &Value, fresh: &Value, st
                         Value::String(crate::services::FOLLOW.into()),
                     );
                 }
-            } else if let Some(local) = crate::application::Polish::from_key(pid)
-                .or_else(|| crate::application::Polish::from_key(model))
+            } else if let Some(pack_id) = resolve_extra_local_polish_pack_id(state, pid, model) {
+                if !state_is_cloud_execution_mode(state) {
+                    set_map_entry_if_absent(
+                        target,
+                        current,
+                        "extra_local_polish",
+                        route_key,
+                        Value::String(pack_id),
+                    );
+                }
+            } else if !is_model_pack_or_builtin_provider(state, pid)
+                && resolve_plugin_id_for_provider(state, pid).is_none()
+                && !model.is_empty()
             {
-                set_if_default(
-                    target,
-                    current,
-                    fresh,
-                    &["assistant_models", route_key],
-                    serde_json::to_value(local).expect("本地整理模型可序列化"),
-                );
-            } else if resolve_plugin_id_for_provider(state, pid).is_none() && !model.is_empty() {
                 set_map_entry_if_absent(
                     target,
                     current,
@@ -2605,8 +2744,26 @@ fn copy_v19_ocr_and_misc(target: &mut Value, current: &Value, fresh: &Value, sta
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if pid == "default" {
-                if has_effective_cloud_default_llm(state) {
+            if let Some(local) = resolve_builtin_local_polish(state, pid, model) {
+                set_if_default(
+                    target,
+                    current,
+                    fresh,
+                    &["local_polish"],
+                    serde_json::to_value(local).expect("本地整理模型可序列化"),
+                );
+            } else if pid == "default" {
+                if let Some(pack_id) = resolve_extra_local_polish_pack_id(state, pid, model) {
+                    if !state_is_cloud_execution_mode(state) {
+                        set_map_entry_if_absent(
+                            target,
+                            current,
+                            "extra_local_polish",
+                            crate::services::DICTATION_POLISH,
+                            Value::String(pack_id),
+                        );
+                    }
+                } else if has_effective_cloud_default_llm(state) {
                     set_map_entry_if_absent(
                         target,
                         current,
@@ -2615,8 +2772,17 @@ fn copy_v19_ocr_and_misc(target: &mut Value, current: &Value, fresh: &Value, sta
                         Value::String(crate::services::FOLLOW.into()),
                     );
                 }
-            } else if crate::application::Polish::from_key(pid).is_none()
-                && crate::application::Polish::from_key(model).is_none()
+            } else if let Some(pack_id) = resolve_extra_local_polish_pack_id(state, pid, model) {
+                if !state_is_cloud_execution_mode(state) {
+                    set_map_entry_if_absent(
+                        target,
+                        current,
+                        "extra_local_polish",
+                        crate::services::DICTATION_POLISH,
+                        Value::String(pack_id),
+                    );
+                }
+            } else if !is_model_pack_or_builtin_provider(state, pid)
                 && resolve_plugin_id_for_provider(state, pid).is_none()
                 && !model.is_empty()
             {
@@ -2674,8 +2840,40 @@ fn copy_v19_ocr_and_misc(target: &mut Value, current: &Value, fresh: &Value, sta
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if pid == "default" {
-                if has_effective_cloud_default_llm(state) {
+            if let Some(local) = resolve_builtin_local_polish(state, pid, model) {
+                set_if_default(
+                    target,
+                    current,
+                    fresh,
+                    &["caption_model"],
+                    serde_json::to_value(local).expect("本地整理模型可序列化"),
+                );
+                set_if_default(
+                    target,
+                    current,
+                    fresh,
+                    &["shared_translation"],
+                    Value::Bool(false),
+                );
+            } else if pid == "default" {
+                if let Some(pack_id) = resolve_extra_local_polish_pack_id(state, pid, model) {
+                    if !state_is_cloud_execution_mode(state) {
+                        set_map_entry_if_absent(
+                            target,
+                            current,
+                            "extra_local_polish",
+                            "字幕翻译",
+                            Value::String(pack_id),
+                        );
+                        set_if_default(
+                            target,
+                            current,
+                            fresh,
+                            &["shared_translation"],
+                            Value::Bool(false),
+                        );
+                    }
+                } else if has_effective_cloud_default_llm(state) {
                     set_if_default(
                         target,
                         current,
@@ -2691,24 +2889,27 @@ fn copy_v19_ocr_and_misc(target: &mut Value, current: &Value, fresh: &Value, sta
                         Value::Bool(false),
                     );
                 }
-            } else if let Some(local) = crate::application::Polish::from_key(pid)
-                .or_else(|| crate::application::Polish::from_key(model))
+            } else if let Some(pack_id) = resolve_extra_local_polish_pack_id(state, pid, model) {
+                if !state_is_cloud_execution_mode(state) {
+                    set_map_entry_if_absent(
+                        target,
+                        current,
+                        "extra_local_polish",
+                        "字幕翻译",
+                        Value::String(pack_id),
+                    );
+                    set_if_default(
+                        target,
+                        current,
+                        fresh,
+                        &["shared_translation"],
+                        Value::Bool(false),
+                    );
+                }
+            } else if !is_model_pack_or_builtin_provider(state, pid)
+                && resolve_plugin_id_for_provider(state, pid).is_none()
+                && !model.is_empty()
             {
-                set_if_default(
-                    target,
-                    current,
-                    fresh,
-                    &["caption_model"],
-                    serde_json::to_value(local).expect("本地整理模型可序列化"),
-                );
-                set_if_default(
-                    target,
-                    current,
-                    fresh,
-                    &["shared_translation"],
-                    Value::Bool(false),
-                );
-            } else if resolve_plugin_id_for_provider(state, pid).is_none() && !model.is_empty() {
                 set_if_default(
                     target,
                     current,
@@ -3320,12 +3521,22 @@ fn copy_profiles(target: &mut Value, current: &Value, fresh: &Value, state: &Val
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|raw| {
+                .and_then(|raw| {
                     let norm = crate::engine::cloud::registry::current_asr_model_id(raw);
                     if let Some(local) = native_speech_model_key(norm) {
-                        local.to_owned()
+                        Some(local.to_owned())
+                    } else if let Some(pack_id) =
+                        find_installed_extra_asr_pack_id(norm, Recognition::Dictation)
+                            .or_else(|| find_state_extra_pack_asr_id(state, norm))
+                    {
+                        Some(pack_id)
+                    } else if is_supported_online_speech_model(norm, Recognition::Dictation) {
+                        Some(resolve_cloud_asr_model_id(state, norm))
+                    } else if is_digest_bound_plugin_ocr(norm) || norm.starts_with("custom-asr:") {
+                        Some(norm.to_owned())
                     } else {
-                        resolve_cloud_asr_model_id(state, norm)
+                        // 未绑定 digest 的插件 ASR 不写入失效裸字符串，交由 PendingPluginRoutes 延迟补绑。
+                        None
                     }
                 });
             let pid = item
@@ -3340,35 +3551,21 @@ fn copy_profiles(target: &mut Value, current: &Value, fresh: &Value, state: &Val
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let profile_pack_id = (!pid.is_empty()).then(|| {
-                formal_providers(state)
-                    .and_then(|p| p.get("profiles"))
-                    .and_then(Value::as_array)
-                    .and_then(|arr| {
-                        arr.iter()
-                            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(pid))
-                            .and_then(|entry| entry.get("kind").and_then(Value::as_str))
-                            .and_then(|kind| kind.strip_prefix("model-pack:"))
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    })
-            })
-            .flatten();
-            let llm_route = if let Some(local) = crate::application::Polish::from_key(pid)
-                .or_else(|| crate::application::Polish::from_key(model))
+            let llm_route = if pid != "default"
+                && let Some(local) = resolve_builtin_local_polish(state, pid, model)
             {
                 Some(local.key().to_owned())
-            } else if let Some(pack_id) = pid
-                .strip_prefix("model-pack:")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or(profile_pack_id)
+            } else if pid != "default"
+                && let Some(pack_id) = resolve_extra_local_polish_pack_id(state, pid, model)
             {
                 Some(pack_id)
+            } else if is_digest_bound_plugin_ocr(pid) {
+                Some(pid.to_owned())
+            } else if is_digest_bound_plugin_ocr(model) {
+                Some(model.to_owned())
             } else if !pid.is_empty()
                 && pid != "default"
+                && !is_model_pack_or_builtin_provider(state, pid)
                 && resolve_plugin_id_for_provider(state, pid).is_none()
                 && !model.is_empty()
             {
@@ -3663,8 +3860,31 @@ fn copy_assistant_model_routes(
         else {
             continue;
         };
-        if provider == "default" {
-            if has_effective_cloud_default_llm(state) {
+        let model = feature
+            .get("llmModel")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if let Some(local) = resolve_builtin_local_polish(state, provider, model) {
+            set_if_default(
+                target,
+                current,
+                fresh,
+                &["assistant_models", route_key],
+                serde_json::to_value(local).expect("本地整理模型可序列化"),
+            );
+        } else if provider == "default" {
+            if let Some(pack_id) = resolve_extra_local_polish_pack_id(state, provider, model) {
+                if !state_is_cloud_execution_mode(state) {
+                    set_map_entry_if_absent(
+                        target,
+                        current,
+                        "extra_local_polish",
+                        route_key,
+                        Value::String(pack_id),
+                    );
+                }
+            } else if has_effective_cloud_default_llm(state) {
                 set_map_entry_if_absent(
                     target,
                     current,
@@ -3673,24 +3893,20 @@ fn copy_assistant_model_routes(
                     Value::String(crate::services::FOLLOW.into()),
                 );
             }
-            continue;
-        }
-        let model = feature
-            .get("llmModel")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        if let Some(local) = crate::application::Polish::from_key(provider)
-            .or_else(|| crate::application::Polish::from_key(model))
+        } else if let Some(pack_id) = resolve_extra_local_polish_pack_id(state, provider, model) {
+            if !state_is_cloud_execution_mode(state) {
+                set_map_entry_if_absent(
+                    target,
+                    current,
+                    "extra_local_polish",
+                    route_key,
+                    Value::String(pack_id),
+                );
+            }
+        } else if !is_model_pack_or_builtin_provider(state, provider)
+            && resolve_plugin_id_for_provider(state, provider).is_none()
+            && !model.is_empty()
         {
-            set_if_default(
-                target,
-                current,
-                fresh,
-                &["assistant_models", route_key],
-                serde_json::to_value(local).expect("本地整理模型可序列化"),
-            );
-        } else if resolve_plugin_id_for_provider(state, provider).is_none() && !model.is_empty() {
             set_map_entry_if_absent(
                 target,
                 current,
@@ -3808,11 +4024,6 @@ fn default_profile<'a>(state: &'a Value, usage: &str) -> Option<&'a Value> {
 /// - 绝不把自定义实例折叠到内置供应商 ID，也不覆写已有默认路由或纯本地模式。
 fn copy_default_llm(p: &mut Preferences, state: &Value) {
     use crate::services::{self, DEFAULT_MODEL};
-    if p.execution == crate::application::ExecutionMode::Local
-        || p.selection.routes.contains_key(DEFAULT_MODEL)
-    {
-        return;
-    }
     let Some(profile) = default_profile(state, "llm") else {
         return;
     };
@@ -3832,7 +4043,38 @@ fn copy_default_llm(p: &mut Preferences, state: &Value) {
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or_default();
-    if kind.starts_with("model-pack:") || kind.starts_with("builtin-") {
+    if kind.starts_with("model-pack:") {
+        if p.execution != crate::application::ExecutionMode::Cloud
+            && !p.selection.routes.contains_key(crate::services::DICTATION_POLISH)
+            && !p.selection
+                .extra_local_polish
+                .contains_key(crate::services::DICTATION_POLISH)
+        {
+            if let Some(local) = builtin_polish_from_profile(profile) {
+                let smart_pid = state
+                    .pointer("/app_settings/dictationPrefs/smartLlmProviderId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if smart_pid.is_empty() || smart_pid == "default" {
+                    p.selection.local_polish = local;
+                }
+            } else if let Some(pack_id) =
+                resolve_extra_local_polish_pack_id(state, "default", "")
+            {
+                p.selection
+                    .extra_local_polish
+                    .insert(crate::services::DICTATION_POLISH.into(), pack_id);
+            }
+        }
+        return;
+    }
+    if p.execution == crate::application::ExecutionMode::Local
+        || p.selection.routes.contains_key(DEFAULT_MODEL)
+    {
+        return;
+    }
+    if kind.starts_with("builtin-") {
         return;
     }
     let config = &profile["config"];
@@ -4071,12 +4313,22 @@ fn copy_u32(
     }
 }
 
-fn copy_local_polish(target: &mut Value, current: &Value, fresh: &Value, dict: &Value) {
-    let Some(model) = dict
+fn copy_local_polish(
+    target: &mut Value,
+    current: &Value,
+    fresh: &Value,
+    state: &Value,
+    dict: &Value,
+) {
+    let pid = dict
         .get("smartLlmProviderId")
         .and_then(Value::as_str)
-        .and_then(native_polish_model)
-    else {
+        .unwrap_or("");
+    let model = dict
+        .get("smartLlmModel")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(local) = resolve_builtin_local_polish(state, pid, model) else {
         return;
     };
     set_if_default(
@@ -4084,7 +4336,7 @@ fn copy_local_polish(target: &mut Value, current: &Value, fresh: &Value, dict: &
         current,
         fresh,
         &["local_polish"],
-        Value::String(model.into()),
+        serde_json::to_value(local).expect("本地整理模型可序列化"),
     );
 }
 
@@ -5571,6 +5823,217 @@ fn find_installed_extra_asr_pack_id(model: &str, usage: Recognition) -> Option<S
         .map(|pack| pack.manifest.id)
 }
 
+fn state_is_cloud_execution_mode(state: &Value) -> bool {
+    state
+        .pointer("/app_settings/executionModePrefs/mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some("cloud")
+}
+
+fn is_builtin_model_pack_id(pack_id: &str) -> bool {
+    let pack_id = pack_id.trim();
+    crate::application::Polish::from_key(pack_id).is_some()
+        || crate::packs::Pack::ALL
+            .into_iter()
+            .any(|p| p.manifest().id == pack_id)
+        || matches!(pack_id, "official.ppocr-mnn" | "official.ppocr-v6-tiny")
+}
+
+fn builtin_polish_from_profile(profile: &Value) -> Option<crate::application::Polish> {
+    let id = profile.get("id").and_then(Value::as_str).unwrap_or("");
+    let kind = profile.get("kind").and_then(Value::as_str).unwrap_or("");
+    crate::application::Polish::from_key(id).or_else(|| {
+        kind.trim()
+            .strip_prefix("model-pack:")
+            .and_then(crate::application::Polish::from_key)
+    })
+}
+
+fn profile_has_polish_capability(profile: &Value) -> bool {
+    profile
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| {
+            caps.iter().filter_map(Value::as_str).any(|c| {
+                let c = c.trim();
+                c.eq_ignore_ascii_case("polish") || c.eq_ignore_ascii_case("llm")
+            })
+        })
+}
+
+fn is_model_pack_or_builtin_provider(state: &Value, pid: &str) -> bool {
+    let pid = pid.trim();
+    if pid.is_empty() {
+        return false;
+    }
+    if pid.starts_with("model-pack:")
+        || pid.starts_with("builtin-")
+        || crate::application::Polish::from_key(pid).is_some()
+    {
+        return true;
+    }
+    formal_providers(state)
+        .and_then(|p| p.get("profiles"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|entry| entry.get("id").and_then(Value::as_str).map(str::trim) == Some(pid))
+        })
+        .and_then(|entry| entry.get("kind").and_then(Value::as_str))
+        .map(str::trim)
+        .is_some_and(|kind| kind.starts_with("model-pack:") || kind.starts_with("builtin-"))
+}
+
+fn resolve_builtin_local_polish(
+    state: &Value,
+    pid: &str,
+    model: &str,
+) -> Option<crate::application::Polish> {
+    use crate::application::Polish;
+    let pid = pid.trim();
+    let model = model.trim();
+    if pid == "default" {
+        let profile = default_profile(state, "llm")?;
+        if profile.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        return builtin_polish_from_profile(profile);
+    }
+    if !pid.is_empty() {
+        if let Some(pack_id) = pid.strip_prefix("model-pack:") {
+            return Polish::from_key(pack_id);
+        }
+        if let Some(local) = Polish::from_key(pid) {
+            return Some(local);
+        }
+        if let Some(profile) = formal_providers(state)
+            .and_then(|p| p.get("profiles"))
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find(|entry| {
+                    entry.get("id").and_then(Value::as_str).map(str::trim) == Some(pid)
+                })
+            })
+        {
+            return builtin_polish_from_profile(profile);
+        }
+        return None;
+    }
+    if model.is_empty() {
+        return None;
+    }
+    if let Some(pack_id) = model.strip_prefix("model-pack:") {
+        return Polish::from_key(pack_id);
+    }
+    Polish::from_key(model)
+}
+
+fn validate_extra_local_polish_pack(
+    state: &Value,
+    pack_id: &str,
+    profile: Option<&Value>,
+) -> Option<String> {
+    let pack_id = pack_id.trim();
+    if pack_id.is_empty() || is_builtin_model_pack_id(pack_id) {
+        return None;
+    }
+    let matched_profile = profile.or_else(|| {
+        let target_kind = format!("model-pack:{pack_id}");
+        formal_providers(state)
+            .and_then(|p| p.get("profiles"))
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|entry| {
+                entry.get("kind").and_then(Value::as_str).map(str::trim)
+                    == Some(target_kind.as_str())
+            })
+    });
+    if let Some(entry) = matched_profile {
+        return profile_has_polish_capability(entry).then(|| pack_id.to_owned());
+    }
+    crate::packs::installed_extra_packs()
+        .into_iter()
+        .any(|pack| {
+            pack.manifest.id == pack_id && pack.kind() == crate::packs::ExtraPackKind::Polish
+        })
+        .then(|| pack_id.to_owned())
+}
+
+/// 仅解析第三方且具备整理能力的本地模型包 ID；内置整理/识别/OCR 包与第三方非整理包一律拒绝。
+/// 当 `pid` 为 `"default"` 或明确供应商时按该供应商得出结论后直接返回，仅 `pid` 为空时才看 `model`。
+fn resolve_extra_local_polish_pack_id(state: &Value, pid: &str, model: &str) -> Option<String> {
+    let pid = pid.trim();
+    let model = model.trim();
+    if pid == "default" {
+        let profile = default_profile(state, "llm")?;
+        if profile.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        let pack_id = profile
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(|k| k.trim().strip_prefix("model-pack:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        return validate_extra_local_polish_pack(state, pack_id, Some(profile));
+    }
+    if !pid.is_empty() {
+        if let Some(pack_id) = pid
+            .strip_prefix("model-pack:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return validate_extra_local_polish_pack(state, pack_id, None);
+        }
+        let entry = formal_providers(state)
+            .and_then(|p| p.get("profiles"))
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|entry| entry.get("id").and_then(Value::as_str).map(str::trim) == Some(pid))?;
+        let pack_id = entry
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(|k| k.trim().strip_prefix("model-pack:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        return validate_extra_local_polish_pack(state, pack_id, Some(entry));
+    }
+    if model.is_empty() {
+        return None;
+    }
+    if let Some(pack_id) = model
+        .strip_prefix("model-pack:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return validate_extra_local_polish_pack(state, pack_id, None);
+    }
+    let profiles = formal_providers(state)
+        .and_then(|p| p.get("profiles"))
+        .and_then(Value::as_array)?;
+    for entry in profiles {
+        let Some(pack_id) = entry
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(|k| k.trim().strip_prefix("model-pack:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let entry_id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if pack_id == model || entry_id == model {
+            return validate_extra_local_polish_pack(state, pack_id, Some(entry));
+        }
+    }
+    None
+}
+
 fn find_state_extra_pack_asr_id(state: &Value, raw_model: &str) -> Option<String> {
     let trimmed = raw_model.trim();
     if trimmed.is_empty() {
@@ -6163,14 +6626,35 @@ fn copy_execution_mode_snapshots(target: &mut Value, current: &Value, fresh: &Va
                     .map(str::trim)
                     .filter(|s| !s.is_empty()),
             )
-            && Polish::from_key(pid).is_none()
-            && !pid.starts_with("model-pack:")
+            && resolve_builtin_local_polish(state, pid, model).is_none()
+            && resolve_extra_local_polish_pack_id(state, pid, model).is_none()
+            && !is_model_pack_or_builtin_provider(state, pid)
             && resolve_plugin_id_for_provider(state, pid).is_none()
         {
             choices
                 .routes
                 .insert(DEFAULT_MODEL.into(), format!("provider:{pid}:{model}"));
         }
+        let snap_default_builtin = snap
+            .get("defaultLlmProviderId")
+            .and_then(Value::as_str)
+            .and_then(|pid| {
+                let model = snap
+                    .get("defaultLlmModel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                resolve_builtin_local_polish(state, pid, model)
+            });
+        let snap_default_pack = snap
+            .get("defaultLlmProviderId")
+            .and_then(Value::as_str)
+            .and_then(|pid| {
+                let model = snap
+                    .get("defaultLlmModel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                resolve_extra_local_polish_pack_id(state, pid, model)
+            });
         let snap_has_default = !is_local_mode
             && (choices.routes.contains_key(DEFAULT_MODEL) || has_effective_cloud_default_llm(state));
 
@@ -6185,13 +6669,33 @@ fn copy_execution_mode_snapshots(target: &mut Value, current: &Value, fresh: &Va
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if let Some(local) = Polish::from_key(pid).or_else(|| Polish::from_key(model)) {
-                choices.local_polish = local;
-            } else if pid == "default" {
-                if snap_has_default {
+            if pid == "default" {
+                if let Some(local) = snap_default_builtin
+                    .or_else(|| resolve_builtin_local_polish(state, pid, model))
+                {
+                    choices.local_polish = local;
+                } else if let Some(pack_id) = snap_default_pack
+                    .clone()
+                    .or_else(|| resolve_extra_local_polish_pack_id(state, pid, model))
+                {
+                    if !is_cloud_mode {
+                        choices
+                            .extra_local_polish
+                            .insert(DICTATION_POLISH.into(), pack_id);
+                    }
+                } else if snap_has_default {
                     choices.routes.insert(DICTATION_POLISH.into(), FOLLOW.into());
                 }
+            } else if let Some(local) = resolve_builtin_local_polish(state, pid, model) {
+                choices.local_polish = local;
+            } else if let Some(pack_id) = resolve_extra_local_polish_pack_id(state, pid, model) {
+                if !is_cloud_mode {
+                    choices
+                        .extra_local_polish
+                        .insert(DICTATION_POLISH.into(), pack_id);
+                }
             } else if !is_local_mode
+                && !is_model_pack_or_builtin_provider(state, pid)
                 && resolve_plugin_id_for_provider(state, pid).is_none()
                 && !model.is_empty()
             {
@@ -6222,13 +6726,33 @@ fn copy_execution_mode_snapshots(target: &mut Value, current: &Value, fresh: &Va
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if let Some(local) = Polish::from_key(pid).or_else(|| Polish::from_key(model)) {
-                choices.assistant_models.insert(route_key.into(), local);
-            } else if pid == "default" {
-                if snap_has_default {
+            if pid == "default" {
+                if let Some(local) = snap_default_builtin
+                    .or_else(|| resolve_builtin_local_polish(state, pid, model))
+                {
+                    choices.assistant_models.insert(route_key.into(), local);
+                } else if let Some(pack_id) = snap_default_pack
+                    .clone()
+                    .or_else(|| resolve_extra_local_polish_pack_id(state, pid, model))
+                {
+                    if !is_cloud_mode {
+                        choices
+                            .extra_local_polish
+                            .insert(route_key.into(), pack_id);
+                    }
+                } else if snap_has_default {
                     choices.routes.insert(route_key.into(), FOLLOW.into());
                 }
+            } else if let Some(local) = resolve_builtin_local_polish(state, pid, model) {
+                choices.assistant_models.insert(route_key.into(), local);
+            } else if let Some(pack_id) = resolve_extra_local_polish_pack_id(state, pid, model) {
+                if !is_cloud_mode {
+                    choices
+                        .extra_local_polish
+                        .insert(route_key.into(), pack_id);
+                }
             } else if !is_local_mode
+                && !is_model_pack_or_builtin_provider(state, pid)
                 && resolve_plugin_id_for_provider(state, pid).is_none()
                 && !model.is_empty()
             {
@@ -6265,16 +6789,39 @@ fn copy_execution_mode_snapshots(target: &mut Value, current: &Value, fresh: &Va
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if let Some(local) = Polish::from_key(pid).or_else(|| Polish::from_key(model)) {
+            if pid == "default" {
+                if let Some(local) = snap_default_builtin
+                    .or_else(|| resolve_builtin_local_polish(state, pid, model))
+                {
+                    choices.caption_model = Some(local);
+                    choices.shared_translation = false;
+                } else if let Some(pack_id) = snap_default_pack
+                    .clone()
+                    .or_else(|| resolve_extra_local_polish_pack_id(state, pid, model))
+                {
+                    if !is_cloud_mode {
+                        choices
+                            .extra_local_polish
+                            .insert("字幕翻译".into(), pack_id);
+                        choices.shared_translation = false;
+                    }
+                } else if snap_has_default {
+                    choices.caption_route = Some(FOLLOW.into());
+                    choices.shared_translation = false;
+                }
+            } else if let Some(local) = resolve_builtin_local_polish(state, pid, model) {
                 choices.caption_model = Some(local);
                 choices.shared_translation = false;
-            } else if pid == "default" {
-                if snap_has_default {
-                    choices.caption_route = Some(FOLLOW.into());
+            } else if let Some(pack_id) = resolve_extra_local_polish_pack_id(state, pid, model) {
+                if !is_cloud_mode {
+                    choices
+                        .extra_local_polish
+                        .insert("字幕翻译".into(), pack_id);
                     choices.shared_translation = false;
                 }
             } else if !is_local_mode
                 && !pid.is_empty()
+                && !is_model_pack_or_builtin_provider(state, pid)
                 && resolve_plugin_id_for_provider(state, pid).is_none()
                 && !model.is_empty()
             {
@@ -6654,7 +7201,7 @@ fn parse_unhashed_plugin_ref(raw: &str) -> Option<(String, String)> {
 fn collect_pending_plugin_routes(
     state: &Value,
     imported: &Preferences,
-    allow_grant_online_context: bool,
+    is_first_webview_to_native: bool,
 ) -> PendingPluginRoutes {
     use crate::application::ExecutionMode;
     use crate::services::{DEFAULT_MODEL, DICTATION_POLISH};
@@ -6894,8 +7441,70 @@ fn collect_pending_plugin_routes(
         }
     }
 
+    // 5b. 听写方案（DictationProfile）里的插件 ASR 与插件 LLM（仅首次迁移生效，不覆写已有原生配置）
+    if is_first_webview_to_native
+        && imported.execution != ExecutionMode::Local
+        && let Some(items) = state.pointer("/dictation/profiles").and_then(Value::as_array)
+    {
+        for item in items.iter().take(crate::application::MAX_DICTATION_PROFILES) {
+            let Some(prof_id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(prof) = imported.profiles.iter().find(|p| p.id == prof_id) else {
+                continue;
+            };
+            if prof.asr_model.is_none()
+                && let Some(raw_asr) = item
+                    .get("asrModel")
+                    .or_else(|| item.get("asr_model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let norm = crate::engine::cloud::registry::current_asr_model_id(raw_asr);
+                if native_speech_model(norm).is_none()
+                    && !is_supported_online_speech_model(norm, Recognition::Dictation)
+                    && !is_digest_bound_plugin_ocr(norm)
+                    && !norm.starts_with("custom-asr:")
+                    && find_state_extra_pack_asr_id(state, norm).is_none()
+                {
+                    let (opt_pid, clean_model) = parse_unhashed_plugin_ref(norm)
+                        .map(|(pid, m)| (Some(pid), m))
+                        .unwrap_or_else(|| (default_asr_plugin.clone(), norm.to_owned()));
+                    pending
+                        .profile_asr
+                        .insert(prof_id.to_owned(), (opt_pid, clean_model));
+                }
+            }
+            if prof.llm_route.is_none()
+                && let Some(pid) = item
+                    .get("smartLlmProviderId")
+                    .or_else(|| item.get("smart_llm_provider_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != "default")
+                && let Some(model) = item
+                    .get("smartLlmModel")
+                    .or_else(|| item.get("smart_llm_model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && let Some(plugin_id) = resolve_plugin_id_for_provider(state, pid)
+            {
+                pending
+                    .profile_llm
+                    .insert(prof_id.to_owned(), (plugin_id, model.to_owned()));
+            }
+        }
+    }
+
     // 6. 仅首次 WebView→Native 迁移且原状态确已开启在线读屏+在线润色时，记录延迟授予标志
-    if allow_grant_online_context
+    if is_first_webview_to_native
         && imported.polish
         && formal_state_had_online_dictation_context(state)
         && imported.read_context != crate::context::Permission::Off
@@ -6908,46 +7517,88 @@ fn collect_pending_plugin_routes(
     pending
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CueMigrationReport {
+    converted: usize,
+    fallbacks: Vec<(&'static str, String)>,
+}
+
+impl CueMigrationReport {
+    fn user_notice(&self) -> Option<String> {
+        if self.fallbacks.is_empty() {
+            return None;
+        }
+        let detail = self
+            .fallbacks
+            .iter()
+            .map(|(label, err)| format!("{label}：{err}"))
+            .collect::<Vec<_>>()
+            .join("；");
+        Some(format!(
+            "旧版自定义提示音迁移失败（{detail}），已自动回退为默认提示音，原音频文件已保留"
+        ))
+    }
+}
+
 /// 若正式版 `cues/start.audio` 或 `cues/end.audio` 存在且目标目录尚无对应的 `.wav` 文件，
 /// 调用 `engine::import_sound` 转码生成原生版所需的 `start.wav` / `end.wav`，同时保留原 `.audio` 以便回退 WebView。
-fn migrate_custom_cue_audio(formal_root: &Path, target_dir: &Path) -> Result<usize, String> {
+/// 若某个槽位当前配置为 `"custom"` 且转码失败或源文件不可用，则回退为默认提示音并记录失败信息提示用户。
+fn migrate_custom_cue_audio(
+    formal_root: &Path,
+    target_dir: &Path,
+    tones: &mut [String; 2],
+) -> CueMigrationReport {
+    let mut report = CueMigrationReport::default();
     if !formal_root.is_absolute() || !target_dir.is_absolute() {
-        return Ok(0);
+        return report;
     }
+    let defaults = crate::application::CueSettings::default().tones;
     let src_cues = formal_root.join("cues");
     let dst_cues = target_dir.join("cues");
-    let mut converted = 0usize;
-    for (src_name, dst_name) in [("start.audio", "start.wav"), ("end.audio", "end.wav")] {
-        let src = src_cues.join(src_name);
-        let Ok(src_meta) = std::fs::symlink_metadata(&src) else {
-            continue;
-        };
-        if src_meta.file_type().is_symlink() || !src_meta.is_file() {
-            continue;
-        }
+    for (slot, label, src_name, dst_name) in [
+        (0usize, "开始提示音", "start.audio", "start.wav"),
+        (1usize, "结束提示音", "end.audio", "end.wav"),
+    ] {
         let dst = dst_cues.join(dst_name);
         if std::fs::symlink_metadata(&dst).is_ok() {
             continue;
         }
-        match crate::engine::import_sound(&src) {
-            Ok(wav_bytes) => {
-                std::fs::create_dir_all(&dst_cues)
-                    .map_err(|e| format!("创建提示音目录失败：{e}"))?;
-                if let Ok(meta) = std::fs::symlink_metadata(&dst_cues)
-                    && meta.file_type().is_symlink()
-                {
-                    return Err("拒绝写入符号链接提示音目录".into());
-                }
-                crate::services::write_private_file_atomically(&dst, &wav_bytes)
-                    .map_err(|e| format!("写入迁移提示音文件失败（{dst_name}）：{e}"))?;
-                converted += 1;
+        let src = src_cues.join(src_name);
+        let src_valid = std::fs::symlink_metadata(&src)
+            .ok()
+            .is_some_and(|m| !m.file_type().is_symlink() && m.is_file());
+        if !src_valid {
+            if tones[slot] == "custom" {
+                tones[slot] = defaults[slot].clone();
+                report.fallbacks.push((label, "找不到旧版提示音文件".into()));
+            }
+            continue;
+        }
+        let res = crate::engine::import_sound(&src).and_then(|wav_bytes| {
+            std::fs::create_dir_all(&dst_cues)
+                .map_err(|e| format!("创建提示音目录失败：{e}"))?;
+            if let Ok(meta) = std::fs::symlink_metadata(&dst_cues)
+                && meta.file_type().is_symlink()
+            {
+                return Err("拒绝写入符号链接提示音目录".into());
+            }
+            crate::services::write_private_file_atomically(&dst, &wav_bytes)
+                .map_err(|e| format!("写入迁移提示音文件失败（{dst_name}）：{e}"))
+        });
+        match res {
+            Ok(()) => {
+                report.converted += 1;
             }
             Err(err) => {
-                crate::dlog!("[migration] 转码正式版提示音 {src_name} 失败（已跳过）：{err}");
+                crate::dlog!("[migration] 转码正式版提示音 {src_name} 失败：{err}");
+                if tones[slot] == "custom" {
+                    tones[slot] = defaults[slot].clone();
+                    report.fallbacks.push((label, err));
+                }
             }
         }
     }
-    Ok(converted)
+    report
 }
 
 #[cfg(test)]
@@ -9957,7 +10608,11 @@ mod tests {
             writer.finalize().unwrap();
         }
 
-        assert_eq!(migrate_custom_cue_audio(&formal_root, &target_dir).unwrap(), 1);
+        let mut tones = ["custom".into(), "beep-down".into()];
+        let report = migrate_custom_cue_audio(&formal_root, &target_dir, &mut tones);
+        assert_eq!(report.converted, 1);
+        assert!(report.fallbacks.is_empty());
+        assert_eq!(tones[0], "custom");
         let dst_wav = target_dir.join("cues").join("start.wav");
         assert!(dst_wav.is_file(), "应已转码生成 start.wav");
         assert!(src_audio.is_file(), "原 start.audio 必须保留以支持回退 WebView");
@@ -9965,9 +10620,265 @@ mod tests {
         assert!(reader.len() > 0);
 
         // 二次迁移幂等（已有 .wav 时不覆盖）
-        assert_eq!(migrate_custom_cue_audio(&formal_root, &target_dir).unwrap(), 0);
+        assert_eq!(
+            migrate_custom_cue_audio(&formal_root, &target_dir, &mut tones).converted,
+            0
+        );
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn migrate_custom_cue_audio_allows_over_2mb_and_falls_back_on_transcode_failure() {
+        let base_tmp = std::env::temp_dir().join(format!(
+            "sayit-cue-audio-large-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let formal_root = base_tmp.join("formal");
+        let target_dir = base_tmp.join("native");
+        std::fs::create_dir_all(formal_root.join("cues")).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        // 1. 超过 2 MiB 但小于 20 MiB、时长 < 60s 的高采样立体声 WAV（48kHz * 2ch * 16bit * 12s ≈ 2.3 MB）应成功迁移
+        let src_start = formal_root.join("cues").join("start.audio");
+        {
+            let mut writer = hound::WavWriter::create(
+                &src_start,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 48_000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for i in 0..(48_000 * 12) {
+                let sample = ((i as f32 * 0.05).sin() * 6000.0) as i16;
+                writer.write_sample(sample).unwrap();
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        assert!(std::fs::metadata(&src_start).unwrap().len() > 2 * 1024 * 1024);
+
+        // 2. 无法解码的损坏文件：回退到默认提示音，生成用户提示，且原文件必须保留
+        let src_end = formal_root.join("cues").join("end.audio");
+        std::fs::write(&src_end, b"not-a-valid-audio-stream").unwrap();
+
+        let mut tones = ["custom".into(), "custom".into()];
+        let report = migrate_custom_cue_audio(&formal_root, &target_dir, &mut tones);
+        assert_eq!(report.converted, 1);
+        assert_eq!(tones[0], "custom");
+        assert_eq!(tones[1], crate::application::CueSettings::default().tones[1]);
+        assert!(target_dir.join("cues").join("start.wav").is_file());
+        assert!(!target_dir.join("cues").join("end.wav").exists());
+        assert!(src_start.is_file());
+        assert!(src_end.is_file(), "转码失败的原提示音文件必须保留");
+        let notice = report.user_notice().expect("转码失败应生成用户提示");
+        assert!(notice.contains("结束提示音"));
+        assert!(notice.contains("默认提示音"));
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn migrates_extra_local_polish_model_packs_profile_plugin_routes_and_custom_obs_port() {
+        use crate::application::ExecutionMode;
+        use crate::engine::cloud::wire::{Extension, ExtensionLlmModel, ExtensionModel};
+        use crate::services::DICTATION_POLISH;
+
+        let state = serde_json::json!({
+            "providers": {
+                "defaults": {
+                    "llm": "pack-polish-profile",
+                    "asr": "demo-plugin"
+                },
+                "profiles": [
+                    {
+                        "id": "pack-polish-profile",
+                        "kind": "model-pack:third.qwen-polish",
+                        "capabilities": ["polish"],
+                        "enabled": true
+                    },
+                    {
+                        "id": "demo-plugin",
+                        "kind": "plugin:official.demo",
+                        "enabled": true,
+                        "config": { "model": "demo-llm-v1" }
+                    }
+                ]
+            },
+            "obs_overlay": {
+                "port": 58888,
+                "obsPort": 4466
+            },
+            "dictation": {
+                "profiles": [
+                    {
+                        "id": "prof-plugin",
+                        "name": "插件方案",
+                        "asrModel": "plugin:official.demo:demo-asr-rt",
+                        "smartLlmProviderId": "demo-plugin",
+                        "smartLlmModel": "demo-llm-v1"
+                    },
+                    {
+                        "id": "prof-pack",
+                        "name": "本地模型包方案",
+                        "smartLlmProviderId": "pack-polish-profile",
+                        "smartLlmModel": "third.qwen-polish"
+                    }
+                ]
+            },
+            "app_settings": {
+                "executionModePrefs": {
+                    "mode": "custom",
+                    "local": {
+                        "smartLlmProviderId": "model-pack:third.qwen-polish",
+                        "subtitleOptimizeProviderId": "pack-polish-profile",
+                        "assistantAskProviderId": "pack-polish-profile",
+                        "translationEngine": "llm",
+                        "translationLlmProviderId": "pack-polish-profile"
+                    },
+                    "cloud": {
+                        "smartLlmProviderId": "pack-polish-profile",
+                        "smartLlmModel": "third.qwen-polish"
+                    }
+                },
+                "dictationPrefs": {
+                    "smartLlmProviderId": "pack-polish-profile",
+                    "smartLlmModel": "third.qwen-polish"
+                },
+                "transcriptionPrefs": {
+                    "aiOptimizeProviderId": "model-pack:third.qwen-polish",
+                    "aiOptimizeModel": "third.qwen-polish"
+                },
+                "translationPrefs": {
+                    "engine": "llm",
+                    "llmProviderId": "pack-polish-profile",
+                    "llmModel": "third.qwen-polish"
+                },
+                "assistantPrefs": {
+                    "translateSpeech": { "llmProviderId": "default", "llmModel": "" },
+                    "editSelection": { "llmProviderId": "pack-polish-profile", "llmModel": "third.qwen-polish" },
+                    "ask": { "llmProviderId": "model-pack:third.qwen-polish", "llmModel": "" }
+                }
+            }
+        });
+
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let fresh_val = serde_json::to_value(&fresh).unwrap();
+        let mut target = fresh_val.clone();
+        apply_mapping(&mut target, &fresh_val, &fresh_val, &state);
+        let mut imported: Preferences = serde_json::from_value(target).unwrap();
+        copy_default_llm(&mut imported, &state);
+
+        // 1. 自定义 OBS 端口迁移
+        assert_eq!(imported.broadcast.overlay_port, Some(58888));
+
+        // 2. 第三方本地整理模型包迁移到 extra_local_polish 且绝不错写成 provider:...
+        assert_eq!(
+            imported.selection.extra_local_polish_for(DICTATION_POLISH),
+            Some("third.qwen-polish")
+        );
+        assert_eq!(
+            imported
+                .selection
+                .extra_local_polish_for(crate::engine::Task::Optimize.usage()),
+            Some("third.qwen-polish")
+        );
+        assert_eq!(
+            imported.selection.extra_local_polish_for("字幕翻译"),
+            Some("third.qwen-polish")
+        );
+        assert!(!imported.selection.shared_translation);
+        assert_eq!(
+            imported.selection.extra_local_polish_for("翻译输入"),
+            Some("third.qwen-polish")
+        );
+        assert_eq!(
+            imported.selection.extra_local_polish_for("选区编辑"),
+            Some("third.qwen-polish")
+        );
+        assert_eq!(
+            imported.selection.extra_local_polish_for("智能助手"),
+            Some("third.qwen-polish")
+        );
+        assert!(!imported.selection.routes.values().any(|v| v.contains("pack-polish-profile")));
+        assert!(!imported.selection.routes.values().any(|v| v.contains("model-pack:")));
+
+        // 执行模式快照：local 保留 extra_local_polish，cloud 不误写成 provider:...
+        let local_snap = imported.saved_choices.get(&ExecutionMode::Local).unwrap();
+        assert_eq!(
+            local_snap.extra_local_polish_for(DICTATION_POLISH),
+            Some("third.qwen-polish")
+        );
+        assert_eq!(
+            local_snap.extra_local_polish_for(crate::engine::Task::Optimize.usage()),
+            Some("third.qwen-polish")
+        );
+        assert_eq!(
+            local_snap.extra_local_polish_for("字幕翻译"),
+            Some("third.qwen-polish")
+        );
+        if let Some(cloud_snap) = imported.saved_choices.get(&ExecutionMode::Cloud) {
+            assert!(!cloud_snap.routes.contains_key(DICTATION_POLISH));
+            assert!(cloud_snap.extra_local_polish.is_empty());
+        }
+
+        // 3. 听写方案：第三方本地模型包直接迁移，插件 ASR/LLM 在插件未扫描前暂留空并进入 PendingPluginRoutes
+        let prof_pack = imported.profiles.iter().find(|p| p.id == "prof-pack").unwrap();
+        assert_eq!(prof_pack.llm_route.as_deref(), Some("third.qwen-polish"));
+        let prof_plugin = imported.profiles.iter().find(|p| p.id == "prof-plugin").unwrap();
+        assert!(prof_plugin.asr_model.is_none());
+        assert!(prof_plugin.llm_route.is_none());
+
+        // 非首次迁移（已有原生配置）时不收集听写方案延迟补绑，避免覆盖用户改回跟随全局的选择
+        let non_first_pending = collect_pending_plugin_routes(&state, &imported, false);
+        assert!(non_first_pending.profile_asr.is_empty());
+        assert!(non_first_pending.profile_llm.is_empty());
+
+        let mut pending = collect_pending_plugin_routes(&state, &imported, true);
+        assert_eq!(
+            pending.profile_asr.get("prof-plugin"),
+            Some(&(Some("official.demo".into()), "demo-asr-rt".into()))
+        );
+        assert_eq!(
+            pending.profile_llm.get("prof-plugin"),
+            Some(&("official.demo".into(), "demo-llm-v1".into()))
+        );
+
+        // 插件扫描就绪后，延迟补绑带 digest 的完整路由
+        imported.extensions.push(Extension {
+            id: "official.demo".into(),
+            digest: "deadbeef1234".into(),
+            display_name: "Demo".into(),
+            provider: "demo-provider".into(),
+            models: vec![ExtensionModel {
+                id: "demo-asr-rt".into(),
+                label: "Demo ASR".into(),
+                category: "realtime".into(),
+                supports_alignment_timestamps: false,
+                scenes: vec!["dictationRealtime".into()],
+            }],
+            llm_models: vec![ExtensionLlmModel {
+                id: "demo-llm-v1".into(),
+                label: "Demo LLM".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(apply_pending_plugin_routes_inner(&mut imported, &mut pending, &[]));
+        assert!(pending.profile_asr.is_empty());
+        assert!(pending.profile_llm.is_empty());
+        let prof_plugin = imported.profiles.iter().find(|p| p.id == "prof-plugin").unwrap();
+        assert_eq!(
+            prof_plugin.asr_model.as_deref(),
+            Some("plugin:official.demo:deadbeef1234:demo-asr-rt")
+        );
+        assert_eq!(
+            prof_plugin.llm_route.as_deref(),
+            Some("plugin:official.demo:deadbeef1234:demo-llm-v1")
+        );
     }
 
     #[test]
@@ -10069,5 +10980,360 @@ mod tests {
             })),
             MicHold::Minute
         );
+    }
+
+    #[test]
+    fn builtin_local_polish_never_migrates_to_extra_local_polish_while_third_party_polish_pack_does() {
+        use crate::application::{ExecutionMode, Polish};
+        use crate::services::DICTATION_POLISH;
+
+        let build_state = |mode: &str, asr_model: &str, default_llm_id: &str, smart_pid: &str| {
+            serde_json::json!({
+                "providers": {
+                    "defaults": {
+                        "llm": default_llm_id
+                    },
+                    "profiles": [
+                        {
+                            "id": "local-polish-4b",
+                            "kind": "model-pack:official.llama-polish-4b",
+                            "capabilities": ["polish"],
+                            "enabled": true
+                        },
+                        {
+                            "id": "local-qwen3-asr-1.7b",
+                            "kind": "model-pack:official.transcribe-qwen3-asr-1.7b",
+                            "capabilities": ["asr"],
+                            "enabled": true
+                        },
+                        {
+                            "id": "local-ppocr",
+                            "kind": "model-pack:official.ppocr-v6-tiny",
+                            "capabilities": ["ocr"],
+                            "enabled": true
+                        },
+                        {
+                            "id": "third-asr-profile",
+                            "kind": "model-pack:third.whisper-asr",
+                            "capabilities": ["asr"],
+                            "enabled": true
+                        },
+                        {
+                            "id": "third-polish-profile",
+                            "kind": "model-pack:third.qwen-polish",
+                            "capabilities": ["polish"],
+                            "enabled": true
+                        }
+                    ]
+                },
+                "app_settings": {
+                    "executionModePrefs": {
+                        "mode": mode,
+                        "local": {
+                            "defaultLlmProviderId": default_llm_id,
+                            "smartLlmProviderId": smart_pid,
+                            "subtitleOptimizeProviderId": "default",
+                            "assistantEditProviderId": "default",
+                            "assistantAskProviderId": "default",
+                            "translationEngine": "llm",
+                            "translationLlmProviderId": "default"
+                        }
+                    },
+                    "dictationPrefs": {
+                        "asrModel": asr_model,
+                        "smartProcessingEnabled": true,
+                        "smartLlmProviderId": smart_pid,
+                        "smartLlmModel": ""
+                    },
+                    "transcriptionPrefs": {
+                        "aiOptimizeProviderId": "default",
+                        "aiOptimizeModel": ""
+                    },
+                    "translationPrefs": {
+                        "engine": "llm",
+                        "llmProviderId": "default",
+                        "llmModel": ""
+                    },
+                    "assistantPrefs": {
+                        "translateSpeech": { "llmProviderId": "default", "llmModel": "" },
+                        "editSelection": { "llmProviderId": "default", "llmModel": "" },
+                        "ask": { "llmProviderId": "default", "llmModel": "" }
+                    }
+                }
+            })
+        };
+
+        let migrate = |state: &Value| -> Preferences {
+            let fresh = crate::settings::fresh_install_preferences(true);
+            let fresh_val = serde_json::to_value(&fresh).unwrap();
+            let mut target = fresh_val.clone();
+            apply_mapping(&mut target, &fresh_val, &fresh_val, state);
+            let mut imported: Preferences = serde_json::from_value(target).unwrap();
+            copy_default_llm(&mut imported, state);
+            imported
+        };
+
+        // 1. 本地模式默认引导配置（smartLlmProviderId = local-polish-4b、defaults.llm = local-polish-4b、各功能为 default）
+        let local_state = build_state(
+            "local",
+            "local-qwen3-asr-1.7b-sentence-q5",
+            "local-polish-4b",
+            "local-polish-4b",
+        );
+        let local_prefs = migrate(&local_state);
+        assert_eq!(local_prefs.execution, ExecutionMode::Local);
+        assert!(local_prefs.selection.extra_local_polish.is_empty());
+        assert_eq!(local_prefs.selection.local_polish, Polish::Balanced);
+        assert_eq!(
+            local_prefs
+                .selection
+                .assistant_models
+                .get(crate::engine::Task::Optimize.usage()),
+            Some(&Polish::Balanced)
+        );
+        assert_eq!(
+            local_prefs.selection.assistant_models.get("翻译输入"),
+            Some(&Polish::Balanced)
+        );
+        assert_eq!(
+            local_prefs.selection.assistant_models.get("选区编辑"),
+            Some(&Polish::Balanced)
+        );
+        assert_eq!(
+            local_prefs.selection.assistant_models.get("智能助手"),
+            Some(&Polish::Balanced)
+        );
+        assert_eq!(local_prefs.selection.caption_model, Some(Polish::Balanced));
+        let local_snap = local_prefs.saved_choices.get(&ExecutionMode::Local).unwrap();
+        assert!(local_snap.extra_local_polish.is_empty());
+        assert_eq!(local_snap.local_polish, Polish::Balanced);
+        assert_eq!(
+            local_snap
+                .assistant_models
+                .get(crate::engine::Task::Optimize.usage()),
+            Some(&Polish::Balanced)
+        );
+        assert_eq!(local_snap.caption_model, Some(Polish::Balanced));
+
+        // 2. 混合模式默认引导配置（在线 ASR + 本地自带 4B 润色）
+        let hybrid_state = build_state(
+            "custom",
+            "fun-asr-realtime",
+            "local-polish-4b",
+            "local-polish-4b",
+        );
+        let hybrid_prefs = migrate(&hybrid_state);
+        assert_eq!(hybrid_prefs.execution, ExecutionMode::Custom);
+        assert!(hybrid_prefs.selection.extra_local_polish.is_empty());
+        assert_eq!(hybrid_prefs.selection.local_polish, Polish::Balanced);
+        assert_eq!(
+            hybrid_prefs
+                .selection
+                .assistant_models
+                .get(crate::engine::Task::Optimize.usage()),
+            Some(&Polish::Balanced)
+        );
+        assert_eq!(
+            hybrid_prefs.selection.assistant_models.get("翻译输入"),
+            Some(&Polish::Balanced)
+        );
+        assert_eq!(
+            hybrid_prefs.selection.assistant_models.get("选区编辑"),
+            Some(&Polish::Balanced)
+        );
+        assert_eq!(
+            hybrid_prefs.selection.assistant_models.get("智能助手"),
+            Some(&Polish::Balanced)
+        );
+        assert_eq!(hybrid_prefs.selection.caption_model, Some(Polish::Balanced));
+
+        // 自带 ASR/OCR 包与第三方 ASR 包绝不进入 extra_local_polish
+        assert_eq!(
+            resolve_extra_local_polish_pack_id(&hybrid_state, "local-polish-4b", ""),
+            None
+        );
+        assert_eq!(
+            resolve_extra_local_polish_pack_id(
+                &hybrid_state,
+                "model-pack:official.llama-polish-4b",
+                ""
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_extra_local_polish_pack_id(&hybrid_state, "local-qwen3-asr-1.7b", ""),
+            None
+        );
+        assert_eq!(
+            resolve_extra_local_polish_pack_id(&hybrid_state, "local-ppocr", ""),
+            None
+        );
+        assert_eq!(
+            resolve_extra_local_polish_pack_id(&hybrid_state, "third-asr-profile", ""),
+            None
+        );
+
+        // 3. 第三方具备整理能力的模型包对照：正常写入 extra_local_polish
+        let third_party_state = build_state(
+            "custom",
+            "fun-asr-realtime",
+            "third-polish-profile",
+            "third-polish-profile",
+        );
+        let third_party_prefs = migrate(&third_party_state);
+        assert_eq!(
+            third_party_prefs.selection.extra_local_polish_for(DICTATION_POLISH),
+            Some("third.qwen-polish")
+        );
+        assert_eq!(
+            third_party_prefs
+                .selection
+                .extra_local_polish_for(crate::engine::Task::Optimize.usage()),
+            Some("third.qwen-polish")
+        );
+        assert_eq!(
+            third_party_prefs.selection.extra_local_polish_for("字幕翻译"),
+            Some("third.qwen-polish")
+        );
+        assert_eq!(
+            third_party_prefs.selection.extra_local_polish_for("翻译输入"),
+            Some("third.qwen-polish")
+        );
+        assert_eq!(
+            third_party_prefs.selection.extra_local_polish_for("选区编辑"),
+            Some("third.qwen-polish")
+        );
+        assert_eq!(
+            third_party_prefs.selection.extra_local_polish_for("智能助手"),
+            Some("third.qwen-polish")
+        );
+    }
+
+    #[test]
+    fn resolve_local_polish_ignores_stale_model_when_pid_is_default_or_explicit_and_v20_backfill_skips_removed_items() {
+        use crate::application::Polish;
+        use crate::services::{DICTATION_POLISH, FOLLOW};
+
+        let state = serde_json::json!({
+            "providers": {
+                "defaults": {
+                    "llm": "llm-deepseek"
+                },
+                "profiles": [
+                    {
+                        "id": "llm-deepseek",
+                        "kind": "llm:deepseek",
+                        "enabled": true,
+                        "config": { "model": "deepseek-chat" }
+                    },
+                    {
+                        "id": "third-polish-profile",
+                        "kind": "model-pack:third.qwen-polish",
+                        "capabilities": ["polish"],
+                        "enabled": true
+                    },
+                    {
+                        "id": "local-polish-4b",
+                        "kind": "model-pack:official.llama-polish-4b",
+                        "capabilities": ["polish"],
+                        "enabled": true
+                    }
+                ]
+            },
+            "obs_overlay": {
+                "port": 58999
+            },
+            "app_settings": {
+                "executionModePrefs": { "mode": "custom" },
+                "dictationPrefs": {
+                    "smartLlmProviderId": "default",
+                    "smartLlmModel": "third.qwen-polish"
+                },
+                "transcriptionPrefs": {
+                    "aiOptimizeProviderId": "llm-deepseek",
+                    "aiOptimizeModel": "third.qwen-polish"
+                },
+                "assistantPrefs": {
+                    "ask": {
+                        "llmProviderId": "default",
+                        "llmModel": "local-polish-4b"
+                    }
+                }
+            }
+        });
+
+        // 重要 3：pid 为 default 或明确供应商时直接按供应商得出结论，不再用残留 model 去猜
+        assert_eq!(
+            resolve_extra_local_polish_pack_id(&state, "default", "third.qwen-polish"),
+            None
+        );
+        assert_eq!(
+            resolve_extra_local_polish_pack_id(&state, "llm-deepseek", "third.qwen-polish"),
+            None
+        );
+        assert_eq!(
+            resolve_builtin_local_polish(&state, "default", "local-polish-4b"),
+            None
+        );
+        assert_eq!(
+            resolve_builtin_local_polish(&state, "llm-deepseek", "local-polish-4b"),
+            None
+        );
+        // 仅 pid 为空时才看 model
+        assert_eq!(
+            resolve_extra_local_polish_pack_id(&state, "", "third.qwen-polish"),
+            Some("third.qwen-polish".into())
+        );
+        assert_eq!(
+            resolve_builtin_local_polish(&state, "", "local-polish-9b"),
+            Some(Polish::Large)
+        );
+        assert_eq!(
+            resolve_extra_local_polish_pack_id(&state, "", "local-polish-9b"),
+            None
+        );
+
+        // 端到端校验：default 跟随云端默认 LLM 时进入 FOLLOW，不被残留 model 误写进 extra_local_polish
+        let fresh = crate::settings::fresh_install_preferences(true);
+        let fresh_val = serde_json::to_value(&fresh).unwrap();
+        let mut target = fresh_val.clone();
+        apply_mapping(&mut target, &fresh_val, &fresh_val, &state);
+        let imported: Preferences = serde_json::from_value(target).unwrap();
+        assert!(imported.selection.extra_local_polish.is_empty());
+        assert_eq!(
+            imported.selection.routes.get(DICTATION_POLISH).map(String::as_str),
+            Some(FOLLOW)
+        );
+        assert_eq!(
+            imported.selection.routes.get("智能助手").map(String::as_str),
+            Some(FOLLOW)
+        );
+
+        // 重要 2：copy_v20_backfill 不再补迁 OBS 端口或第三方本地整理包
+        let backfill_state = serde_json::json!({
+            "providers": {
+                "profiles": [
+                    {
+                        "id": "third-polish-profile",
+                        "kind": "model-pack:third.qwen-polish",
+                        "capabilities": ["polish"],
+                        "enabled": true
+                    }
+                ]
+            },
+            "obs_overlay": { "port": 58999 },
+            "app_settings": {
+                "executionModePrefs": { "mode": "custom" },
+                "dictationPrefs": {
+                    "smartLlmProviderId": "third-polish-profile",
+                    "smartLlmModel": ""
+                }
+            }
+        });
+        let mut backfill_target = fresh_val.clone();
+        copy_v20_backfill(&mut backfill_target, &fresh_val, &fresh_val, &backfill_state);
+        let backfilled: Preferences = serde_json::from_value(backfill_target).unwrap();
+        assert!(backfilled.selection.extra_local_polish.is_empty());
+        assert_eq!(backfilled.broadcast.overlay_port, None);
     }
 }

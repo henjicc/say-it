@@ -327,7 +327,7 @@ fn settings_ext_defaults_clamp_and_roundtrip() {
     assert_eq!(empty.silence.dictation_ms, 5000);
     assert!((empty.silence.dictation_threshold - 0.0001).abs() < 1e-6);
     assert!(empty.silence.subtitle_enabled);
-    assert_eq!(empty.updater.channel, "stable");
+    assert_eq!(empty.updater.channel, "auto");
     assert!(empty.updater.auto_check);
     assert!(!empty.diagnostics_verbose);
 
@@ -346,7 +346,7 @@ fn settings_ext_defaults_clamp_and_roundtrip() {
     assert!((clamped.silence.dictation_threshold - 0.1).abs() < 1e-6);
     assert_eq!(clamped.silence.subtitle_ms, 1000);
     assert!((clamped.silence.subtitle_threshold - 0.0001).abs() < 1e-6);
-    assert_eq!(clamped.updater.channel, "stable");
+    assert_eq!(clamped.updater.channel, "auto");
     assert!(!clamped.updater.auto_check);
     assert!(clamped.diagnostics_verbose);
 
@@ -354,6 +354,7 @@ fn settings_ext_defaults_clamp_and_roundtrip() {
     assert_eq!(roundtrip.orb, clamped.orb);
     assert_eq!(roundtrip.silence, clamped.silence);
     assert_eq!(roundtrip.updater, clamped.updater);
+    assert_eq!(roundtrip.updater.channel, "auto");
     assert_eq!(roundtrip.diagnostics_verbose, true);
 }
 
@@ -874,6 +875,33 @@ pub(crate) fn reset_storage_for_factory_reset() -> Result<(), String> {
     )
 }
 
+fn write_storage_items_atomic(
+    path: &std::path::Path,
+    entries: &[(String, String)],
+) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    reject_storage_symlink(path)?;
+
+    let mut map = match std::fs::read(path) {
+        Ok(bytes) => {
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("本地设置文件（storage.json）已损坏，已拒绝覆盖：{e}"))?;
+            parsed
+                .as_object()
+                .cloned()
+                .ok_or_else(|| "本地设置文件（storage.json）格式异常，已拒绝覆盖".to_string())?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(err) => return Err(format!("读取本地设置文件失败：{err}")),
+    };
+    for (key, value) in entries {
+        map.insert(key.clone(), serde_json::Value::String(value.clone()));
+    }
+    write_storage_map_atomic(path, &map)
+}
+
 fn write_storage_item_atomic(
     path: &std::path::Path,
     key: &str,
@@ -901,6 +929,27 @@ pub(crate) fn storage_set_item(key: &str, value: &str) -> Result<(), String> {
         return write_storage_item_atomic(&path, key, value);
     }
     Storage::set_item(key, value).map_err(|e| format!("存储写入失败：{e}"))
+}
+
+/// 将多个键值合并为对 `storage.json` 的一次原子写入；默认路径在磁盘落盘成功后再同步至内存 `Storage`。
+pub(crate) fn storage_set_items_atomic(entries: &[(String, String)]) -> Result<(), String> {
+    if is_storage_corrupt_readonly() {
+        return Err("配置处于只读保护状态".into());
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if let Some(path) = direct_override_storage_path() {
+        return write_storage_items_atomic(&path, entries);
+    }
+    if let Some(path) = storage_file_path() {
+        write_storage_items_atomic(&path, entries)?;
+    }
+    for (key, value) in entries {
+        Storage::set_item(key.as_str(), value.as_str())
+            .map_err(|e| format!("存储写入失败：{e}"))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn storage_remove_item(key: &str) -> Result<(), String> {
@@ -966,11 +1015,13 @@ struct StartupMigrationOutcome {
 fn apply_startup_migration_result(
     loaded_is_none: bool,
     prefs: &mut Preferences,
-    result: Result<Option<Preferences>, String>,
+    storage_items: &mut Vec<(String, String)>,
+    result: Result<Option<crate::formal_migration::ImportedMigration>, String>,
 ) -> StartupMigrationOutcome {
     match result {
         Ok(Some(imported)) => {
-            *prefs = imported;
+            *prefs = imported.prefs;
+            *storage_items = imported.storage_items;
             StartupMigrationOutcome {
                 imported: true,
                 toast_error: None,
@@ -1001,6 +1052,50 @@ fn apply_startup_migration_result(
                     readonly_error: None,
                 }
             }
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn build_migration_commit_entries(
+    prefs: &Preferences,
+    mut extra_items: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>, String> {
+    let encoded = serde_json::to_string(prefs).map_err(|e| format!("偏好编码失败：{e}"))?;
+    extra_items.push(("preferences".into(), encoded));
+    Ok(extra_items)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn commit_migration_storage(
+    prefs: &Preferences,
+    extra_items: Vec<(String, String)>,
+) -> Result<(), String> {
+    let entries = build_migration_commit_entries(prefs, extra_items)?;
+    storage_set_items_atomic(&entries)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn apply_startup_migration_commit_error(
+    loaded_is_none: bool,
+    prefs: &mut Preferences,
+    error: String,
+) -> StartupMigrationOutcome {
+    if loaded_is_none {
+        // 首次迁移写盘或写标记失败时与读取失败一致进入只读保护，防止后续保存覆写半成品状态或下次启动重复迁移。
+        prefs.needs_setup = false;
+        StartupMigrationOutcome {
+            imported: false,
+            toast_error: None,
+            readonly_error: Some(format!(
+                "正式版设置已读取，但迁移保存失败，已切换为只读保护：{error}"
+            )),
+        }
+    } else {
+        StartupMigrationOutcome {
+            imported: false,
+            toast_error: Some(format!("正式版设置已读取，但迁移保存失败：{error}")),
+            readonly_error: None,
         }
     }
 }
@@ -1041,25 +1136,33 @@ pub fn preferences(
     if persist && loaded.is_ok() {
         let fresh = fresh_install_preferences(true);
         let loaded_is_none = matches!(&loaded, Ok(None));
+        let mut migration_storage_items = Vec::new();
         let outcome = apply_startup_migration_result(
             loaded_is_none,
             &mut prefs,
+            &mut migration_storage_items,
             crate::formal_migration::import_once(
                 loaded.as_ref().ok().and_then(|v| v.as_ref()),
                 &fresh,
             ),
         );
-        if outcome.imported {
-            if let Err(error) =
-                save(&prefs).and_then(|_| crate::formal_migration::mark_imported())
-            {
-                message.set(format!("正式版设置已读取，但迁移保存失败：{error}"));
+        let outcome = if outcome.imported {
+            match commit_migration_storage(&prefs, migration_storage_items) {
+                Ok(()) => outcome,
+                Err(error) => {
+                    apply_startup_migration_commit_error(loaded_is_none, &mut prefs, error)
+                }
             }
-        } else if let Some(readonly_err) = outcome.readonly_error {
+        } else {
+            outcome
+        };
+        if let Some(readonly_err) = outcome.readonly_error {
             set_storage_corrupt_readonly(true);
             migration_readonly_error = Some(readonly_err);
         } else if let Some(toast_err) = outcome.toast_error {
             message.set(toast_err);
+        } else if let Some(notice) = crate::formal_migration::take_migration_notice() {
+            message.set(notice);
         }
     }
     let can_persist = persist && loaded.is_ok() && migration_readonly_error.is_none();
@@ -1247,9 +1350,11 @@ mod storage_guard_tests {
         assert!(prefs.needs_setup);
 
         // 首次升级（loaded == Ok(None)）迁移失败：强制只读保护、不弹出不可关闭新手引导
+        let mut items = Vec::new();
         let outcome = apply_startup_migration_result(
             true,
             &mut prefs,
+            &mut items,
             Err("外置数据目录离线".into()),
         );
         assert!(!outcome.imported);
@@ -1262,11 +1367,35 @@ mod storage_guard_tests {
         let outcome_existing = apply_startup_migration_result(
             false,
             &mut existing,
+            &mut items,
             Err("读取失败".into()),
         );
         assert!(!outcome_existing.imported);
         assert!(outcome_existing.readonly_error.is_none());
         assert!(outcome_existing.toast_error.is_some());
+
+        // 首次迁移读取成功但保存/写标记失败：与读取失败一致进入只读保护并关闭新手引导
+        let mut commit_fail = fresh_install_preferences(true);
+        let outcome_commit = apply_startup_migration_commit_error(
+            true,
+            &mut commit_fail,
+            "磁盘空间不足".into(),
+        );
+        assert!(!outcome_commit.imported);
+        assert!(outcome_commit.readonly_error.is_some());
+        assert!(outcome_commit.toast_error.is_none());
+        assert!(!commit_fail.needs_setup);
+
+        // 已有原生偏好时迁移保存失败：仅弹窗提示，不进入只读保护
+        let mut existing_commit = fresh_install_preferences(false);
+        let outcome_existing_commit = apply_startup_migration_commit_error(
+            false,
+            &mut existing_commit,
+            "权限不足".into(),
+        );
+        assert!(!outcome_existing_commit.imported);
+        assert!(outcome_existing_commit.readonly_error.is_none());
+        assert!(outcome_existing_commit.toast_error.is_some());
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -1456,6 +1585,74 @@ mod storage_guard_tests {
         set_storage_corrupt_readonly(true);
         assert!(storage_set_item("any_key", "val").is_err());
         assert!(storage_remove_item("any_key").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn atomic_migration_commit_writes_all_keys_together_and_leaves_storage_clean_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-nsh-migration-atomic-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut prefs = fresh_install_preferences(false);
+        prefs.polish = true;
+        let extra_items = vec![
+            (crate::formal_migration::MARKER.to_owned(), "v20".to_owned()),
+            (
+                "formal_pending_plugin_routes_v1".to_owned(),
+                r#"{"ocr":null}"#.to_owned(),
+            ),
+            ("native_upgrade_notice_pending_v1".to_owned(), "1".to_owned()),
+        ];
+        let entries = build_migration_commit_entries(&prefs, extra_items).unwrap();
+
+        // 1. 成功路径：偏好、迁移标记、暂存插件路由与升级提示在一次原子写中全部落盘
+        let ok_path = dir.join("ok").join("storage.json");
+        write_storage_items_atomic(&ok_path, &entries).unwrap();
+        let reloaded = inspect_storage_preferences(&ok_path).unwrap().unwrap();
+        assert!(reloaded.polish);
+        assert_eq!(
+            read_storage_item(&ok_path, crate::formal_migration::MARKER)
+                .unwrap()
+                .as_deref(),
+            Some("v20")
+        );
+        assert_eq!(
+            read_storage_item(&ok_path, "formal_pending_plugin_routes_v1")
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"ocr":null}"#)
+        );
+        assert_eq!(
+            read_storage_item(&ok_path, "native_upgrade_notice_pending_v1")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        // 2. 失败路径：写入失败时 storage.json 不残留半成品键，首次升级切只读保护，下次启动仍按首次升级处理
+        let blocked_parent = dir.join("blocked-parent");
+        std::fs::write(&blocked_parent, b"not-a-dir").unwrap();
+        let fail_path = blocked_parent.join("storage.json");
+        let err = write_storage_items_atomic(&fail_path, &entries).unwrap_err();
+        assert!(!fail_path.exists());
+
+        let mut first_upgrade_prefs = fresh_install_preferences(true);
+        let outcome = apply_startup_migration_commit_error(true, &mut first_upgrade_prefs, err);
+        assert!(outcome.readonly_error.is_some());
+        assert!(!first_upgrade_prefs.needs_setup);
+
+        // 修复父路径后下次启动探测：文件仍不存在 -> Ok(None)，继续走首次升级路径
+        std::fs::remove_file(&blocked_parent).unwrap();
+        assert!(inspect_storage_preferences(&fail_path).unwrap().is_none());
+        assert_eq!(
+            read_storage_item(&fail_path, crate::formal_migration::MARKER).unwrap(),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

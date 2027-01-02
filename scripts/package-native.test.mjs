@@ -265,13 +265,44 @@ test("buildWindowsNsisScript 生成完整自包含安装脚本且不含 sayit-sd
   assert.ok(script.includes('Delete "$INSTDIR\\WebView2Loader.dll"'));
   assert.ok(script.includes('Delete "$INSTDIR\\say-it.exe"'));
 
-  // 进程树与辅助进程强制清理（含旧版 say-it.exe 与 sayit-sdk.exe）
+  // 进程树与辅助进程强制清理（含旧版 say-it.exe 与 sayit-sdk.exe），且杀不掉时静默失败退出、交互提示重试
   assert.ok(script.includes('taskkill /F /T /IM "${MAINBINARYNAME}.exe"'));
   assert.ok(script.includes('taskkill /F /T /IM "say-it.exe"'));
   assert.ok(script.includes('taskkill /F /T /IM "sayit-sdk.exe"'));
   assert.ok(script.includes('taskkill /F /T /IM "sayit-llm.exe"'));
   assert.ok(script.includes('taskkill /F /T /IM "context-probe.exe"'));
   assert.ok(script.includes('taskkill /F /T /IM "sayit-mcp.exe"'));
+  assert.ok(script.includes("!insertmacro ENSURE_APP_CLOSED install"));
+  assert.ok(script.includes("!insertmacro ENSURE_APP_CLOSED uninstall"));
+  assert.ok(script.includes('!insertmacro CHECK_IMAGE_RUNNING "${MAINBINARYNAME}.exe" $R9'));
+  assert.ok(script.includes('!insertmacro CHECK_IMAGE_RUNNING "say-it.exe" $R9'));
+  assert.ok(
+    script.includes(
+      '${If} $R9 == "1"\r\n    ${If} ${Silent}\r\n      SetErrorLevel 1\r\n      Abort\r\n    ${EndIf}\r\n    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "$(DESC_APP_STILL_RUNNING)" /SD IDCANCEL IDRETRY ensure_closed_retry_${tag}\r\n    SetErrorLevel 1\r\n    Abort\r\n  ${EndIf}',
+    ),
+  );
+  assert.ok(script.includes("如果 AI 工具正在使用说吧的 MCP 服务，请一并退出"));
+  assert.ok(script.includes("SayIt MCP service"));
+
+  // 卸载确认页「删除应用数据」复选框（默认不勾选），/UPDATE 与静默模式绝不删除，且安全避开联接点/符号链接
+  assert.ok(script.includes('!include "nsDialogs.nsh"'));
+  assert.ok(script.includes("Var DeleteAppDataCheckbox"));
+  assert.ok(script.includes("Var DeleteAppDataCheckboxState"));
+  assert.ok(script.includes("!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow"));
+  assert.ok(script.includes("!define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave"));
+  assert.ok(script.includes("StrCpy $DeleteAppDataCheckboxState 0"));
+  assert.ok(script.includes('LangString DESC_DELETE_APP_DATA ${LANG_SIMPCHINESE} "删除应用数据"'));
+  assert.ok(script.includes('LangString DESC_DELETE_APP_DATA ${LANG_ENGLISH} "Delete app data"'));
+  assert.ok(
+    script.includes(
+      '${If} $DeleteAppDataCheckboxState = 1\r\n  ${AndIf} $UpdateMode <> 1\r\n  ${AndIf} $PassiveMode <> 1\r\n  ${AndIfNot} ${Silent}\r\n  ${AndIf} "${BUNDLEID}" != ""\r\n    SetShellVarContext current\r\n    Push "$APPDATA\\${BUNDLEID}"\r\n    Call un.SafeRemoveDir\r\n    Push "$LOCALAPPDATA\\${BUNDLEID}"\r\n    Call un.SafeRemoveDir\r\n  ${EndIf}',
+    ),
+  );
+  assert.ok(script.includes("Function un.SafeRemoveDir"));
+  assert.ok(script.includes("IntOp $R4 $R3 & 0x0400"));
+  assert.ok(script.includes("kernel32::RemoveDirectoryW(w R5)"));
+  assert.ok(script.includes("kernel32::DeleteFileW(w R5)"));
+  assert.ok(!/RMDir\s+\/r/i.test(script), "卸载脚本绝不可使用会跟随联接点的 RMDir /r");
 
   // 保留 /D= 显式目录，且仅在 UninstallString 非空时跳过目录选择页
   assert.ok(script.includes('${If} $INSTDIR == "${DEFAULT_INSTALL_DIR}"'));

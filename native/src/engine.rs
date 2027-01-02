@@ -199,9 +199,11 @@ pub(crate) fn decode_audio_to_pcm(
     Ok((samples, TARGET_SAMPLE_RATE))
 }
 
+pub(crate) const MAX_CUE_INPUT_BYTES: u64 = 20 * 1024 * 1024;
+
 pub(crate) fn import_sound(file: &Path) -> Result<Vec<u8>, String> {
-    if std::fs::metadata(file).map_err(|e| e.to_string())?.len() > 2 * 1024 * 1024 {
-        return Err("自定义提示音文件不能超过 2 MB".into());
+    if std::fs::metadata(file).map_err(|e| e.to_string())?.len() > MAX_CUE_INPUT_BYTES {
+        return Err("自定义提示音文件不能超过 20 MB".into());
     }
     let mut buf = std::io::Cursor::new(Vec::new());
     let mut writer = hound::WavWriter::new(

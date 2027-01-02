@@ -53,6 +53,8 @@ fn about_info_rows(
                                 let pl = s.plugins.update_count(p);
                                 let app = usize::from(snap.available.as_ref().is_some_and(|rel| {
                                     p.updater.ignored_app_version != rel.version
+                                        || snap.downloading
+                                        || snap.ready_path.is_some()
                                 }));
                                 (m, pl, app)
                             });
@@ -78,6 +80,8 @@ fn about_info_rows(
                                 + s.plugins.update_count(p)
                                 + usize::from(snap.available.as_ref().is_some_and(|rel| {
                                     p.updater.ignored_app_version != rel.version
+                                        || snap.downloading
+                                        || snap.ready_path.is_some()
                                 }))
                         });
                         if !snap.error.is_empty() {
@@ -211,16 +215,19 @@ pub fn about(s: Studio) -> View {
                     13.,
                     t.muted,
                 ))
-                .when(crate::identity::IS_BETA, |v| {
-                    v.child(
-                        view()
-                            .rounded(px(4.))
-                            .bg(t.hover_bg())
-                            .px(px(6.))
-                            .py(px(1.))
-                            .child(line("测试版", 11., t.muted)),
-                    )
-                }),
+                .when(
+                    crate::identity::is_prerelease_version(crate::identity::DISPLAY_VERSION),
+                    |v| {
+                        v.child(
+                            view()
+                                .rounded(px(4.))
+                                .bg(t.hover_bg())
+                                .px(px(6.))
+                                .py(px(1.))
+                                .child(line("测试版", 11., t.muted)),
+                        )
+                    },
+                ),
         )
         .child(
             view()
@@ -280,16 +287,21 @@ pub fn about_info_section(s: Studio) -> View {
                                     12.,
                                     t.muted,
                                 ))
-                                .when(crate::identity::IS_BETA, |v| {
-                                    v.child(
-                                        view()
-                                            .rounded(px(4.))
-                                            .bg(t.hover_bg())
-                                            .px(px(6.))
-                                            .py(px(1.))
-                                            .child(line("测试版", 11., t.muted)),
-                                    )
-                                }),
+                                .when(
+                                    crate::identity::is_prerelease_version(
+                                        crate::identity::DISPLAY_VERSION,
+                                    ),
+                                    |v| {
+                                        v.child(
+                                            view()
+                                                .rounded(px(4.))
+                                                .bg(t.hover_bg())
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .child(line("测试版", 11., t.muted)),
+                                        )
+                                    },
+                                ),
                         )
                         .child(dynamic(move || {
                             let msg = info.get();
