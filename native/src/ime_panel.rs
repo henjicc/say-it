@@ -1566,9 +1566,9 @@ pub fn panel(s: Studio) -> View {
                 .child(line("拼音引擎基于开源项目", 12., t.muted))
                 .child(
                     action("水杉输入法", move || {
-                        spawn(async move {
+                        s.spawn_app(async move {
                             if !nsh_core::element::open_url(MSIME_REPO).await {
-                                s.message.set("无法打开水杉输入法项目页".into());
+                                let _ = s.message.try_set("无法打开水杉输入法项目页".into());
                             }
                         });
                     })

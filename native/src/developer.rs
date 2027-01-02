@@ -2879,9 +2879,9 @@ fn collect(s: Studio) -> View {
                             return;
                         }
                     }
-                    spawn(async move {
+                    s.spawn_app(async move {
                         if let Err(e) = nsh_core::element::open_path(path).await {
-                            s.message.set(e)
+                            let _ = s.message.try_set(e);
                         }
                     });
                 }))
@@ -4159,7 +4159,7 @@ pub(crate) mod native_preview {
                     });
                     host::post::<crate::indicator::Capsule>(IndicatorCommand::SetState(st));
                     if scene == "recording" {
-                        spawn_wave_feed(round, true, false, false);
+                        spawn_wave_feed(s, round, true, false, false);
                     }
                 }
             }
@@ -4182,7 +4182,7 @@ pub(crate) mod native_preview {
                     can_submit: matches!(phase, OrbPhase::Success | OrbPhase::Submitting),
                 });
                 if phase == OrbPhase::Recording {
-                    spawn_wave_feed(round, false, true, false);
+                    spawn_wave_feed(s, round, false, true, false);
                 }
             }
             "subtitle" => {
@@ -4246,7 +4246,7 @@ pub(crate) mod native_preview {
                     mic: mic_lost,
                     system: sys_lost,
                 });
-                spawn_wave_feed(round, false, false, true);
+                spawn_wave_feed(s, round, false, false, true);
             }
             "answer" => {
                 let hotkey = crate::shortcuts::primary(s).map(|k| crate::shortcuts::label(&k.key));
@@ -4325,12 +4325,17 @@ pub(crate) mod native_preview {
         Ok(())
     }
 
-    fn spawn_wave_feed(round: u32, ind: bool, orb: bool, rec: bool) {
-        spawn(async move {
+    fn spawn_wave_feed(s: Studio, round: u32, ind: bool, orb: bool, rec: bool) {
+        s.spawn_app(async move {
             let mut tick = 0u32;
-            while TEST_ROUND.load(Ordering::Acquire) == round && tick < 200 {
+            while TEST_ROUND.load(Ordering::Acquire) == round
+                && !s.exiting.try_with(|v| *v).unwrap_or(true)
+                && tick < 200
+            {
                 timer(std::time::Duration::from_millis(100)).await;
-                if TEST_ROUND.load(Ordering::Acquire) != round {
+                if TEST_ROUND.load(Ordering::Acquire) != round
+                    || s.exiting.try_with(|v| *v).unwrap_or(true)
+                {
                     break;
                 }
                 tick += 1;

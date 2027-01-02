@@ -1235,7 +1235,7 @@ fn desktop_app() -> AnyElement {
             return;
         }
         last_mic_scan.replace(Some(std::time::Instant::now()));
-        spawn(async move {
+        s.spawn_app(async move {
             if let Ok(Ok(list)) = nsh_core::element::blocking(|| engine::devices(false)).await {
                 let names: Vec<String> = list
                     .into_iter()

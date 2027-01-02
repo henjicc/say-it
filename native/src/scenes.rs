@@ -86,13 +86,19 @@ pub fn refresh_apps(
     }
     loading.set(true);
     error.set(String::new());
-    spawn(async move {
+    s.spawn_app(async move {
         let result = nsh_core::element::blocking(crate::scene_settings::running_apps).await;
-        loading.set(false);
+        if !loading.try_set(false) {
+            return;
+        }
         match result {
             Ok(Ok(names)) => apply(names),
-            Ok(Err(e)) => error.set(e),
-            Err(e) => error.set(format!("读取正在运行的软件失败：{e:?}")),
+            Ok(Err(e)) => {
+                let _ = error.try_set(e);
+            }
+            Err(e) => {
+                let _ = error.try_set(format!("读取正在运行的软件失败：{e:?}"));
+            }
         }
     });
 }
@@ -102,11 +108,13 @@ pub fn browse_app(s: Studio, error: Signal<String>, apply: impl FnOnce(&str) + '
         return;
     }
     let owner = s.modal.get_untracked();
-    spawn(async move {
+    s.spawn_app(async move {
         let ext = if cfg!(windows) { "exe" } else { "app" };
         let dialog = OpenDialog::files().filter(FileFilter::new("应用程序", [ext]));
         match pick_paths(dialog).await {
-            Ok(Some(files)) if s.modal.get_untracked() == owner => {
+            Ok(Some(files))
+                if s.modal.try_get() == Some(owner) && error.try_get().is_some() =>
+            {
                 if let Some(name) = files
                     .first()
                     .and_then(|p| p.file_name())
@@ -116,7 +124,9 @@ pub fn browse_app(s: Studio, error: Signal<String>, apply: impl FnOnce(&str) + '
                 }
             }
             Ok(_) => {}
-            Err(e) => error.set(format!("选择软件失败：{e}")),
+            Err(e) => {
+                let _ = error.try_set(format!("选择软件失败：{e}"));
+            }
         }
     });
 }
@@ -124,13 +134,13 @@ pub fn browse_app(s: Studio, error: Signal<String>, apply: impl FnOnce(&str) + '
 impl Editor {
     fn assign(self, key: &str, group: Group) {
         self.studio.prefs.update(|p| p.assign_app(key, group));
-        self.picker.set(String::new());
+        let _ = self.picker.try_set(String::new());
     }
 
     fn refresh(self) {
         refresh_apps(self.studio, self.loading, self.error, move |names| {
             let mut seen = HashSet::new();
-            self.running.set(
+            let _ = self.running.try_set(
                 names
                     .iter()
                     .map(|name| identity(name))
@@ -602,4 +612,83 @@ pub fn dialog(s: Studio) -> View {
                     t.muted,
                 )),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn refresh_apps_survives_button_owner_disposal_and_guards_destroyed_page() {
+        static APPLIED_AFTER_BTN_DISPOSE: AtomicBool = AtomicBool::new(false);
+        static LOADING_CLEARED: AtomicBool = AtomicBool::new(false);
+        static APPLIED_AFTER_PAGE_DISPOSE: AtomicBool = AtomicBool::new(false);
+        APPLIED_AFTER_BTN_DISPOSE.store(false, Ordering::Release);
+        LOADING_CLEARED.store(false, Ordering::Release);
+        APPLIED_AFTER_PAGE_DISPOSE.store(false, Ordering::Release);
+
+        #[component]
+        fn RefreshAppsScopeProbe() -> impl IntoElement {
+            let mut s = Studio::new(false);
+            s.preview = false;
+            let loading = signal(false);
+            let error = signal(String::new());
+
+            // 场景 1：仅按钮所在子 Owner 销毁（模拟动态按钮重建），任务应继续完成并复位 loading。
+            let (btn_owner, _) = nsh_core::element::create_root(|| {
+                refresh_apps(s, loading, error, move |_names| {
+                    APPLIED_AFTER_BTN_DISPOSE.store(true, Ordering::Release);
+                    LOADING_CLEARED.store(!loading.get_untracked(), Ordering::Release);
+                });
+            });
+            btn_owner.dispose();
+
+            // 场景 2：连同页面信号所属 Owner 一起销毁，回写不得 panic 且不得再回调 apply。
+            let (page_owner, _) = nsh_core::element::create_root(|| {
+                let dead_loading = signal(false);
+                let dead_error = signal(String::new());
+                refresh_apps(s, dead_loading, dead_error, move |_names| {
+                    APPLIED_AFTER_PAGE_DISPOSE.store(true, Ordering::Release);
+                });
+            });
+            page_owner.dispose();
+            view()
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("scenes 测试 tokio 运行时");
+        let _rt_guard = rt.enter();
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(640.), px(480.)));
+        core.mount_root(&nsh_core::element::Root::new::<RefreshAppsScopeProbe>(|| ()));
+        core.commit().expect("scenes::refresh_apps 作用域测试");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            core.run_component_tasks();
+            if APPLIED_AFTER_BTN_DISPOSE.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // 多推进几轮确保场景 2 后台任务也完成且未触发 panic。
+        for _ in 0..10 {
+            core.run_component_tasks();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            APPLIED_AFTER_BTN_DISPOSE.load(Ordering::Acquire),
+            "refresh_apps 挂到根 Owner 后，按钮子 Owner 销毁不应取消刷新"
+        );
+        assert!(
+            LOADING_CLEARED.load(Ordering::Acquire),
+            "refresh_apps 完成后 loading 应复位为 false"
+        );
+        assert!(
+            !APPLIED_AFTER_PAGE_DISPOSE.load(Ordering::Acquire),
+            "页面信号已销毁时不得调用 apply 写已释放的局部信号"
+        );
+    }
 }

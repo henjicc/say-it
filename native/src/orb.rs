@@ -338,7 +338,7 @@ fn settle_to_rest(s: Studio) {
 }
 
 fn schedule_settle(s: Studio, epoch: u64, delay_ms: u64) {
-    spawn(async move {
+    s.spawn_app(async move {
         timer(Duration::from_millis(delay_ms)).await;
         let still_same = CTRL.with(|cell| {
             let ctrl = cell.borrow();
@@ -612,7 +612,7 @@ pub(crate) fn finish_assistant_handoff(s: Studio) {
 }
 
 fn schedule_rearm_or_settle(s: Studio, epoch: u64, delay_ms: u64) {
-    spawn(async move {
+    s.spawn_app(async move {
         timer(Duration::from_millis(delay_ms)).await;
         let next = CTRL.with(|cell| {
             let ctrl = cell.borrow();
@@ -774,7 +774,7 @@ pub(crate) fn show_transient_armed(
         show_orb_window();
         ctrl.armed_epoch
     });
-    spawn(async move {
+    s.spawn_app(async move {
         let opened_at = Instant::now();
         let mut ever_hovered = false;
         let mut away_since: Option<Instant> = None;
@@ -884,7 +884,7 @@ fn handle_action(s: Studio, action: OrbAction) {
             // 常驻悬浮球点击：探测焦点可编辑性，必要时临时鼠标穿透转发点击激活下方输入框（60s 同窗续录保护）。
             let initial_target = Target::foreground();
             let recent = CTRL.with(|cell| cell.borrow().recent_injected_target);
-            spawn(async move {
+            s.spawn_app(async move {
                 let editability = if let Some(t) = initial_target {
                     match tokio::time::timeout(
                         Duration::from_millis(180),
@@ -961,7 +961,7 @@ fn handle_action(s: Studio, action: OrbAction) {
             // 延迟 150ms 再展示旋转态，避免快速回车闪烁；先等 40ms 再派发 Enter。
             let spinner_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let spinner_flag = spinner_done.clone();
-            spawn(async move {
+            s.spawn_app(async move {
                 timer(Duration::from_millis(ORB_SUBMIT_ENTER_SPINNER_DELAY_MS)).await;
                 if !spinner_flag.load(std::sync::atomic::Ordering::Acquire) {
                     let still_current = CTRL.with(|cell| {
@@ -973,7 +973,7 @@ fn handle_action(s: Studio, action: OrbAction) {
                     }
                 }
             });
-            spawn(async move {
+            s.spawn_app(async move {
                 timer(Duration::from_millis(ORB_SUBMIT_ENTER_PRE_DELAY_MS)).await;
                 let res = nsh_core::element::blocking(move || crate::delivery::submit_enter(target))
                     .await

@@ -547,11 +547,14 @@ pub fn controls(s: Studio, pro: bool) -> View {
                                 use crate::onboarding::mac_perm::{
                                     MacPermKind, spawn_grant_permission,
                                 };
-                                spawn_grant_permission(if open_input {
-                                    MacPermKind::InputMonitoring
-                                } else {
-                                    MacPermKind::Accessibility
-                                });
+                                spawn_grant_permission(
+                                    s,
+                                    if open_input {
+                                        MacPermKind::InputMonitoring
+                                    } else {
+                                        MacPermKind::Accessibility
+                                    },
+                                );
                             })
                             .h(px(26.))
                             .px(px(10.))

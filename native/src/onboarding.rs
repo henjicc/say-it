@@ -50,11 +50,17 @@ fn with_default_ask_shortcut(
 
 const STORED_SECRET_MASK: &str = "•••";
 
-fn api_key_link(label: &str, url: &'static str, height: f32, err_out: Signal<String>) -> View {
+fn api_key_link(
+    s: Studio,
+    label: &str,
+    url: &'static str,
+    height: f32,
+    err_out: Signal<String>,
+) -> View {
     let t = theme();
     action(label, move || {
         err_out.set(String::new());
-        spawn(async move {
+        s.spawn_app(async move {
             if !nsh_core::element::open_url(url).await {
                 let _ = err_out.try_set("无法打开网页".into());
             }
@@ -175,7 +181,7 @@ fn secret_editor(
 }
 
 pub(crate) mod mac_perm {
-    use nsh_core::prelude::spawn;
+    use crate::Studio;
     #[cfg(target_os = "macos")]
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -396,8 +402,8 @@ pub(crate) mod mac_perm {
         Ok(true)
     }
 
-    pub(crate) fn spawn_grant_permission(kind: MacPermKind) {
-        spawn(async move {
+    pub(crate) fn spawn_grant_permission(s: Studio, kind: MacPermKind) {
+        s.spawn_app(async move {
             let _ = grant_permission(kind).await;
         });
     }
@@ -1130,8 +1136,9 @@ impl Guide {
                                             )
                                             .child(link_button(
                                                 "打开系统设置",
-                                                || {
+                                                move || {
                                                     mac_perm::spawn_grant_permission(
+                                                        self.s,
                                                         mac_perm::MacPermKind::Microphone,
                                                     )
                                                 },
@@ -1341,7 +1348,7 @@ impl Guide {
                                             }
                                             self.mac_perm_busy.set(true);
                                             self.step_error.set(String::new());
-                                            spawn(async move {
+                                            self.s.spawn_app(async move {
                                                 match mac_perm::grant_permission(
                                                     mac_perm::MacPermKind::Accessibility,
                                                 )
@@ -2261,7 +2268,13 @@ impl Guide {
                             )
                             .when(spec.key2.is_none(), |v| {
                                 v.when_some(key_url, |vv, url| {
-                                    vv.child(api_key_link("获取 API Key", url, 22., self.step_error))
+                                    vv.child(api_key_link(
+                                        self.s,
+                                        "获取 API Key",
+                                        url,
+                                        22.,
+                                        self.step_error,
+                                    ))
                                 })
                             }),
                     )
@@ -2289,6 +2302,7 @@ impl Guide {
                                             )
                                             .when_some(key_url, |vv, url| {
                                                 vv.child(api_key_link(
+                                                    self.s,
                                                     "获取 Key",
                                                     url,
                                                     20.,
@@ -2319,6 +2333,7 @@ impl Guide {
                                             )
                                             .when_some(key2_url, |vv, url| {
                                                 vv.child(api_key_link(
+                                                    self.s,
                                                     "获取 Key",
                                                     url,
                                                     20.,
@@ -2496,6 +2511,7 @@ impl Guide {
                                     )
                                     .when_some(key_url, |v, url| {
                                         v.child(api_key_link(
+                                            self.s,
                                             "获取 API Key",
                                             url,
                                             22.,
@@ -2607,8 +2623,9 @@ impl Guide {
                                     "开启看屏识词需要「屏幕录制」权限",
                                     "用于在本地读取当前窗口文字以提升专有名词准确率；在系统设置允许后需重启说吧!生效，现在也可先继续。",
                                     "打开系统设置",
-                                    || {
+                                    move || {
                                         mac_perm::spawn_grant_permission(
+                                            self.s,
                                             mac_perm::MacPermKind::ScreenRecording,
                                         )
                                     },
@@ -2732,7 +2749,7 @@ impl Guide {
                     .cloned()
                     .collect()
             });
-            spawn(async move {
+            s.spawn_app(async move {
                 let res = nsh_core::element::blocking(|| {
                     engine::cloud::acp_request(engine::cloud::wire::AcpRequest::DetectPresets)
                 })
@@ -2837,7 +2854,7 @@ impl Guide {
                 args: cp.args,
                 acp_snapshot: None,
             };
-            spawn(async move {
+            s.spawn_app(async move {
                 let res = nsh_core::element::blocking(move || {
                     engine::cloud::acp_request(engine::cloud::wire::AcpRequest::LaunchLogin(wire))
                 })
@@ -3453,6 +3470,7 @@ impl Guide {
                                             .when_some(key_url, |vv, url| {
                                                 vv.child(
                                                     api_key_link(
+                                                        self.s,
                                                         "获取 Key",
                                                         url,
                                                         28.,
@@ -3565,8 +3583,9 @@ impl Guide {
                         "看屏提问需要「屏幕录制」权限",
                         "用于在提问时截取当前窗口画面给模型；在系统设置允许后需重启说吧!生效，现在也可先启用完成。",
                         "打开系统设置",
-                        || {
+                        move || {
                             mac_perm::spawn_grant_permission(
+                                self.s,
                                 mac_perm::MacPermKind::ScreenRecording,
                             )
                         },
@@ -3868,7 +3887,7 @@ impl Guide {
                         let draft_key = draft.assistant_keys[2].clone();
                         self.acp_submitting.set(true);
                         self.step_error.set(String::new());
-                        spawn(async move {
+                        s.spawn_app(async move {
                             let res = nsh_core::element::blocking(move || {
                                 engine::cloud::acp_request(engine::cloud::wire::AcpRequest::Probe(
                                     wire,

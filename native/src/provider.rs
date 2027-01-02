@@ -209,9 +209,9 @@ pub(crate) fn secret_field(
         .when_some(key_url, |v, link| {
             v.child(
                 action("获取密钥", move || {
-                    spawn(async move {
+                    s.spawn_app(async move {
                         if !nsh_core::element::open_url(link).await {
-                            s.message.set("无法打开密钥页面".into())
+                            let _ = s.message.try_set("无法打开密钥页面".into());
                         }
                     });
                 })

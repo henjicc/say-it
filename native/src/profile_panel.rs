@@ -1881,7 +1881,9 @@ fn profile_item(
     let apps_err = signal(String::new());
 
     let refresh_apps = move || {
-        crate::scenes::refresh_apps(s, apps_loading, apps_err, move |names| apps.set(names));
+        crate::scenes::refresh_apps(s, apps_loading, apps_err, move |names| {
+            let _ = apps.try_set(names);
+        });
     };
     effect(move || {
         if is_open.get() && apps.with_untracked(Vec::is_empty) && !s.preview {

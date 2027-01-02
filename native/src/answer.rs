@@ -1814,7 +1814,7 @@ impl Session {
         self.view.tts_playing = true;
         self.view.error = None;
         self.update();
-        spawn(async move {
+        s.spawn_app(async move {
             let flag = cancel.clone();
             let result = nsh_core::element::blocking(move || {
                 let _playing = speaker.lock().map_err(|_| "语音播放线程异常退出")?;
@@ -2054,14 +2054,14 @@ impl Session {
                             self.view.streaming = true;
                             self.pending = Pending::Question;
                             self.update_capsule(CapsulePhase::Thinking, &followup);
-                            spawn(async move {
+                            s.spawn_app(async move {
                                 if !s.exiting.get() {
                                     spawn_ask_for_active(s, s.prefs.get_untracked(), followup);
                                 }
                             });
                             return true;
                         }
-                        spawn(async move {
+                        s.spawn_app(async move {
                             if s.exiting.get() {
                                 return;
                             }
@@ -2466,15 +2466,15 @@ impl Session {
                 }
             }
             Copy(value) => {
-                spawn(async move {
+                s.spawn_app(async move {
                     if matches!(set_clipboard_text(value).await, ClipboardWrite::Failed) {
-                        s.message.set("无法复制到系统剪贴板".into())
+                        let _ = s.message.try_set("无法复制到系统剪贴板".into());
                     }
                 });
             }
             Paste => {
                 let id = self.view.session_id.clone();
-                spawn(async move {
+                s.spawn_app(async move {
                     #[cfg(windows)]
                     let wait = nsh_core::element::blocking(
                         crate::windows_native::wait_clipboard_restored,
@@ -2514,9 +2514,9 @@ impl Session {
                     });
                 match resolve_assistant_open_target(&link, base_dir.as_deref().map(std::path::Path::new))? {
                     AssistantOpenTarget::Url(target) => {
-                        spawn(async move {
+                        s.spawn_app(async move {
                             if !nsh_core::element::open_url(target).await {
-                                s.message.set("无法打开网页".into())
+                                let _ = s.message.try_set("无法打开网页".into());
                             }
                         });
                     }
@@ -2525,7 +2525,7 @@ impl Session {
                         let clean_path = std::path::PathBuf::from(
                             clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str),
                         );
-                        spawn(async move {
+                        s.spawn_app(async move {
                             let reveal_in_dir = |target: &std::path::Path| -> bool {
                                 #[cfg(windows)]
                                 {
@@ -2644,7 +2644,7 @@ impl Session {
                 let session_id = self.view.session_id.clone();
                 let text = self.view.text.clone();
                 self.update();
-                spawn(async move {
+                s.spawn_app(async move {
                     let worker_cancel = cancel.clone();
                     let result = nsh_core::element::blocking(move || {
                         crate::delivery::reactivate_and_insert_verified(expected, text, move || {
@@ -2833,7 +2833,7 @@ impl Session {
                         self.voice_hotkey = false;
                         self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
                         let sid = self.view.session_id.clone();
-                        spawn(async move {
+                        s.spawn_app(async move {
                             if !s.exiting.get() {
                                 crate::delivery::start_external(
                                     s,
@@ -2866,7 +2866,7 @@ impl Session {
                     self.show_capsule_from_dock_add(s, add_rect, !anchored_left);
                     // 后台异步捕获原前台窗口与输入框身份，不阻塞胶囊原位变身和开麦录音。
                     let sid = self.view.session_id.clone();
-                    spawn(async move {
+                    s.spawn_app(async move {
                         let targets = nsh_core::element::blocking(|| {
                             let screen = crate::context::capture_screen_target();
                             let insert = crate::delivery::capture_verified_input_target();
@@ -2916,7 +2916,7 @@ impl Session {
                             }
                         });
                     });
-                    spawn(async move {
+                    s.spawn_app(async move {
                         if !s.exiting.get() {
                             s.start(Page::Assistant, Source::Live);
                         }
@@ -2926,7 +2926,7 @@ impl Session {
                 // 停靠栏无焦点：切到后台 MTA 线程捕获外部前台控件身份、窗口目标与预截屏，避免阻塞主 UI 线程与跨线程隐藏死锁。
                 let prefs_snap = s.prefs.get_untracked();
                 let preview = s.preview;
-                spawn(async move {
+                s.spawn_app(async move {
                     let targets = nsh_core::element::blocking(move || {
                         let screen = crate::context::capture_screen_target();
                         let insert = crate::delivery::capture_verified_input_target();
@@ -3324,14 +3324,14 @@ pub(crate) fn spawn_ask_for_active(
         tx: ev_tx.clone(),
     };
     let worker_cancel = cancel.clone();
-    spawn(async move {
+    s.spawn_app(async move {
         let _ = nsh_core::element::blocking(move || {
             let done = job.run_event();
             let _ = ev_tx.send(done);
         })
         .await;
     });
-    spawn(async move {
+    s.spawn_app(async move {
         while let Some(ev) = ev_rx.recv().await {
             if s.exiting.get() {
                 worker_cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -3567,7 +3567,7 @@ pub fn attach(s: Studio) {
                                 host::post_if_started::<Card>(Command::Hide(MotionKind::Appear));
                             }
                             AnswerAction::Copy(text) => {
-                                let _ = nsh_core::element::spawn(async move {
+                                s.spawn_app(async move {
                                     let _ = nsh_core::element::set_clipboard_text(text).await;
                                 });
                             }

@@ -34,7 +34,11 @@ fn ignored(s: Studio) -> View {
     let error = signal(String::new());
     let apps = signal(Vec::new());
     let loading = signal(false);
-    let refresh = move || scenes::refresh_apps(s, loading, error, move |names| apps.set(names));
+    let refresh = move || {
+        scenes::refresh_apps(s, loading, error, move |names| {
+            let _ = apps.try_set(names);
+        })
+    };
     refresh();
     let commit = move || {
         add(s, error, &draft.get_untracked());

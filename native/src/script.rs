@@ -137,7 +137,7 @@ pub fn form(s: Studio, modal: bool) -> View {
         }
         let before = s.script.get_untracked();
         error.set(String::new());
-        spawn(async move {
+        s.spawn_app(async move {
             let result = if paste {
                 let text = nsh_core::element::clipboard_text().await;
                 if text.trim().is_empty() {
@@ -153,13 +153,18 @@ pub fn form(s: Studio, modal: bool) -> View {
             }
             match result {
                 Ok(Some(text))
-                    if s.script.get_untracked() == before && s.busy.get_untracked().is_none() =>
+                    if s.script.try_get() == Some(before)
+                        && s.busy.try_get().flatten().is_none() =>
                 {
-                    s.script.set(text)
+                    let _ = s.script.try_set(text);
                 }
-                Ok(Some(_)) => error.set("文稿已更改或正在处理，请重试".into()),
+                Ok(Some(_)) => {
+                    let _ = error.try_set("文稿已更改或正在处理，请重试".into());
+                }
                 Ok(None) => {}
-                Err(e) => error.set(e),
+                Err(e) => {
+                    let _ = error.try_set(e);
+                }
             }
         });
     };

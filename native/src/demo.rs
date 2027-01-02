@@ -459,8 +459,9 @@ pub fn trial_permission_dialog(s: Studio) -> View {
                             "麦克风权限已被拒绝",
                             "系统已阻止访问麦克风，无法收音试说。请在系统隐私设置中允许说吧!访问麦克风。",
                             "打开系统设置",
-                            || {
+                            move || {
                                 crate::onboarding::mac_perm::spawn_grant_permission(
+                                    s,
                                     crate::onboarding::mac_perm::MacPermKind::Microphone,
                                 );
                             },
@@ -472,8 +473,9 @@ pub fn trial_permission_dialog(s: Studio) -> View {
                             "缺少「辅助功能」权限",
                             "用于在试说与日常听写时将识别结果自动输入到当前光标处。",
                             "授予权限",
-                            || {
+                            move || {
                                 crate::onboarding::mac_perm::spawn_grant_permission(
+                                    s,
                                     crate::onboarding::mac_perm::MacPermKind::Accessibility,
                                 );
                             },

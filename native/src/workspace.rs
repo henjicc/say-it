@@ -1858,7 +1858,7 @@ fn subtle_text_link(label: &str, f: impl Fn() + 'static) -> View {
 
 fn open_data_dir(s: Studio) {
     if let Some(dir) = crate::settings_ext::effective_data_dir() {
-        spawn(async move {
+        s.spawn_app(async move {
             if let Err(e) = nsh_core::element::open_path(dir).await {
                 let msg = format!("无法打开数据目录：{e}");
                 let _ = s
@@ -1986,7 +1986,7 @@ fn spawn_single_permission_grant(s: Studio, alerts: AlertState, perm: MacPermKin
         }
         alerts.mac_action_error.set(String::new());
         alerts.mac_perm_busy.set(Some(perm));
-        spawn(async move {
+        s.spawn_app(async move {
             let step_res = crate::onboarding::mac_perm::grant_permission(perm).await;
             let now_ax = crate::onboarding::mac_perm::accessibility_granted();
             let now_im = crate::onboarding::mac_perm::input_monitoring_granted();
@@ -2101,7 +2101,7 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
             }
             SystemAlertKind::UpgradeNotice => {
                 let open_qq = move || {
-                    spawn(async move {
+                    s.spawn_app(async move {
                         let _ = nsh_core::element::open_url(QQ_GROUP_URL).await;
                     });
                 };

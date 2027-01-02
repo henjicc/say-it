@@ -764,7 +764,7 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                         if s.preview {
                             return;
                         }
-                        spawn(async move {
+                        s.spawn_app(async move {
                             let dialog = nsh_core::file_dialog::OpenDialog::folders();
                             match pick_paths(dialog).await {
                                 Ok(Some(paths)) => {
@@ -776,7 +776,7 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                                             .take(1024)
                                             .collect();
                                         if !chosen.is_empty() {
-                                            draft.try_set(chosen.clone());
+                                            let _ = draft.try_set(chosen.clone());
                                             s.prefs.update(|p| {
                                                 p.assistant.acp_workspace_dir = chosen
                                             });
@@ -784,7 +784,9 @@ fn acp_controls(s: Studio, pro: bool) -> View {
                                     }
                                 }
                                 Ok(None) => {}
-                                Err(e) => s.message.set(format!("选择目录失败：{e}")),
+                                Err(e) => {
+                                    let _ = s.message.try_set(format!("选择目录失败：{e}"));
+                                }
                             }
                         });
                     })

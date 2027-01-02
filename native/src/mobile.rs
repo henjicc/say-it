@@ -262,6 +262,8 @@ pub(crate) fn home_with(
         }
     };
 
+    let root_owner = nsh_core::element::Owner::current();
+
     dynamic(move || {
         let active_loc = locale.get();
         crate::i18n::set_active(active_loc);
@@ -428,39 +430,41 @@ pub(crate) fn home_with(
                                         apply_busy.set(true);
                                         message.set(String::new());
                                         let gen_async = gen_for_apply.clone();
-                                        spawn(async move {
-                                            // 先查是否有文本，避免剪贴板为空时在 iOS 上触发无意义的粘贴权限弹窗。
-                                            let has_text =
-                                                nsh_core::element::clipboard_has_text().await;
-                                            if gen_async.load(Ordering::Acquire) != req_id {
-                                                return;
-                                            }
-                                            let clip_text = if has_text {
-                                                nsh_core::element::clipboard_text().await
-                                            } else {
-                                                String::new()
-                                            };
-                                            if gen_async.load(Ordering::Acquire) != req_id {
-                                                return;
-                                            }
-                                            let clip =
-                                                classify_nsh_clipboard_read(has_text, &clip_text);
-                                            let res = render_content_checked(
-                                                &template,
-                                                current_local_datetime(),
-                                                active_loc,
-                                                clip,
-                                            );
-                                            apply_busy.try_set(false);
-                                            match res {
-                                                Ok(v) => {
-                                                    output.try_set(v);
-                                                    message.try_set(String::new());
+                                        let _ = root_owner.run(|| {
+                                            spawn(async move {
+                                                // 先查是否有文本，避免剪贴板为空时在 iOS 上触发无意义的粘贴权限弹窗。
+                                                let has_text =
+                                                    nsh_core::element::clipboard_has_text().await;
+                                                if gen_async.load(Ordering::Acquire) != req_id {
+                                                    return;
                                                 }
-                                                Err(err) => {
-                                                    message.try_set(err);
+                                                let clip_text = if has_text {
+                                                    nsh_core::element::clipboard_text().await
+                                                } else {
+                                                    String::new()
+                                                };
+                                                if gen_async.load(Ordering::Acquire) != req_id {
+                                                    return;
                                                 }
-                                            }
+                                                let clip =
+                                                    classify_nsh_clipboard_read(has_text, &clip_text);
+                                                let res = render_content_checked(
+                                                    &template,
+                                                    current_local_datetime(),
+                                                    active_loc,
+                                                    clip,
+                                                );
+                                                let _ = apply_busy.try_set(false);
+                                                match res {
+                                                    Ok(v) => {
+                                                        let _ = output.try_set(v);
+                                                        let _ = message.try_set(String::new());
+                                                    }
+                                                    Err(err) => {
+                                                        let _ = message.try_set(err);
+                                                    }
+                                                }
+                                            })
                                         });
                                     }
                                     Err(e) => {
@@ -903,6 +907,7 @@ fn mobile_snippets_section(
 mod tests {
     use super::*;
     use crate::application::{Preferences, Snippet};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn mobile_pipeline_applies_rule_table_and_snippets_with_itn() {
@@ -1056,5 +1061,58 @@ mod tests {
             .is_err()
         );
         assert!(process_mobile_text(&p, "粘贴备注").is_err());
+    }
+
+    #[test]
+    fn root_owner_spawn_survives_dynamic_child_disposal_and_handles_dead_signals() {
+        static BUSY_RESET: AtomicBool = AtomicBool::new(false);
+        static DEAD_TASK_FINISHED: AtomicBool = AtomicBool::new(false);
+        BUSY_RESET.store(false, Ordering::Release);
+        DEAD_TASK_FINISHED.store(false, Ordering::Release);
+
+        #[component]
+        fn MobileOwnerProbe() -> impl IntoElement {
+            let root_owner = nsh_core::element::Owner::current();
+            let apply_busy = signal(false);
+
+            let (dynamic_child, _) = nsh_core::element::create_root(|| {
+                apply_busy.set(true);
+                let _ = root_owner.run(|| {
+                    spawn(async move {
+                        let _ = apply_busy.try_set(false);
+                        BUSY_RESET.store(
+                            apply_busy.try_get() == Some(false),
+                            Ordering::Release,
+                        );
+                    })
+                });
+            });
+            dynamic_child.dispose();
+
+            let (dead_page, _) = nsh_core::element::create_root(|| {
+                let dead_busy = signal(true);
+                let _ = root_owner.run(|| {
+                    spawn(async move {
+                        let _ = dead_busy.try_set(false);
+                        DEAD_TASK_FINISHED.store(true, Ordering::Release);
+                    })
+                });
+            });
+            dead_page.dispose();
+            view()
+        }
+
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(400.), px(640.)));
+        core.mount_root(&nsh_core::element::Root::new::<MobileOwnerProbe>(|| ()));
+        core.commit().expect("mobile 根作用域测试");
+        core.run_component_tasks();
+        assert!(
+            BUSY_RESET.load(Ordering::Acquire),
+            "外层 dynamic 重建销毁子 Owner 时，挂在根 Owner 的任务应正常复位 apply_busy"
+        );
+        assert!(
+            DEAD_TASK_FINISHED.load(Ordering::Acquire),
+            "目标信号所属页面销毁后，try_set 回写不得 panic"
+        );
     }
 }

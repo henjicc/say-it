@@ -12,9 +12,9 @@ fn about_info_rows(
 ) -> View {
     let t = theme();
     let open = move |url: &'static str| {
-        spawn(async move {
+        s.spawn_app(async move {
             if !nsh_core::element::open_url(url).await {
-                info.try_set("无法打开链接，请检查默认浏览器".into());
+                let _ = info.try_set("无法打开链接，请检查默认浏览器".into());
             }
         });
     };
@@ -765,7 +765,7 @@ pub fn environment(s: Studio) -> View {
                                         }
                                         resetting.set(true);
                                         reset_note.set(None);
-                                        spawn(async move {
+                                        s.spawn_app(async move {
                                             let res = nsh_core::element::blocking(
                                                 crate::macos_native::reset_all_stale_tcc_permissions,
                                             )
@@ -869,15 +869,15 @@ pub fn environment(s: Studio) -> View {
                         v.child(secondary("打开系统设置", move || {
                             use crate::onboarding::mac_perm::{MacPermKind, spawn_grant_permission};
                             if url.ends_with("Privacy_Accessibility") {
-                                spawn_grant_permission(MacPermKind::Accessibility);
+                                spawn_grant_permission(s, MacPermKind::Accessibility);
                             } else if url.ends_with("Privacy_ScreenCapture") {
-                                spawn_grant_permission(MacPermKind::ScreenRecording);
+                                spawn_grant_permission(s, MacPermKind::ScreenRecording);
                             } else if url.ends_with("Privacy_ListenEvent") {
-                                spawn_grant_permission(MacPermKind::InputMonitoring);
+                                spawn_grant_permission(s, MacPermKind::InputMonitoring);
                             } else if url.ends_with("Privacy_Microphone") {
-                                spawn_grant_permission(MacPermKind::Microphone);
+                                spawn_grant_permission(s, MacPermKind::Microphone);
                             } else {
-                                spawn(async move {
+                                s.spawn_app(async move {
                                     let _ = nsh_core::element::open_url(url).await;
                                 });
                             }

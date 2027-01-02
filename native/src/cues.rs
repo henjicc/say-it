@@ -149,13 +149,13 @@ impl DelayedMute {
     }
 }
 
-fn preview(id: String, slot: usize, error: Signal<String>) {
+fn preview(s: Studio, id: String, slot: usize, error: Signal<String>) {
     if id != "none" {
         warm();
     }
     let dir = directory();
-    error.set(String::new());
-    spawn(async move {
+    let _ = error.try_set(String::new());
+    s.spawn_app(async move {
         match nsh_core::element::blocking(move || play(dir.as_deref(), &id, slot))
             .await
             .map_err(|e| e.to_string())
@@ -163,12 +163,12 @@ fn preview(id: String, slot: usize, error: Signal<String>) {
         {
             Ok(Some(started)) => {
                 if started.await.is_err() {
-                    error.try_set("无法打开音频输出设备".into());
+                    let _ = error.try_set("无法打开音频输出设备".into());
                 }
             }
             Ok(None) => {}
             Err(e) => {
-                error.try_set(e);
+                let _ = error.try_set(e);
             }
         }
     });
@@ -318,7 +318,7 @@ fn input_meter(s: Studio, threshold: Option<Signal<f32>>) -> View {
                     } else {
                         "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
                     };
-                    spawn(async move {
+                    s.spawn_app(async move {
                         let _ = nsh_core::element::open_url(url).await;
                     });
                 }));
@@ -675,17 +675,19 @@ pub fn picker(s: Studio) -> View {
                         }
                         let apply = move || {
                             s.prefs.update(|p| p.cues.tones[slot] = id.to_string());
-                            preview(id.to_string(), slot, error);
+                            preview(s, id.to_string(), slot, error);
                         };
                         if custom_file {
                             importing.set(true);
-                            spawn(async move {
+                            s.spawn_app(async move {
                                 match custom(slot).await {
                                     Ok(true) => apply(),
                                     Ok(false) => {}
-                                    Err(e) => error.set(e),
+                                    Err(e) => {
+                                        let _ = error.try_set(e);
+                                    }
                                 }
-                                importing.set(false);
+                                let _ = importing.try_set(false);
                             });
                         } else {
                             apply()
@@ -717,7 +719,7 @@ pub fn picker(s: Studio) -> View {
                                 })
                                 .child(
                                     tool(&format!("试听{label}"), PLAY, move || {
-                                        preview(id.into(), slot, error)
+                                        preview(s, id.into(), slot, error)
                                     })
                                     .w(px(24.))
                                     .h(px(24.))

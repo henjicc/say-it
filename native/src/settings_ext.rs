@@ -6382,7 +6382,7 @@ pub(crate) fn context_debug_window(s: Studio) -> AnyElement {
             let prefs = s.prefs.get_untracked();
             let ocr_ovr = cap_ocr_override.get_untracked();
             let side = cap_max_side.get_untracked();
-            spawn(async move {
+            s.spawn_app(async move {
                 if delay_ms > 0 {
                     timer(Duration::from_millis(delay_ms)).await;
                 }
