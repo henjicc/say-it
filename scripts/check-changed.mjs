@@ -122,6 +122,7 @@ export function nativeRustModuleFilterForFile(rel, platform = process.platform) 
 // sayit-sdk-host 经 `#[path = "..."]` 挂载的 src-tauri/src 模块清单（含嵌套 `#[path]`）。
 const SDK_HOST_SHARED_FILES = new Set([
   "src-tauri/src/async_rt.rs",
+  "src-tauri/src/atomic_file.rs",
   "src-tauri/src/cancellation.rs",
   "src-tauri/src/i18n.rs",
   "src-tauri/src/nsh_wire.rs",
