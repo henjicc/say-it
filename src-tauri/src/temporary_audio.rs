@@ -34,10 +34,17 @@ fn options() -> OpenOptions {
 }
 
 impl TemporaryFile {
-    // 试听协议需要按路径打开文件；Windows 只额外允许读和共享删除，不允许其他写入者。
+    // 试听与抽音文件需要按路径打开；Windows 只额外允许读和共享删除，不允许其他写入者。
     pub(crate) fn create_readable() -> io::Result<Self> {
-        let path =
-            std::env::temp_dir().join(format!("say-it-audio-lab-{}.wav", uuid::Uuid::new_v4()));
+        Self::create_readable_with_ext("wav")
+    }
+    pub(crate) fn create_readable_with_ext(ext: &str) -> io::Result<Self> {
+        let ext = ext.trim().trim_start_matches('.');
+        let ext = if ext.is_empty() { "wav" } else { ext };
+        let path = std::env::temp_dir().join(format!(
+            "say-it-audio-lab-{}.{ext}",
+            uuid::Uuid::new_v4()
+        ));
         let mut options = options();
         #[cfg(windows)]
         {

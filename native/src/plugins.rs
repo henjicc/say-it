@@ -445,9 +445,14 @@ pub struct Manager {
     pub(crate) active: Signal<String>,
     tx: Stored<mpsc::UnboundedSender<sayit_sdk_host::host::PackageOp>>,
     rx: Stored<Option<mpsc::UnboundedReceiver<sayit_sdk_host::host::PackageOp>>>,
+    owner: nsh_core::element::Owner,
 }
 
 impl Manager {
+    fn spawn_root<T: 'static>(self, future: impl std::future::Future<Output = T> + 'static) {
+        let _ = self.owner.run(|| spawn(future));
+    }
+
     pub fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let login = Arc::new(std::sync::Mutex::new(None));
@@ -482,6 +487,7 @@ impl Manager {
             active: signal(String::new()),
             tx: stored(tx),
             rx: stored(Some(rx)),
+            owner: nsh_core::element::Owner::current(),
         }
     }
 
@@ -559,7 +565,7 @@ impl Manager {
             && handle.digest == ext.digest
             && handle.is_alive()
         {
-            spawn(async move {
+            self.spawn_root(async move {
                 let res = nsh_core::element::blocking(move || handle.focus())
                     .await
                     .map_err(|e| e.to_string())
@@ -589,14 +595,14 @@ impl Manager {
         let digest = ext.digest.clone();
         let provider = ext.provider.clone();
         let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        spawn(async move {
+        self.spawn_root(async move {
             if closed_rx.recv().await.is_some() && self.login_gen.get() == epoch {
                 let _ = Self::take_matching_login(&self.login_session.get(), Some(&plugin_id));
                 self.login_open_for.try_set(None);
             }
         });
         let pid_state = ext.id.clone();
-        spawn(async move {
+        self.spawn_root(async move {
             let pid_run = pid_state.clone();
             let slot_run = slot.clone();
             let res = nsh_core::element::blocking(move || {
@@ -672,7 +678,7 @@ impl Manager {
         self.busy.set(true);
         self.active.set(ext.id.clone());
         self.status.set("正在获取并保护登录会话…");
-        spawn(async move {
+        self.spawn_root(async move {
             let handle_run = handle.clone();
             let res = nsh_core::element::blocking(move || handle_run.sync())
                 .await
@@ -722,7 +728,7 @@ impl Manager {
         self.busy.set(true);
         self.active.set(ext.id.clone());
         self.status.set("正在清除登录会话…");
-        spawn(async move {
+        self.spawn_root(async move {
             // 必须先清理浏览数据并等待登录 WebView 进程完全退出，再清理 plugin-webviews 目录。
             self.close_login_and_wait_opts(Some(&ext.id), true).await;
             let op = build_action_op(s, &ext, "clearSession".into());
@@ -781,7 +787,7 @@ impl Manager {
             let cancel = self.cancel.get();
             self.busy.set(true);
             self.progress_text.set("正在自动续期插件登录会话…".into());
-            spawn(async move {
+            self.spawn_root(async move {
                 let res = nsh_core::element::blocking(move || {
                     build_action_op_from_prefs(&prefs, false, &ext, action, &cancel)
                 })
@@ -1037,7 +1043,7 @@ impl Manager {
         self.refreshing.set(true);
         self.catalog_error.set(String::new());
         let cancel = self.cancel.get();
-        spawn(async move {
+        self.spawn_root(async move {
             let response =
                 nsh_core::element::blocking(move || request(Packages::Catalog, Some(cancel)))
                     .await
@@ -1589,7 +1595,7 @@ pub fn install_package_button(s: Studio, primary: bool) -> View {
     let manager = s.plugins;
     let disabled = move || s.busy.get().is_some();
     let install = move || {
-        spawn(async move {
+        s.spawn_app(async move {
             let dialog = OpenDialog::files().filter(FileFilter::new("说吧包", ["sayit"]));
             match pick_paths(dialog).await {
                 Ok(Some(paths)) => {
@@ -2491,7 +2497,7 @@ fn standalone_plugin_view(s: Studio, plugin_id: String) -> View {
                                                 .insert(pid_save.clone(), chrono::Utc::now().timestamp());
                                         });
                                         refreshing_plugin_llm.set(true);
-                                        spawn(async move {
+                                        s.spawn_app(async move {
                                             let res = nsh_core::element::blocking(move || {
                                                 engine::cloud::sdk_discover_plugin_llm(
                                                     &prefs_snap,
@@ -3265,7 +3271,7 @@ pub fn dialog(s: Studio) -> View {
                         installing.set(true);
                         // 在整个解包覆盖周期内挂起该模型包驻留并同步释放句柄，避免后台调度重加载导致 Windows 文件锁失败。
                         let mgr = manager;
-                        spawn(async move {
+                        mgr.spawn_root(async move {
                             let suspend_guard = nsh_core::element::blocking(move || {
                                 crate::engine::residency::suspend_pack_blocking(&id)
                             })

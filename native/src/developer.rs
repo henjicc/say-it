@@ -4046,7 +4046,7 @@ fn smart(s: Studio) -> View {
             let message = if !model_ready() {
                 "请先在「模型与服务」中配置在线润色模型或安装本地润色模型。".to_owned()
             } else if is_cloud {
-                format!("当前模板「{tpl_name}」· 模型「{model_label}」（云端请求可能产生费用）。")
+                format!("当前模板「{tpl_name}」· 模型「{model_label}」。")
             } else {
                 format!("当前模板「{tpl_name}」· 模型「{model_label}」，仅在本机运行。")
             };

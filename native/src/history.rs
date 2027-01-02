@@ -461,6 +461,7 @@ fn build_playback_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
 }
 
 fn play_history_wav(
+    s: Studio,
     filename: &str,
     playing: Signal<Option<Uuid>>,
     id: Uuid,
@@ -489,7 +490,7 @@ fn play_history_wav(
     }
     let my_gen = AUDIO_PLAYBACK_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     playing.set(Some(id));
-    spawn(async move {
+    s.spawn_app(async move {
         let done_ok = nsh_core::element::blocking(move || -> Result<(), String> {
             let host = cpal::default_host();
             let device = host
@@ -3123,7 +3124,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                                         stop_history_playback();
                                         playing.set(None);
                                     } else {
-                                        play_history_wav(&wav_name, playing, id, s.message);
+                                        play_history_wav(s, &wav_name, playing, id, s.message);
                                     }
                                 },
                             )
@@ -3160,7 +3161,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                     .when(!err_copy.is_empty(), |v| {
                         v.child(button("复制错误", false, move || {
                             let text = err_copy.clone();
-                            spawn(async move {
+                            s.spawn_app(async move {
                                 let _ = set_clipboard_text(text).await;
                                 s.message.set("已复制错误".into());
                             });

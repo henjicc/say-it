@@ -10,6 +10,14 @@ fn should_animate(preview: bool, lifecycle: Lifecycle, window: Option<(bool, boo
             && window.is_some_and(|(visible, focused)| visible && focused))
 }
 
+fn should_animate_visible(
+    preview: bool,
+    lifecycle: Lifecycle,
+    window: Option<(bool, bool)>,
+) -> bool {
+    preview || (lifecycle != Lifecycle::Background && window.is_some_and(|(visible, _)| visible))
+}
+
 fn demo_active(preview: bool) -> Memo<bool> {
     computed(move || {
         should_animate(
@@ -20,7 +28,17 @@ fn demo_active(preview: bool) -> Memo<bool> {
     })
 }
 
-pub(crate) fn timeline(s: Studio, ms: f32, still: f32) -> AnimatedValue {
+fn progress_active(preview: bool) -> Memo<bool> {
+    computed(move || {
+        should_animate_visible(
+            preview,
+            lifecycle(),
+            desk::window_state().map(|w| (w.visible, w.focused)),
+        )
+    })
+}
+
+fn timeline_with(s: Studio, ms: f32, still: f32, running: Memo<bool>) -> AnimatedValue {
     #[cfg(windows)]
     if s.preview {
         if let Some(frame) = screenshot::frame() {
@@ -28,7 +46,6 @@ pub(crate) fn timeline(s: Studio, ms: f32, still: f32) -> AnimatedValue {
         }
     }
     let clock = animated_value(0.);
-    let running = demo_active(s.preview);
     effect(move || {
         if reduce_motion() || !running.get() {
             clock.set(still);
@@ -45,6 +62,14 @@ pub(crate) fn timeline(s: Studio, ms: f32, still: f32) -> AnimatedValue {
         cleanup(move || cycle.stop());
     });
     clock
+}
+
+pub(crate) fn timeline(s: Studio, ms: f32, still: f32) -> AnimatedValue {
+    timeline_with(s, ms, still, demo_active(s.preview))
+}
+
+fn progress_timeline(s: Studio, ms: f32, still: f32) -> AnimatedValue {
+    timeline_with(s, ms, still, progress_active(s.preview))
 }
 
 fn envelope(clock: AnimatedValue, start: f32, end: f32) -> AnimatedNode {
@@ -2345,7 +2370,8 @@ pub fn overview(s: Studio, page: Page) -> AnyElement {
 
 pub fn weave(s: Studio, label: &'static str) -> View {
     let t = theme();
-    let clock = timeline(s, 2500., 55.);
+    // 后台处理进度条在窗口可见但失焦时保持播放，仅隐藏或退到后台时才暂停。
+    let clock = progress_timeline(s, 2500., 55.);
     let bars = [
         8., 18., 12., 24., 15., 28., 12., 20., 26., 14., 22., 10., 16., 24., 12., 19., 14., 9.,
     ];
@@ -2418,7 +2444,25 @@ pub fn weave(s: Studio, label: &'static str) -> View {
                         .bind_translate_x(&clock.interpolate(&[0., 100.], &[10.56, 253.44])),
                 ),
         )
-        .child(line(label, 13., t.muted))
+        .child(
+            text(move || {
+                let status = if label == "正在 AI 优化字幕…" {
+                    s.status.get()
+                } else if label == "正在整理会议纪要…" || s.file_busy.get().is_none() {
+                    String::new()
+                } else {
+                    s.file_status.get()
+                };
+                if status.is_empty() || status == "正在转写" {
+                    crate::i18n::t(label).into_owned()
+                } else {
+                    crate::i18n::t(&status).into_owned()
+                }
+            })
+            .font_family(FONT)
+            .text_size(px(13.))
+            .text_color(rgb(t.muted)),
+        )
 }
 
 #[cfg(test)]
@@ -2470,5 +2514,35 @@ mod tests {
             Some((true, true))
         ));
         assert!(!should_animate(false, Lifecycle::Active, None));
+    }
+
+    #[test]
+    fn progress_animation_keeps_running_while_window_is_visible_but_unfocused() {
+        assert!(should_animate_visible(
+            false,
+            Lifecycle::Active,
+            Some((true, true))
+        ));
+        assert!(should_animate_visible(
+            false,
+            Lifecycle::Active,
+            Some((true, false))
+        ));
+        assert!(should_animate_visible(
+            false,
+            Lifecycle::Inactive,
+            Some((true, false))
+        ));
+        assert!(!should_animate_visible(
+            false,
+            Lifecycle::Active,
+            Some((false, true))
+        ));
+        assert!(!should_animate_visible(
+            false,
+            Lifecycle::Background,
+            Some((true, true))
+        ));
+        assert!(!should_animate_visible(false, Lifecycle::Active, None));
     }
 }

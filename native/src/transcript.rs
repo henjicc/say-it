@@ -878,7 +878,7 @@ impl Transport {
                     .text_color(rgb(t.muted)),
             )
     }
-    pub(super) fn bar(self, doc: state::Document) -> View {
+    pub(super) fn bar(self, doc: state::Document, show_waveform: bool) -> View {
         let t = theme();
         let width = signal(1f32);
         let ratio =
@@ -891,34 +891,47 @@ impl Transport {
                 false,
             ))
         };
-        let bars = doc.recording.with_untracked(|rec| {
-            let n = rec.peaks.len();
-            (0..76)
-                .map(|i| {
-                    let a = i * n / 76;
-                    let b = ((i + 1) * n / 76).max(a + 1).min(n);
-                    let peak = rec.peaks[a..b].iter().copied().fold(0f32, f32::max);
-                    24. * (0.12 + 0.84 * peak.min(1.).powf(0.72))
-                })
-                .collect::<Vec<_>>()
-        });
+        let bars = if show_waveform {
+            doc.recording.with_untracked(|rec| {
+                let n = rec.peaks.len();
+                (0..76)
+                    .map(|i| {
+                        let a = i * n / 76;
+                        let b = ((i + 1) * n / 76).max(a + 1).min(n);
+                        let peak = rec.peaks[a..b].iter().copied().fold(0f32, f32::max);
+                        24. * (0.12 + 0.84 * peak.min(1.).powf(0.72))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            Vec::new()
+        };
+        let hovered = signal(false);
         let scrubber =
             view()
                 .flex_1()
                 .min_w(px(0.))
                 .relative()
                 .flex_row()
-                .h(px(34.))
+                .h(px(if show_waveform { 34. } else { 26. }))
                 .items_center()
                 .focusable(true)
                 .label(crate::i18n::t("播放进度").into_owned())
                 .cursor_pointer()
                 .pointer_events(nsh_core::PointerEvents::BoxOnly)
                 .focus_visible(move |v| v.outline(px(1.)).outline_color(rgb(t.accent)))
+                .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+                .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
                 .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
                 .claim_touches(TouchClaim::on_move())
                 .on_responder_move(move |e: &ResponderEvent| seek(e.location.x.0))
-                .on_press(move |e: &PressEvent| seek(e.position.x.0))
+                .on_press(move |e: &PressEvent| {
+                    if e.clicks > 0 {
+                        seek(e.position.x.0)
+                    } else {
+                        self.toggle()
+                    }
+                })
                 .on_key_down(move |e: &KeyEvent| match e.key.as_ref() {
                     "ArrowLeft" => self.jump(-2000),
                     "ArrowRight" => self.jump(2000),
@@ -926,42 +939,73 @@ impl Transport {
                     "End" => seek(width.get_untracked()),
                     _ => {}
                 })
-                .child(dynamic(move || {
-                    let count = (width.get() / 3.).floor().clamp(1., 76.) as usize;
-                    view()
-                        .flex_row()
-                        .flex_1()
-                        .gap(px(2.))
-                        .items_center()
-                        .children((0..count).map(|i| {
-                            let h = bars[i * 76 / count..(i + 1) * 76 / count]
-                                .iter()
-                                .copied()
-                                .fold(0f32, f32::max);
-                            view()
-                                .flex_1()
-                                .rounded_full()
-                                .h(px(h))
-                                .transition_colors()
-                                .duration(duration(100.))
-                                .bg(move || {
-                                    if i as f32 <= ratio() * count as f32 {
-                                        rgb(t.accent)
-                                    } else {
-                                        rgb(t.edge)
-                                    }
-                                })
-                        }))
-                }))
-                .child(
-                    view()
-                        .absolute()
-                        .w(px(2.))
-                        .h(px(30.))
-                        .rounded_full()
-                        .bg(rgb(t.accent))
-                        .left(move || Length::from(relative(ratio()))),
-                )
+                .when(show_waveform, |v| {
+                    v.child(dynamic(move || {
+                        let count = (width.get() / 3.).floor().clamp(1., 76.) as usize;
+                        view()
+                            .flex_row()
+                            .flex_1()
+                            .gap(px(2.))
+                            .items_center()
+                            .children((0..count).map(|i| {
+                                let h = bars[i * 76 / count..(i + 1) * 76 / count]
+                                    .iter()
+                                    .copied()
+                                    .fold(0f32, f32::max);
+                                view()
+                                    .flex_1()
+                                    .rounded_full()
+                                    .h(px(h))
+                                    .transition_colors()
+                                    .duration(duration(100.))
+                                    .bg(move || {
+                                        if i as f32 <= ratio() * count as f32 {
+                                            rgb(t.accent)
+                                        } else {
+                                            rgb(t.edge)
+                                        }
+                                    })
+                            }))
+                    }))
+                    .child(
+                        view()
+                            .absolute()
+                            .w(px(2.))
+                            .h(px(30.))
+                            .rounded_full()
+                            .bg(rgb(t.accent))
+                            .left(move || Length::from(relative(ratio()))),
+                    )
+                })
+                .when(!show_waveform, |v| {
+                    v.child(
+                        view()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(rgb(t.well))
+                            .child(
+                                view()
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(rgb(t.accent))
+                                    .w(move || Length::from(relative(ratio()))),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .absolute()
+                            .w(px(12.))
+                            .h(px(12.))
+                            .ml(px(-6.))
+                            .rounded_full()
+                            .bg(t.surface_bg())
+                            .border_2()
+                            .border_color(rgb(t.accent))
+                            .opacity(move || if hovered.get() { 1. } else { 0.88 })
+                            .left(move || Length::from(relative(ratio()))),
+                    )
+                })
                 .child(dynamic(move || {
                     view()
                         .absolute()
@@ -994,10 +1038,10 @@ impl Transport {
             .flex_none()
             .border_t_1()
             .border_color(rgb(t.line))
-            .h(px(64.))
-            .px(px(10.))
+            .h(px(if show_waveform { 64. } else { 54. }))
+            .px(px(14.))
             .flex_row()
-            .gap(px(5.))
+            .gap(px(8.))
             .items_center()
             .child(tool("后退 5 秒", UNDO, move || self.jump(-5000)))
             .child(dynamic(move || {
@@ -1411,7 +1455,7 @@ pub(crate) fn trigger_summary(s: Studio) {
     let rev = doc.revision.get_untracked();
     s.summary_busy.set(true);
     let worker_cancel = cancel.clone();
-    spawn(async move {
+    s.spawn_app(async move {
         let res = nsh_core::element::blocking(move || {
             crate::engine::run_summary_background(&prefs, credentials, &formatted, &worker_cancel)
         })
@@ -1796,6 +1840,27 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
     );
     let editing =
         signal(application::edited_track(&doc.track(), &doc.text.get_untracked()).is_err());
+    effect(move || {
+        if s.page.get() != Page::Transcript
+            || editing.get()
+            || s.modal.get().is_some()
+            || s.system_alert_open.get()
+            || s.shortcut_conflict.get().is_some()
+            || s.recording_key.get().is_some()
+        {
+            return;
+        }
+        if let Some(p) = player {
+            nsh_core::element::on_key_with(
+                "space",
+                nsh_core::element::KeyOptions {
+                    over_focused: nsh_core::keymap::OverFocused::Pointer,
+                    ..Default::default()
+                },
+                move |_| p.toggle(),
+            );
+        }
+    });
     let export_timestamp = signal(true);
     let export_speaker = signal(true);
     let normal = move || !summary.get() && !editing.get();
@@ -1979,7 +2044,7 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
         } else {
             scroll_fade(s.preview, body).into_element()
         })
-        .when_some(player, |v, p| v.child(p.bar(doc)))
+        .when_some(player, |v, p| v.child(p.bar(doc, true)))
 }
 
 #[cfg(test)]

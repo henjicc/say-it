@@ -92,6 +92,72 @@ fn drag_paths(uris: &[String]) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+fn is_settings_directory(page: Page) -> bool {
+    !matches!(page, Dictation | Captions | Transcript | Assistant)
+}
+
+fn workspace_nav_page(mode: Layout, page: Page) -> Page {
+    if mode == Layout::Split && is_settings_directory(page) {
+        Settings
+    } else {
+        page
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsPane {
+    General,
+    Models,
+    Audio,
+    About,
+    Other(Page),
+}
+
+impl SettingsPane {
+    fn from_state(page: Page, tab: usize) -> Self {
+        match page {
+            Settings => match tab {
+                1 => Self::Audio,
+                2 => Self::About,
+                _ => Self::General,
+            },
+            Models => Self::Models,
+            other => Self::Other(other),
+        }
+    }
+
+    fn rank(self) -> usize {
+        match self {
+            Self::General => 0,
+            Self::Models => 1,
+            Self::Audio => 2,
+            Self::About => 3,
+            Self::Other(_) => 4,
+        }
+    }
+
+    fn motion(last: Self, next: Self) -> SlideMotion {
+        SlideMotion::Vertical(next.rank() > last.rank())
+    }
+}
+
+// 弹窗与角标只依赖语言、配色、明暗与毛玻璃开关；通过 Memo 去重，避免修改其他业务设置
+// （如插件更新、开关切换）时重建整层 overlay 并重放淡入动画导致闪动。
+fn overlay_appearance(
+    s: Studio,
+) -> Memo<(crate::i18n::Locale, crate::application::Colors, bool, bool)> {
+    computed(move || {
+        let (locale, colors, glass) = s.prefs.with(|p| {
+            (
+                crate::i18n::resolve(&p.ui_locale),
+                p.colors,
+                p.orb.glass_enabled,
+            )
+        });
+        (locale, colors, dark(), glass)
+    })
+}
+
 fn navigation_motion(
     (last_mode, last_page, _): (Layout, Page, bool),
     (mode, page, detail): (Layout, Page, bool),
@@ -312,9 +378,9 @@ pub fn workspace(s: Studio) -> View {
                 {
                     bg_c
                 } else if dark() {
-                    0x121212
+                    0x111113
                 } else {
-                    0xf8f9fb
+                    0xfafafb
                 };
                 let glass_color = widgets::mix(colors.accent, base_raw, if dark() { 0.97 } else { 0.98 });
                 let alpha = (glass_tint.clamp(0, 40) as u32 * 255) / 100;
@@ -363,7 +429,7 @@ pub fn workspace(s: Studio) -> View {
                                         true,
                                         move || {
                                             let mode = s.layout.get();
-                                            let page = s.page.get();
+                                            let page = workspace_nav_page(mode, s.page.get());
                                             (
                                                 mode,
                                                 page,
@@ -379,8 +445,10 @@ pub fn workspace(s: Studio) -> View {
                                                 && !detail
                                             {
                                                 panels::more(s)
+                                            } else if mode == Layout::Split && page == Settings {
+                                                settings_shell(s, split)
                                             } else {
-                                                workspace_body(s, page, mode, split)
+                                                workspace_body(s, page, mode, split, None)
                                             };
                                             if glass_on {
                                                 body.bg(rgba(0))
@@ -404,7 +472,7 @@ pub fn workspace(s: Studio) -> View {
             move || drag_hint.get().is_some() && !s.system_alert_open.get(),
             move || {
                 crate::i18n::set_active(locale.get());
-                let t = Theme::resolve_with_glass(palette.get(), dark(), s.prefs.with(|p| p.orb.glass_enabled));
+                let t = Theme::resolve_with_glass(palette.get(), dark(), glass.get().0);
                 nsh_core::element::provide_context(t);
                 let (art, heading_text, sub_text) = match drag_hint.get_untracked().unwrap_or(DropHint::Sayit) {
                     DropHint::Sayit => (
@@ -487,11 +555,67 @@ pub(super) fn select_tab(s: Studio, tab: usize) {
     }
     s.tab.set(tab);
 }
+// 桌面分栏模式下的设置外框：左侧导航栏常驻不动，右侧内容区按侧边栏顺序做上下过渡。
+fn settings_shell(s: Studio, split: Signal<f32>) -> View {
+    let t = theme();
+    let last_pane = stored(SettingsPane::from_state(
+        s.page.get_untracked(),
+        s.tab.get_untracked(),
+    ));
+    let pane = computed(move || {
+        let page = s.page.get();
+        if s.layout.get() == Layout::Split && is_settings_directory(page) {
+            last_pane.replace(SettingsPane::from_state(page, s.tab.get()));
+        }
+        last_pane.get()
+    });
+    view()
+        .flex_1()
+        .flex_row()
+        .min_h(px(0.))
+        .overflow_hidden()
+        .child(settings_nav(s, pane))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex_col()
+                .overflow_hidden()
+                .child(cross_slide(
+                    true,
+                    move || pane.get(),
+                    SettingsPane::motion,
+                    move |selected| {
+                        let body = match selected {
+                            SettingsPane::General => {
+                                workspace_body(s, Settings, Layout::Split, split, Some(0))
+                            }
+                            SettingsPane::Audio => {
+                                workspace_body(s, Settings, Layout::Split, split, Some(1))
+                            }
+                            SettingsPane::About => {
+                                workspace_body(s, Settings, Layout::Split, split, Some(2))
+                            }
+                            SettingsPane::Models => {
+                                workspace_body(s, Models, Layout::Split, split, None)
+                            }
+                            SettingsPane::Other(p) => {
+                                workspace_body(s, p, Layout::Split, split, None)
+                            }
+                        };
+                        body.bg(t.canvas_bg())
+                    },
+                )),
+        )
+}
+
 fn workspace_body(
     s: Studio,
     page: Page,
     mode: Layout,
     split: Signal<f32>,
+    pinned_tab: Option<usize>,
 ) -> View {
     let target = search::Target::new(s.search_hit);
     #[cfg(windows)]
@@ -521,8 +645,11 @@ fn workspace_body(
     let model_directory = page == Models;
     let master_detail = pro || model_directory;
     let show_directory = signal(s.preview && std::env::args().nth(11).as_deref() == Some("sources"));
-    let last_tab = stored(s.tab.get_untracked());
+    let last_tab = stored(pinned_tab.unwrap_or_else(|| s.tab.get_untracked()));
     let tab = computed(move || {
+        if let Some(fixed) = pinned_tab {
+            return fixed;
+        }
         if s.page.get() == page && s.layout.get() == mode {
             let selected = s.tab.get();
             last_tab.replace(if !master_detail && selected >= tabs(page).len() {
@@ -533,7 +660,7 @@ fn workspace_body(
         }
         last_tab.get()
     });
-    if master_detail || directory {
+    if (master_detail || directory) && pinned_tab.is_none() {
         effect(move || {
             let _ = tab.get();
             target.scroll.scroll_to(point(px(0.), px(0.)), false);
@@ -1054,7 +1181,6 @@ fn workspace_body(
         .flex_row()
         .min_h(px(0.))
         .overflow_hidden()
-        .when(directory, |v| v.child(settings_nav(s, page)))
         .when(master_detail && !compact && page != History, |v| {
             v.child(nodes(s, page, target, pro, show_directory))
         })
@@ -1327,6 +1453,21 @@ fn unified_update_counts(s: Studio) -> (bool, usize, usize) {
 
 const CORNER_CARD_WIDTH: f32 = 336.;
 const SYSTEM_ALERT_MODAL_WIDTH: f32 = 480.;
+const UPGRADE_NOTICE_MODAL_WIDTH: f32 = 576.;
+const QQ_GROUP_URL: &str = "https://qm.qq.com/q/NtUy2RvRyq";
+const SAYIT_QQ_QR_SVG: &str = concat!(
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 33 33">"##,
+    r##"<rect x="0.5" y="0.5" width="6" height="6" rx="0.72" fill="none" stroke="#111827" stroke-width="1"/>"##,
+    r##"<rect x="2" y="2" width="3" height="3" rx="0.45" fill="#111827"/>"##,
+    r##"<rect x="26.5" y="0.5" width="6" height="6" rx="0.72" fill="none" stroke="#111827" stroke-width="1"/>"##,
+    r##"<rect x="28" y="2" width="3" height="3" rx="0.45" fill="#111827"/>"##,
+    r##"<rect x="0.5" y="26.5" width="6" height="6" rx="0.72" fill="none" stroke="#111827" stroke-width="1"/>"##,
+    r##"<rect x="2" y="28" width="3" height="3" rx="0.45" fill="#111827"/>"##,
+    r##"<rect x="24.5" y="24.5" width="4" height="4" rx="0.55" fill="none" stroke="#111827" stroke-width="1"/>"##,
+    r##"<rect x="26" y="26" width="1" height="1" rx="0.25" fill="#111827"/>"##,
+    r##"<path fill="none" stroke="#111827" stroke-width="0.96" stroke-linecap="round" d="M8.5 0.5h.01M12.5 0.5h.01M18.5 0.5h.01M20.5 0.5h.01M22.5 0.5h2M11.5 1.5h4M17.5 1.5h2M23.5 1.5h.01M9.5 2.5h1M13.5 2.5h.01M16.5 2.5h.01M23.5 2.5h1M8.5 3.5h.01M11.5 3.5h1M15.5 3.5h.01M17.5 3.5h2M22.5 3.5h.01M24.5 3.5h.01M11.5 4.5h.01M15.5 4.5h1M18.5 4.5h.01M21.5 4.5h1M24.5 4.5h.01M9.5 5.5h1M13.5 5.5h2M17.5 5.5h.01M19.5 5.5h2M23.5 5.5h1M8.5 6.5h.01M10.5 6.5h.01M12.5 6.5h.01M14.5 6.5h.01M16.5 6.5h.01M18.5 6.5h.01M20.5 6.5h.01M22.5 6.5h.01M24.5 6.5h.01M11.5 7.5h3M16.5 7.5h2M21.5 7.5h2M2.5 8.5h.01M4.5 8.5h2M8.5 8.5h.01M10.5 8.5h.01M12.5 8.5h.01M14.5 8.5h.01M16.5 8.5h1M19.5 8.5h3M25.5 8.5h.01M29.5 8.5h.01M32.5 8.5h.01M0.5 9.5h.01M3.5 9.5h1M7.5 9.5h.01M9.5 9.5h3M16.5 9.5h2M22.5 9.5h.01M24.5 9.5h.01M26.5 9.5h.01M30.5 9.5h2M0.5 10.5h7M9.5 10.5h.01M12.5 10.5h2M16.5 10.5h.01M18.5 10.5h1M21.5 10.5h.01M26.5 10.5h.01M28.5 10.5h1M31.5 10.5h1M0.5 11.5h.01M3.5 11.5h1M7.5 11.5h4M13.5 11.5h.01M15.5 11.5h1M18.5 11.5h2M23.5 11.5h1M0.5 12.5h1M4.5 12.5h.01M6.5 12.5h.01M12.5 12.5h1M17.5 12.5h.01M20.5 12.5h.01M24.5 12.5h3M29.5 12.5h.01M32.5 12.5h.01M0.5 13.5h1M3.5 13.5h.01M7.5 13.5h1M14.5 13.5h.01M16.5 13.5h.01M18.5 13.5h.01M20.5 13.5h.01M24.5 13.5h.01M26.5 13.5h.01M31.5 13.5h1M0.5 14.5h1M3.5 14.5h1M6.5 14.5h1M10.5 14.5h2M16.5 14.5h.01M21.5 14.5h.01M24.5 14.5h1M27.5 14.5h1M31.5 14.5h1M1.5 15.5h.01M7.5 15.5h1M10.5 15.5h.01M12.5 15.5h2M16.5 15.5h6M24.5 15.5h4M31.5 15.5h1M0.5 16.5h9M11.5 16.5h4M18.5 16.5h1M21.5 16.5h2M25.5 16.5h1M28.5 16.5h3M0.5 17.5h.01M2.5 17.5h.01M4.5 17.5h.01M7.5 17.5h.01M9.5 17.5h1M13.5 17.5h.01M15.5 17.5h.01M19.5 17.5h1M26.5 17.5h.01M29.5 17.5h1M32.5 17.5h.01M0.5 18.5h.01M6.5 18.5h.01M11.5 18.5h2M15.5 18.5h2M20.5 18.5h1M26.5 18.5h1M30.5 18.5h2M2.5 19.5h1M5.5 19.5h.01M9.5 19.5h1M15.5 19.5h.01M17.5 19.5h.01M21.5 19.5h1M28.5 19.5h.01M31.5 19.5h1M0.5 20.5h2M4.5 20.5h.01M6.5 20.5h.01M9.5 20.5h.01M11.5 20.5h.01M13.5 20.5h.01M15.5 20.5h.01M17.5 20.5h.01M21.5 20.5h.01M24.5 20.5h.01M26.5 20.5h1M29.5 20.5h.01M32.5 20.5h.01M1.5 21.5h4M7.5 21.5h1M10.5 21.5h.01M12.5 21.5h2M18.5 21.5h3M23.5 21.5h2M30.5 21.5h2M0.5 22.5h.01M5.5 22.5h5M13.5 22.5h1M17.5 22.5h.01M20.5 22.5h4M26.5 22.5h.01M29.5 22.5h1M32.5 22.5h.01M1.5 23.5h1M5.5 23.5h.01M8.5 23.5h.01M12.5 23.5h3M18.5 23.5h1M21.5 23.5h.01M24.5 23.5h1M28.5 23.5h1M0.5 24.5h.01M3.5 24.5h3M10.5 24.5h1M13.5 24.5h2M17.5 24.5h.01M19.5 24.5h.01M23.5 24.5h.01M31.5 24.5h.01M8.5 25.5h1M12.5 25.5h.01M15.5 25.5h.01M17.5 25.5h.01M21.5 25.5h1M29.5 25.5h.01M32.5 25.5h.01M13.5 26.5h.01M16.5 26.5h.01M19.5 26.5h1M22.5 26.5h.01M29.5 26.5h3M8.5 27.5h.01M12.5 27.5h.01M15.5 27.5h2M19.5 27.5h.01M21.5 27.5h1M29.5 27.5h.01M32.5 27.5h.01M8.5 28.5h.01M12.5 28.5h.01M14.5 28.5h.01M17.5 28.5h1M20.5 28.5h.01M22.5 28.5h.01M31.5 28.5h.01M9.5 29.5h.01M11.5 29.5h1M14.5 29.5h1M19.5 29.5h.01M22.5 29.5h1M28.5 29.5h1M8.5 30.5h1M13.5 30.5h.01M17.5 30.5h.01M22.5 30.5h3M27.5 30.5h1M32.5 30.5h.01M10.5 31.5h.01M12.5 31.5h1M18.5 31.5h1M21.5 31.5h.01M23.5 31.5h2M27.5 31.5h.01M31.5 31.5h.01M9.5 32.5h1M12.5 32.5h3M17.5 32.5h.01M19.5 32.5h1M22.5 32.5h.01M24.5 32.5h5M31.5 32.5h1"/>"##,
+    r##"</svg>"##,
+);
 const SHIELD_ALERT_ICON: &str =
     "M12 2 4 5v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V5l-8-3m0 6v4m0 4h.01";
 const ALERT_CIRCLE_ICON: &str =
@@ -1871,15 +2012,18 @@ fn spawn_single_permission_grant(s: Studio, alerts: AlertState, perm: MacPermKin
 }
 
 fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
+    let appearance = overlay_appearance(s);
+    let last_kind = stored(None::<SystemAlertKind>);
     dynamic(move || {
         let Some(kind) = alerts.active_alert.get() else {
+            last_kind.replace(None);
             return view().into_element();
         };
-        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        let (loc, colors, is_dark, glass_on) = appearance.get();
         crate::i18n::set_active(loc);
-        let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
-        let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
+        let t = Theme::resolve_with_glass(colors, is_dark, glass_on);
         nsh_core::element::provide_context(t);
+        let newly_opened = last_kind.replace(Some(kind)) != Some(kind);
 
         let close_alert = move || match kind {
             SystemAlertKind::ReadonlyProtection => alerts.readonly_deferred.set(true),
@@ -1933,7 +2077,8 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
             SystemAlertKind::ReadonlyProtection => {
                 let err_detail = s.init_error.get();
                 view()
-                    .p(px(20.))
+                    .px(px(24.))
+                    .pb(px(16.))
                     .gap(px(10.))
                     .child(
                         line(
@@ -1954,72 +2099,182 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                         )
                     })
             }
-            SystemAlertKind::UpgradeNotice => view()
-                .p(px(20.))
-                .gap(px(14.))
-                .child(
-                    line(
-                        "你的设置、密钥、历史与模型已全部自动迁移保留。全新原生架构带来更低的内存占用与更顺滑的响应体验。",
-                        13.,
-                        t.muted,
-                    )
-                    .line_height(nsh_core::LineHeight::Multiple(1.6)),
-                )
-                .child(dynamic(move || {
-                    let rows = collect_upgrade_missing_perms(alerts);
-                    let err = alerts.mac_action_error.get();
-                    if rows.is_empty() && err.is_empty() {
-                        return view();
-                    }
-                    let has_rows = !rows.is_empty();
-                    view()
-                        .flex_col()
-                        .gap(px(8.))
-                        .when(has_rows, |v| {
-                            v.child(
-                                line(
-                                    "由于原生版变更了程序签名，macOS 需重新确认以下权限（后续更新不再需要）：",
-                                    12.5,
-                                    t.fg,
-                                )
-                                .font_weight(FontWeight::MEDIUM)
-                                .line_height(nsh_core::LineHeight::Multiple(1.5)),
-                            )
-                        })
-                        .when(has_rows, |v| {
-                            v.child(
-                                view().flex_col().gap(px(6.)).children(
-                                    rows.into_iter()
-                                        .map(|perm| missing_permission_row(s, alerts, perm)),
-                                ),
-                            )
-                        })
-                        .when(!err.is_empty(), |v| {
-                            v.child(
-                                line(err, 12., t.err)
-                                    .number_of_lines(2u32)
-                                    .text_overflow(nsh_core::EllipsizeMode::Tail),
-                            )
-                        })
-                }))
-                .child(
+            SystemAlertKind::UpgradeNotice => {
+                let open_qq = move || {
+                    spawn(async move {
+                        let _ = nsh_core::element::open_url(QQ_GROUP_URL).await;
+                    });
+                };
+                let highlight_item = move |content: &'static str| {
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.))
-                        .ml(px(-6.))
-                        .child(subtle_text_link("打开备份目录", move || open_data_dir(s)))
-                        .child(subtle_text_link("反馈与诊断", move || {
-                            close_alert();
-                            if s.try_go(Page::Settings) {
-                                s.tab.set(2);
-                            } else {
-                                s.modal.set(Some((Page::Settings, 0)));
+                        .gap(px(9.))
+                        .child(
+                            view()
+                                .flex_none()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgb(t.accent)),
+                        )
+                        .child(
+                            line(content, 12.5, t.fg)
+                                .flex_1()
+                                .min_w(px(0.))
+                                .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                        )
+                };
+                view().px(px(24.)).pb(px(18.)).pt(px(2.)).child(dynamic(move || {
+                    let narrow = s.width.get() < 560.;
+                    let qr_size = if narrow { 84. } else { 114. };
+                    let left_col = view()
+                        .flex_col()
+                        .gap(px(14.))
+                        .when(!narrow, |v| v.flex_1().min_w(px(0.)))
+                        .child(
+                            line(
+                                "你的设置、密钥、历史与模型已全部自动迁移保留。全新原生架构带来更低的内存占用与更顺滑的响应体验。",
+                                13.,
+                                t.muted,
+                            )
+                            .line_height(nsh_core::LineHeight::Multiple(1.65)),
+                        )
+                        .child(dynamic(move || {
+                            let rows = collect_upgrade_missing_perms(alerts);
+                            let err = alerts.mac_action_error.get();
+                            if rows.is_empty() && err.is_empty() {
+                                return view()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(highlight_item(
+                                        "主窗口原生渲染，常驻待机内存大幅下降",
+                                    ))
+                                    .child(highlight_item(
+                                        "原位承接全部配置与插件，支持随时无损回退旧版",
+                                    ))
+                                    .child(highlight_item(
+                                        "使用中如遇问题或有改进建议，欢迎随时进群反馈",
+                                    ));
                             }
-                        })),
-                ),
+                            let has_rows = !rows.is_empty();
+                            view()
+                                .flex_col()
+                                .gap(px(8.))
+                                .when(has_rows, |v| {
+                                    v.child(
+                                        line(
+                                            "由于原生版变更了程序签名，macOS 需重新确认以下权限（后续更新不再需要）：",
+                                            12.5,
+                                            t.fg,
+                                        )
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                                    )
+                                })
+                                .when(has_rows, |v| {
+                                    v.child(
+                                        view().flex_col().gap(px(6.)).children(
+                                            rows.into_iter().map(|perm| {
+                                                missing_permission_row(s, alerts, perm)
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(!err.is_empty(), |v| {
+                                    v.child(
+                                        line(err, 12., t.err)
+                                            .number_of_lines(2u32)
+                                            .text_overflow(nsh_core::EllipsizeMode::Tail),
+                                    )
+                                })
+                        }));
+
+                    let qr_card = view()
+                        .flex_none()
+                        .p(px(7.))
+                        .rounded(px(8.))
+                        .bg(rgb(0xffffff))
+                        .cursor_pointer()
+                        .tooltip(tip("扫码或点击打开 QQ 加群链接"))
+                        .on_press(open_qq)
+                        .child(
+                            nsh_core::element::svg(nsh_core::element::ImageSrc::svg_markup(
+                                SAYIT_QQ_QR_SVG,
+                            ))
+                            .size(px(qr_size)),
+                        );
+
+                    let qq_copy = view()
+                        .flex_col()
+                        .gap(px(4.))
+                        .when(!narrow, |v| v.items_center())
+                        .when(narrow, |v| v.flex_1().min_w(px(0.)).items_start())
+                        .child(
+                            line("加入 QQ 交流群", 13., t.fg).font_weight(FontWeight::MEDIUM),
+                        )
+                        .child(
+                            line("问题反馈、功能建议与版本尝鲜", 11.5, t.subtle)
+                                .when(!narrow, |v| v.text_center())
+                                .line_height(nsh_core::LineHeight::Multiple(1.45)),
+                        )
+                        .child(
+                            action("点击直接加群", open_qq)
+                                .h(px(26.))
+                                .mt(px(4.))
+                                .px(px(10.))
+                                .rounded(px(6.))
+                                .bg(rgb(t.soft))
+                                .hover(move |v| v.bg(rgb(blend(t.bg, t.accent, 18))))
+                                .child(
+                                    line("点击直接加群", 12., t.accent)
+                                        .font_weight(FontWeight::MEDIUM),
+                                ),
+                        );
+
+                    let right_col = if narrow {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(14.))
+                            .p(px(12.))
+                            .rounded(px(10.))
+                            .bg(t.subpanel_bg())
+                            .child(qr_card)
+                            .child(qq_copy)
+                    } else {
+                        view()
+                            .flex_none()
+                            .w(px(178.))
+                            .p(px(14.))
+                            .rounded(px(10.))
+                            .bg(t.subpanel_bg())
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(qr_card)
+                            .child(qq_copy)
+                    };
+
+                    if narrow {
+                        view()
+                            .flex_col()
+                            .gap(px(14.))
+                            .child(left_col)
+                            .child(right_col)
+                    } else {
+                        view()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(24.))
+                            .child(left_col)
+                            .child(right_col)
+                    }
+                }))
+            }
             SystemAlertKind::MacBlockingPermissions => view()
-                .p(px(20.))
+                .px(px(24.))
+                .pb(px(16.))
                 .gap(px(10.))
                 .child(dynamic(move || {
                     let rows = collect_core_missing_perms(alerts);
@@ -2058,10 +2313,9 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .px(px(20.))
-                .py(px(12.))
-                .border_t_1()
-                .border_color(rgb(t.line))
+                .px(px(24.))
+                .pt(px(4.))
+                .pb(px(20.))
                 .child(
                     subtle_text_link("打开数据目录", move || open_data_dir(s)).ml(px(-6.)),
                 )
@@ -2074,10 +2328,30 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                         .child(urgent_primary_button("立即重启", move || s.relaunch()).h(px(30.))),
                 ),
             SystemAlertKind::UpgradeNotice => view()
-                .px(px(20.))
-                .py(px(12.))
-                .border_t_1()
-                .border_color(rgb(t.line))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .px(px(24.))
+                .pt(px(4.))
+                .pb(px(20.))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .ml(px(-6.))
+                        .child(subtle_text_link("打开备份目录", move || open_data_dir(s)))
+                        .child(raw_line("·", 12., t.faint))
+                        .child(subtle_text_link("反馈与诊断", move || {
+                            close_alert();
+                            if s.try_go(Page::Settings) {
+                                s.tab.set(2);
+                            } else {
+                                s.modal.set(Some((Page::Settings, 0)));
+                            }
+                        })),
+                )
                 .child(dynamic(move || {
                     let has_stale = !collect_upgrade_missing_perms(alerts).is_empty();
                     view()
@@ -2089,7 +2363,7 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                             v.child(focus_on_mount(secondary("稍后处理", close_alert).h(px(30.))))
                         })
                         .when(!has_stale, |v| {
-                            v.child(focus_on_mount(button("知道了", true, close_alert).h(px(30.))))
+                            v.child(focus_on_mount(button("开始使用", true, close_alert).h(px(30.))))
                         })
                 })),
             SystemAlertKind::MacBlockingPermissions => view()
@@ -2097,17 +2371,20 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                 .items_center()
                 .justify_end()
                 .gap(px(8.))
-                .px(px(20.))
-                .py(px(12.))
-                .border_t_1()
-                .border_color(rgb(t.line))
+                .px(px(24.))
+                .pt(px(4.))
+                .pb(px(20.))
                 .child(focus_on_mount(secondary("稍后处理", close_alert).h(px(30.)))),
         };
 
         let prev_focus = capture_focus_origin();
         let modal_overlay_ref = element_ref();
         restore_focus_on_unmount(modal_overlay_ref, prev_focus);
-        let start = if s.preview || reduce_motion() { 1. } else { 0. };
+        let start = if s.preview || reduce_motion() || !newly_opened {
+            1.
+        } else {
+            0.
+        };
         let scrim = animated_value(start);
         let phase = animated_value(start);
         let scale = animated_value(0.975 + 0.025 * start);
@@ -2133,15 +2410,19 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                 view()
                     .absolute()
                     .inset(px(0.))
-                    .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                    .bg(rgba(if is_dark { 0x000000ad } else { 0x0f172a4d }))
                     .bind_opacity(&scrim)
                     .on_press(close_alert),
             )
             .child(
                 view()
                     .w_full()
-                    .max_w(px(SYSTEM_ALERT_MODAL_WIDTH))
-                    .rounded(px(10.))
+                    .max_w(px(if kind == SystemAlertKind::UpgradeNotice {
+                        UPGRADE_NOTICE_MODAL_WIDTH
+                    } else {
+                        SYSTEM_ALERT_MODAL_WIDTH
+                    }))
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(rgb(t.edge))
                     .bg(t.overlay_bg())
@@ -2158,10 +2439,9 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                             .items_center()
                             .justify_between()
                             .gap(px(10.))
-                            .px(px(20.))
-                            .py(px(14.))
-                            .border_b_1()
-                            .border_color(rgb(t.line))
+                            .px(px(24.))
+                            .pt(px(20.))
+                            .pb(px(14.))
                             .child(
                                 view()
                                     .flex_1()
@@ -2171,14 +2451,19 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                                     .gap(px(8.))
                                     .child(header_icon)
                                     .child(
-                                        line(title, 15., t.fg)
+                                        line(title, 15.5, t.fg)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .flex_1()
                                             .min_w(px(0.))
                                             .truncate(),
                                     ),
                             )
-                            .child(tool("关闭", CLOSE, close_alert).w(px(26.)).h(px(26.))),
+                            .child(
+                                tool("关闭", CLOSE, close_alert)
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .mr(px(-6.)),
+                            ),
                     )
                     .child(body)
                     .child(footer),
@@ -2188,22 +2473,29 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
 }
 
 fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
+    let appearance = overlay_appearance(s);
+    let was_open = stored(false);
     dynamic(move || {
         let Some(reason) = s.shortcut_conflict.get() else {
+            was_open.replace(false);
             return view().into_element();
         };
-        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        let (loc, colors, is_dark, glass_on) = appearance.get();
         crate::i18n::set_active(loc);
-        let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
-        let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
+        let t = Theme::resolve_with_glass(colors, is_dark, glass_on);
         nsh_core::element::provide_context(t);
+        let newly_opened = !was_open.replace(true);
         let close = move || s.shortcut_conflict.set(None);
         const TRIANGLE_ALERT: &str =
             "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4M12 17h.01";
         let prev_focus = capture_focus_origin();
         let modal_overlay_ref = element_ref();
         restore_focus_on_unmount(modal_overlay_ref, prev_focus);
-        let start = if s.preview || reduce_motion() { 1. } else { 0. };
+        let start = if s.preview || reduce_motion() || !newly_opened {
+            1.
+        } else {
+            0.
+        };
         let scrim = animated_value(start);
         let phase = animated_value(start);
         let scale = animated_value(0.975 + 0.025 * start);
@@ -2228,7 +2520,7 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
                 view()
                     .absolute()
                     .inset(px(0.))
-                    .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                    .bg(rgba(if is_dark { 0x000000ad } else { 0x0f172a4d }))
                     .bind_opacity(&scrim)
                     .on_press(close),
             )
@@ -2236,7 +2528,7 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
                 view()
                     .w_full()
                     .max_w(px(448.))
-                    .rounded(px(10.))
+                    .rounded(px(12.))
                     .border_1()
                     .border_color(rgb(t.edge))
                     .bg(t.overlay_bg())
@@ -2251,10 +2543,9 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
                         view()
                             .flex_row()
                             .items_center()
-                            .px(px(20.))
-                            .py(px(14.))
-                            .border_b_1()
-                            .border_color(rgb(t.line))
+                            .px(px(24.))
+                            .pt(px(20.))
+                            .pb(px(10.))
                             .child(line("快捷键冲突", 15., t.fg).font_weight(FontWeight::SEMIBOLD)),
                     )
                     .child(
@@ -2262,8 +2553,8 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
                             .flex_row()
                             .items_start()
                             .gap(px(12.))
-                            .px(px(20.))
-                            .py(px(16.))
+                            .px(px(24.))
+                            .pb(px(16.))
                             .child(
                                 view()
                                     .flex_none()
@@ -2276,7 +2567,7 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
                                     .child(glyph(TRIANGLE_ALERT, t.warn, 16.)),
                             )
                             .child(
-                                line(reason, 13., t.subtle)
+                                line(reason, 13., t.muted)
                                     .flex_1()
                                     .min_w(px(0.))
                                     .line_height(nsh_core::LineHeight::Multiple(1.6)),
@@ -2286,11 +2577,10 @@ fn shortcut_conflict_overlay(s: Studio) -> AnyElement {
                         view()
                             .flex_row()
                             .justify_end()
-                            .px(px(20.))
-                            .py(px(12.))
-                            .border_t_1()
-                            .border_color(rgb(t.line))
-                            .child(cancel_primary_button("知道了", !s.preview, close).h(px(26.))),
+                            .px(px(24.))
+                            .pt(px(4.))
+                            .pb(px(20.))
+                            .child(cancel_primary_button("知道了", !s.preview, close).h(px(28.))),
                     ),
             )
             .into_element()
@@ -2315,29 +2605,39 @@ fn pro_mode_tip(
             });
         }
     });
+    let appearance = overlay_appearance(s);
+    let hidden_by_prefs = computed(move || {
+        s.prefs.with(|p| {
+            p.needs_setup || !p.pro_mode_tip_pending || p.pro_mode_tip_dismissed || p.pro
+        })
+    });
+    let was_open = stored(false);
     dynamic(move || {
         if s.preview
             || s.layout.get() == Layout::Pro
             || s.modal.get().is_some()
             || active_alert.get().is_some()
-            || s.prefs.with(|p| {
-                p.needs_setup || !p.pro_mode_tip_pending || p.pro_mode_tip_dismissed || p.pro
-            })
+            || hidden_by_prefs.get()
         {
+            was_open.replace(false);
             return view().into_element();
         }
-        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        let (loc, colors, is_dark, glass_on) = appearance.get();
         crate::i18n::set_active(loc);
-        let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
-        let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
+        let t = Theme::resolve_with_glass(colors, is_dark, glass_on);
         nsh_core::element::provide_context(t);
+        let newly_opened = !was_open.replace(true);
         let dismiss = move || {
             s.prefs.update(|p| {
                 p.pro_mode_tip_pending = false;
                 p.pro_mode_tip_dismissed = true;
             });
         };
-        let start = if reduce_motion() { 1. } else { 0. };
+        let start = if reduce_motion() || !newly_opened {
+            1.
+        } else {
+            0.
+        };
         let phase = animated_value(start);
         let dy = animated_value((1. - start) * -4.);
         if start < 1. {
@@ -2694,6 +2994,7 @@ fn corner_static_cards(
     let mac_perm_shown = stored(false);
     let update_shown = stored(false);
     let env_hint_shown = stored(false);
+    let appearance = overlay_appearance(s);
     cleanup(move || {
         let _ = static_stack_h.try_set(0.);
     });
@@ -2714,7 +3015,7 @@ fn corner_static_cards(
         let blocking_perm_deferred = alerts.blocking_perm_deferred.get();
         let env_hint_dismissed = alerts.env_hint_dismissed.get();
 
-        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        let (loc, colors, is_dark, glass_on) = appearance.get();
         crate::i18n::set_active(loc);
 
         let update_payload = if !s.preview && !modal_open && !system_alert_open {
@@ -2767,8 +3068,7 @@ fn corner_static_cards(
             return view().into_element();
         }
 
-        let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
-        let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
+        let t = Theme::resolve_with_glass(colors, is_dark, glass_on);
         nsh_core::element::provide_context(t);
 
         let mut cards: Vec<AnyElement> = Vec::new();
@@ -3062,6 +3362,7 @@ fn corner_static_cards(
 
 fn corner_toast_overlay(s: Studio, static_stack_h: Signal<f32>) -> AnyElement {
     let last_toast = stored(None::<(u64, String)>);
+    let appearance = overlay_appearance(s);
 
     dynamic(move || {
         let seq = s.message_seq.get();
@@ -3071,10 +3372,9 @@ fn corner_toast_overlay(s: Studio, static_stack_h: Signal<f32>) -> AnyElement {
             return view().into_element();
         }
 
-        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        let (loc, colors, is_dark, glass_on) = appearance.get();
         crate::i18n::set_active(loc);
-        let glass_on = s.prefs.with(|p| p.orb.glass_enabled);
-        let t = Theme::resolve_with_glass(s.prefs.with(|p| p.colors), dark(), glass_on);
+        let t = Theme::resolve_with_glass(colors, is_dark, glass_on);
         nsh_core::element::provide_context(t);
 
         let err = match s.toast_tone.get() {
@@ -3347,6 +3647,65 @@ fn toolbar(
         .border_b_1()
         .border_color(rgb(t.line))
         .when(is_desktop(), |v| {
+            let symmetric = !pro && !narrow && !short;
+            let left_inner = view()
+                .w_full()
+                .h_full()
+                .flex_row()
+                .items_center()
+                .pl(px(bar.left.0 + if short { 10. } else { 16. }))
+                .when(cfg!(windows), |v| {
+                    v.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(if short { 6. } else { 8. }))
+                            .when(!short, |b| b.min_w(px(104.)))
+                            .child(app_mark())
+                            .child(
+                                line("说吧!", 13., t.fg).font_weight(FontWeight::SEMIBOLD),
+                            ),
+                    )
+                });
+            let right_inner = view()
+                .w_full()
+                .h_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .pr(px(right + if cfg!(target_os = "macos") { 12. } else { 6. }))
+                .child(dynamic(move || {
+                    if s.modal.get() == Some(crate::onboarding::DIALOG) {
+                        return view();
+                    }
+                    let (app_avail, model_n, plugin_n) = unified_update_counts(s);
+                    let has_upd = app_avail || model_n > 0 || plugin_n > 0;
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(!pro && has_upd, |v| {
+                            v.child(
+                                action("查看可用更新", move || {
+                                    s.modal
+                                        .set(Some(crate::settings_ext::UPDATE_DIALOG));
+                                })
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .bg(rgb(t.soft))
+                                .border_1()
+                                .border_color(rgb(t.soft_border))
+                                .gap(px(5.))
+                                .child(view().size(px(6.)).rounded_full().bg(rgb(t.accent)))
+                                .child(
+                                    line("有更新", 11.5, t.accent)
+                                        .font_weight(FontWeight::MEDIUM),
+                                ),
+                            )
+                        })
+                        .when(!pro, |v| v.child(history()))
+                }));
             v.child(
                 view()
                     .h(px(41.))
@@ -3354,25 +3713,13 @@ fn toolbar(
                     .items_center()
                     .window_drag(true)
                     .child(
+                        // 左右外层槽保持零内边距且对称 flex_1 + min_w(0)，避免右侧窗口按钮留白
+                        // （144px）与左侧 Logo 留白（16px）不等宽把中间导航 Tab 推偏。
                         view()
                             .flex_1()
-                            .flex_row()
-                            .items_center()
-                            .pl(px(bar.left.0 + if short { 10. } else { 16. }))
-                            .when(cfg!(windows), |v| {
-                                v.child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(if short { 6. } else { 8. }))
-                                        .when(!short, |b| b.min_w(px(104.)))
-                                        .child(app_mark())
-                                        .child(
-                                            line("说吧!", 13., t.fg)
-                                                .font_weight(FontWeight::SEMIBOLD),
-                                        ),
-                                )
-                            }),
+                            .h_full()
+                            .when(symmetric, |v| v.min_w(px(0.)).overflow_hidden())
+                            .child(left_inner),
                     )
                     .when(!pro && !narrow, |v| {
                         v.child(
@@ -3385,44 +3732,9 @@ fn toolbar(
                     .child(
                         view()
                             .flex_1()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .pr(px(right + if cfg!(target_os = "macos") { 12. } else { 6. }))
-                            .child(dynamic(move || {
-                                if s.modal.get() == Some(crate::onboarding::DIALOG) {
-                                    return view();
-                                }
-                                let (app_avail, model_n, plugin_n) = unified_update_counts(s);
-                                let has_upd = app_avail || model_n > 0 || plugin_n > 0;
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .when(!pro && has_upd, |v| {
-                                        v.child(
-                                            action("查看可用更新", move || {
-                                                s.modal
-                                                    .set(Some(crate::settings_ext::UPDATE_DIALOG));
-                                            })
-                                            .h(px(24.))
-                                            .px(px(8.))
-                                            .rounded(px(6.))
-                                            .bg(rgb(t.soft))
-                                            .border_1()
-                                            .border_color(rgb(t.soft_border))
-                                            .gap(px(5.))
-                                            .child(
-                                                view().size(px(6.)).rounded_full().bg(rgb(t.accent)),
-                                            )
-                                            .child(
-                                                line("有更新", 11.5, t.accent)
-                                                    .font_weight(FontWeight::MEDIUM),
-                                            ),
-                                        )
-                                    })
-                                    .when(!pro, |v| v.child(history()))
-                            })),
+                            .h_full()
+                            .when(symmetric, |v| v.min_w(px(0.)).overflow_hidden())
+                            .child(right_inner),
                     ),
             )
         })
@@ -3743,10 +4055,10 @@ fn nodes(
     })
 }
 
-fn settings_nav(s: Studio, page: Page) -> View {
+fn settings_nav(s: Studio, pane: Memo<SettingsPane>) -> View {
     let t = theme();
     // 三栏并排时给右侧表单留出可用宽度，保留完整的模型来源列表。
-    let icons = computed(move || page == Models && s.width.get() < 900.);
+    let icons = computed(move || pane.get() == SettingsPane::Models && s.width.get() < 900.);
     view()
         .w(move || Length::from(px(if icons.get() { 62. } else { 196. })))
         .flex_none()
@@ -3758,18 +4070,20 @@ fn settings_nav(s: Studio, page: Page) -> View {
             scroll().flex_1().child(
                 view().flex_col().children(
                     [
-                        (Settings, 0, "通用与外观", GRID),
-                        (Models, 0, "模型与服务", icon_path(Models)),
-                        (Settings, 1, "麦克风与提示音", VOLUME),
-                        (Settings, 2, "引导与关于", INFO),
+                        (SettingsPane::General, Settings, 0, "通用与外观", GRID),
+                        (SettingsPane::Models, Models, 0, "模型与服务", icon_path(Models)),
+                        (SettingsPane::Audio, Settings, 1, "麦克风与提示音", VOLUME),
+                        (SettingsPane::About, Settings, 2, "引导与关于", INFO),
                     ]
-                    .map(|(to, i, name, art)| {
+                    .map(|(target_pane, to, i, name, art)| {
                         dynamic(move || {
-                            let active = page == to && (page != Settings || s.tab.get() == i);
+                            let active = pane.get() == target_pane;
                             let go = move || {
-                                if s.try_go(to) && to != Models {
-                                    select_tab(s, i)
-                                }
+                                nsh_core::element::batch(|| {
+                                    if s.try_go(to) && to != Models {
+                                        select_tab(s, i);
+                                    }
+                                });
                             };
                             let icon = glyph(art, if active { t.accent } else { t.muted }, 16.);
                             if icons.get() {
@@ -4308,9 +4622,10 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
 #[cfg(test)]
 mod tests {
     use super::{
-        CornerStaticVisibility, Layout, Page, SlideMotion, SystemAlertKind, WindowDrop,
-        active_system_alert, clamp_width, classify_window_drop, divider_accessibility_value,
-        navigation_motion, select_corner_static_cards,
+        CornerStaticVisibility, Layout, Page, SettingsPane, SlideMotion, SystemAlertKind,
+        WindowDrop, active_system_alert, clamp_width, classify_window_drop,
+        divider_accessibility_value, navigation_motion, select_corner_static_cards,
+        workspace_nav_page,
     };
     use std::path::PathBuf;
 
@@ -4402,6 +4717,45 @@ mod tests {
                 (Layout::Split, Page::Assistant, true),
             ),
             SlideMotion::Horizontal(true)
+        );
+    }
+
+    #[test]
+    fn settings_directory_keeps_sidebar_anchored_and_slides_vertically() {
+        // 分栏模式下，设置与模型服务归属同一个顶层壳，外层切页不触发横向重绘
+        assert_eq!(
+            workspace_nav_page(Layout::Split, Page::Settings),
+            Page::Settings
+        );
+        assert_eq!(
+            workspace_nav_page(Layout::Split, Page::Models),
+            Page::Settings
+        );
+        assert_eq!(
+            workspace_nav_page(Layout::Pro, Page::Models),
+            Page::Models
+        );
+        assert_eq!(
+            workspace_nav_page(Layout::Single, Page::Models),
+            Page::Models
+        );
+
+        // 左侧选项栏顺序：通用与外观(0) -> 模型与服务(1) -> 麦克风与提示音(2) -> 引导与关于(3)
+        assert_eq!(
+            SettingsPane::motion(SettingsPane::General, SettingsPane::Models),
+            SlideMotion::Vertical(true)
+        );
+        assert_eq!(
+            SettingsPane::motion(SettingsPane::Models, SettingsPane::Audio),
+            SlideMotion::Vertical(true)
+        );
+        assert_eq!(
+            SettingsPane::motion(SettingsPane::Audio, SettingsPane::Models),
+            SlideMotion::Vertical(false)
+        );
+        assert_eq!(
+            SettingsPane::motion(SettingsPane::About, SettingsPane::General),
+            SlideMotion::Vertical(false)
         );
     }
 
@@ -4563,6 +4917,15 @@ mod tests {
 
 pub fn dialog(s: Studio) -> AnyElement {
     let shown = signal(s.modal.get_untracked());
+    let appearance = overlay_appearance(s);
+    let plugin_modal_kind = computed(move || {
+        (
+            crate::plugins::removing(s),
+            crate::plugins::importing_model(s),
+            crate::plugins::confirming_action(s),
+        )
+    });
+    let last_modal = stored(None::<(Page, usize)>);
     effect(move || {
         if let Some(target) = s.modal.get() {
             shown.set(Some(target))
@@ -4578,21 +4941,20 @@ pub fn dialog(s: Studio) -> AnyElement {
     });
     dynamic(move || {
         let Some((page, tab)) = shown.get() else {
+            last_modal.replace(None);
             return view().h(px(0.)).into_element();
         };
         if (page, tab) == crate::onboarding::DIALOG {
             // onboarding::show 内部保留步骤与草稿状态，在内部订阅 ui_locale、colors 与暗色主题实时刷新。
             // 此处严禁调用响应式 dark()，避免切换系统/应用主题时重建向导并重置回第 1 步。
+            last_modal.replace(Some((page, tab)));
             return crate::onboarding::show(s);
         }
-        let loc = crate::i18n::resolve(&s.prefs.with(|p| p.ui_locale.clone()));
+        let (loc, colors, is_dark, glass_on) = appearance.get();
         crate::i18n::set_active(loc);
-        nsh_core::element::provide_context(Theme::resolve_with_glass(
-            s.prefs.with(|p| p.colors),
-            dark(),
-            s.prefs.with(|p| p.orb.glass_enabled),
-        ));
+        nsh_core::element::provide_context(Theme::resolve_with_glass(colors, is_dark, glass_on));
         let t = theme();
+        let newly_opened = last_modal.replace(Some((page, tab))) != Some((page, tab));
         let close = move || {
             if s.resetting.get_untracked()
                 || ((page, tab) == (Models, 3) && crate::plugins::modal_installing(s))
@@ -4612,10 +4974,11 @@ pub fn dialog(s: Studio) -> AnyElement {
                 && (crate::i18n::current() == crate::i18n::Locale::En
                     || (s.preview && std::env::args().nth(11).as_deref() == Some("interpreten"))),
         ));
-        let remove_plugin = (page, tab) == (Models, 3) && crate::plugins::removing(s);
-        let model_import = (page, tab) == (Models, 3) && crate::plugins::importing_model(s);
-        let confirm_plugin_action =
-            (page, tab) == (Models, 3) && crate::plugins::confirming_action(s);
+        let (remove_plugin, model_import, confirm_plugin_action) = if (page, tab) == (Models, 3) {
+            plugin_modal_kind.get()
+        } else {
+            (false, false, false)
+        };
         let adding_service = (page, tab) == (Models, 0);
         let service_height = signal(476_f32);
         let custom_provider_modal = (page, tab) == crate::provider::CUSTOM_DIALOG;
@@ -4696,7 +5059,11 @@ pub fn dialog(s: Studio) -> AnyElement {
         let still = s.preview;
         #[cfg(windows)]
         let still = still && crate::screenshot::frame().is_some();
-        let start = if still || reduce_motion() { 1. } else { 0. };
+        let start = if still || reduce_motion() || !newly_opened {
+            1.
+        } else {
+            0.
+        };
         let scrim = animated_value(start);
         let phase = animated_value(start);
         let scale = animated_value(0.975 + 0.025 * start);
@@ -4753,7 +5120,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                 view()
                     .absolute()
                     .inset(px(0.))
-                    .bg(rgba(if dark() { 0x000000ad } else { 0x0f172a4d }))
+                    .bg(rgba(if is_dark { 0x000000ad } else { 0x0f172a4d }))
                     .bind_opacity(&scrim)
                     .on_press(close),
             )

@@ -335,3 +335,193 @@ pub(crate) fn annotated(
     }
     Ok(output.join("\n"))
 }
+
+fn adaptive_voice_threshold(peaks: &[f32]) -> f32 {
+    if peaks.is_empty() {
+        return 0.04;
+    }
+    let mut sorted: Vec<f32> = peaks.iter().map(|v| v.abs()).collect();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let p15 = sorted
+        .get((sorted.len() * 15 / 100).min(sorted.len() - 1))
+        .copied()
+        .unwrap_or(0.0);
+    (p15 * 2.2 + 0.015).clamp(0.025, 0.12)
+}
+
+/// 基于高精度波形包络将每条字幕的起止时间贴合到真实起音与尾音衰减边界，消除早出、晚退和跨静音拖尾。
+pub(crate) fn snap_cues_to_waveform(
+    cues: &mut [Cue],
+    peaks: &[f32],
+    duration_ms: u64,
+    offset_ms: i64,
+) -> usize {
+    if cues.is_empty() || peaks.len() < 4 || duration_ms == 0 {
+        return 0;
+    }
+    let threshold = adaptive_voice_threshold(peaks);
+    let ms_per_bucket = duration_ms as f64 / peaks.len() as f64;
+    if ms_per_bucket <= 0.0 {
+        return 0;
+    }
+    let to_idx = |ms: u64| -> usize {
+        ((ms as f64 / ms_per_bucket).round() as isize)
+            .clamp(0, peaks.len() as isize - 1) as usize
+    };
+    let to_ms = |idx: usize| -> u64 { ((idx as f64) * ms_per_bucket).round() as u64 };
+    let voiced = |idx: usize| peaks[idx].abs() > threshold;
+
+    const MIN_CUE_MS: u64 = 250;
+    const START_LEAD_MS: u64 = 40;
+    const END_TAIL_MS: u64 = 60;
+    const SNAP_MIN_DELTA_MS: u64 = 25;
+
+    let total = cues.len();
+    let mut refined = 0usize;
+    for i in 0..total {
+        let old_start = cues[i].start;
+        let old_end = cues[i].end;
+        if old_end <= old_start.saturating_add(MIN_CUE_MS) {
+            continue;
+        }
+        let prev_end = if i == 0 { 0 } else { cues[i - 1].end };
+        let next_start = if i + 1 < total {
+            cues[i + 1].start
+        } else {
+            duration_ms.max(old_end)
+        };
+
+        let mut new_start = old_start;
+        let mut new_end = old_end;
+
+        // 1. 起点贴合：落在静音里则前移到起音点，落在语流里则回溯到紧邻静音后的起音点。
+        let raw_start = old_start.saturating_add_signed(-offset_ms);
+        let s_idx = to_idx(raw_start);
+        let max_fwd_start = ((old_end - old_start).saturating_sub(MIN_CUE_MS)).min(220);
+        if !voiced(s_idx) {
+            let hi = to_idx(raw_start.saturating_add(max_fwd_start));
+            if let Some(onset) = (s_idx..=hi).find(|&k| voiced(k)) {
+                let candidate = to_ms(onset)
+                    .saturating_sub(START_LEAD_MS)
+                    .saturating_add_signed(offset_ms);
+                new_start = candidate.clamp(prev_end, old_end.saturating_sub(MIN_CUE_MS));
+            }
+        } else {
+            let lo = to_idx(raw_start.saturating_sub(200));
+            if let Some(last_silent) = (lo..s_idx).rev().find(|&k| !voiced(k)) {
+                let onset = (last_silent + 1).min(peaks.len() - 1);
+                let candidate = to_ms(onset)
+                    .saturating_sub(START_LEAD_MS)
+                    .saturating_add_signed(offset_ms);
+                new_start = candidate.clamp(prev_end, old_end.saturating_sub(MIN_CUE_MS));
+            }
+        }
+
+        // 2. 终点贴合：落在静音里则回收尾音拖尾，仍在发声则延展到紧邻静音前沿。
+        let raw_end = old_end.saturating_add_signed(-offset_ms);
+        let e_idx = to_idx(raw_end);
+        let max_bwd_end = ((old_end.saturating_sub(new_start)).saturating_sub(MIN_CUE_MS)).min(240);
+        if !voiced(e_idx) {
+            let lo = to_idx(raw_end.saturating_sub(max_bwd_end));
+            if let Some(last_voiced) = (lo..=e_idx).rev().find(|&k| voiced(k)) {
+                let candidate = to_ms(last_voiced)
+                    .saturating_add(END_TAIL_MS)
+                    .saturating_add_signed(offset_ms);
+                new_end = candidate.clamp(new_start.saturating_add(MIN_CUE_MS), next_start);
+            }
+        } else {
+            let hi = to_idx(raw_end.saturating_add(180));
+            if let Some(first_silent) = ((e_idx + 1)..=hi).find(|&k| !voiced(k)) {
+                let candidate = to_ms(first_silent)
+                    .saturating_add(END_TAIL_MS)
+                    .saturating_add_signed(offset_ms);
+                new_end = candidate.clamp(new_start.saturating_add(MIN_CUE_MS), next_start);
+            }
+        }
+
+        if new_start.abs_diff(old_start) >= SNAP_MIN_DELTA_MS
+            || new_end.abs_diff(old_end) >= SNAP_MIN_DELTA_MS
+        {
+            cues[i].start = new_start;
+            cues[i].end = new_end;
+            refined += 1;
+        }
+    }
+    refined
+}
+
+/// 字幕阅读节奏规范：补足一闪而过的极短字幕停留时间（最低 800ms），并弥合极小闪烁间隙（< 120ms）。
+pub(crate) fn normalize_cue_pacing(cues: &mut [Cue], duration_ms: u64) -> usize {
+    const MIN_DISPLAY_MS: u64 = 800;
+    const MICRO_GAP_MS: u64 = 120;
+    let total = cues.len();
+    let mut adjusted = 0usize;
+    for i in 0..total {
+        let limit = if i + 1 < total {
+            cues[i + 1].start
+        } else {
+            duration_ms.max(cues[i].end)
+        };
+        let old_end = cues[i].end;
+        let cur_dur = old_end.saturating_sub(cues[i].start);
+        if cur_dur < MIN_DISPLAY_MS && limit > old_end {
+            cues[i].end = cues[i].start.saturating_add(MIN_DISPLAY_MS).min(limit);
+        }
+        if i + 1 < total {
+            let gap = cues[i + 1].start.saturating_sub(cues[i].end);
+            if gap > 0 && gap < MICRO_GAP_MS {
+                cues[i].end = cues[i + 1].start;
+            }
+        }
+        if cues[i].end != old_end {
+            adjusted += 1;
+        }
+    }
+    adjusted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_cues_to_waveform_trims_leading_and_trailing_silence() {
+        // 20ms 一桶，共 100 桶（2000ms），实际人声在 400ms..1200ms（桶 20..60）
+        let mut peaks = vec![0.005f32; 100];
+        for p in &mut peaks[20..60] {
+            *p = 0.65;
+        }
+        let mut cues = vec![Cue {
+            start: 260,
+            end: 1380,
+            text: "测试字幕".into(),
+            speaker: None,
+        }];
+        let refined = snap_cues_to_waveform(&mut cues, &peaks, 2000, 0);
+        assert_eq!(refined, 1);
+        assert!((340..=420).contains(&cues[0].start), "start={}", cues[0].start);
+        assert!((1200..=1280).contains(&cues[0].end), "end={}", cues[0].end);
+    }
+
+    #[test]
+    fn normalize_cue_pacing_extends_flash_cues_and_closes_micro_gaps() {
+        let mut cues = vec![
+            Cue {
+                start: 0,
+                end: 400,
+                text: "太短".into(),
+                speaker: None,
+            },
+            Cue {
+                start: 900,
+                end: 1800,
+                text: "第二句".into(),
+                speaker: None,
+            },
+        ];
+        let adjusted = normalize_cue_pacing(&mut cues, 3000);
+        assert_eq!(adjusted, 1);
+        // 400ms -> 延展至 800ms，距离下一句 100ms < 120ms 再弥合到 900ms
+        assert_eq!(cues[0].end, 900);
+    }
+}

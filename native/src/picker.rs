@@ -16,6 +16,13 @@ struct Position {
     up: bool,
 }
 
+/// 是否展示「实时 / 非实时」筛选栏与行内标签：
+/// 仅在允许实时与非实时模型混选的识别场景（语音输入、模型对比）展示；
+/// 强制实时的「实时字幕」与文件/时间戳识别的「生成字幕 / 文稿对齐 / 录音转写」隐藏模式筛选与标签。
+fn shows_asr_mode_ui(kind: Picker) -> bool {
+    matches!(kind, Picker::Asr(Recognition::Dictation) | Picker::Compare(_))
+}
+
 fn dropdown_width(natural: f32, anchor_width: f32, viewport_width: f32, model: bool) -> f32 {
     let limit = (viewport_width - 16.).max(0.);
     if model {
@@ -1443,8 +1450,633 @@ pub fn ocr_confirm_dialog(s: Studio) -> View {
 pub fn dropdown(s: Studio, kind: Picker) -> View {
     selector(s, kind, false)
 }
+
+/// 全方位字幕 AI 优化入口与弹出面板：统一命名「AI 优化」（不暴露云端后缀），支持勾选单项或全选优化、
+/// 面板内切换优化模型、波形时间轴贴合（含可选多模态波形图复核）与上下文双语翻译。
 pub fn optimize(s: Studio) -> View {
-    selector(s, Picker::Usage(engine::Task::Optimize), true)
+    let t = theme();
+    let kind = Picker::Usage(engine::Task::Optimize);
+    let shown = signal(false);
+    let model_list_open = signal(false);
+    let entries = signal(Vec::<String>::new());
+    let devices = stored(Vec::<engine::Device>::new());
+    let close = move || {
+        shown.set(false);
+        model_list_open.set(false);
+    };
+    let optimizing = move || s.is_optimizing();
+    let disabled = move || {
+        !optimizing()
+            && (s.busy.get().is_some()
+                || s.file_busy.get() == Some(Page::Captions)
+                || s.captions.track.with(Vec::is_empty))
+    };
+
+    let trigger = action("AI 优化", move || {
+        if optimizing() {
+            s.cancel_optimization();
+            return;
+        }
+        if disabled() {
+            return;
+        }
+        let next = !shown.get_untracked();
+        if next {
+            if let Ok(list) = kind.options(s) {
+                entries.set(list);
+            }
+            model_list_open.set(false);
+        }
+        shown.set(next);
+    })
+    .h(px(28.))
+    .px(px(9.))
+    .gap(px(5.))
+    .rounded(px(6.))
+    .border_1()
+    .border_color(move || {
+        if optimizing() {
+            rgb(blend(t.bg, t.err, 36))
+        } else {
+            rgb(t.soft_border)
+        }
+    })
+    .bg(move || {
+        if optimizing() {
+            rgb(blend(t.bg, t.err, 14))
+        } else {
+            rgb(t.soft)
+        }
+    })
+    .disabled(disabled)
+    .child(dynamic(move || {
+        if optimizing() {
+            glyph(CLOSE, t.err, 13.).into_element()
+        } else {
+            glyph(icon_path(Page::Assistant), t.accent, 13.5).into_element()
+        }
+    }))
+    .child(
+        text(move || {
+            let label = if optimizing() {
+                "取消优化"
+            } else {
+                "AI 优化"
+            };
+            crate::i18n::t(label).into_owned()
+        })
+        .font_family(FONT)
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(move || rgb(if optimizing() { t.err } else { t.accent })),
+    )
+    .child(when(
+        move || !optimizing(),
+        move || {
+            view()
+                .transition_transform()
+                .duration(duration(FAST))
+                .rotate(move || deg(if shown.get() { 180. } else { 0. }))
+                .child(glyph(DOWN, t.accent, 11.5))
+        },
+    ))
+    .tooltip(tooltip_box(dynamic(move || {
+        let msg = if optimizing() {
+            let st = s.status.get();
+            if st.is_empty() {
+                "点击取消当前 AI 优化".to_owned()
+            } else {
+                format!("{st}（点击取消）")
+            }
+        } else {
+            "打开 AI 字幕优化面板（校对断句、波形贴合、双语翻译等）".to_owned()
+        };
+        line(msg, 12., t.fg)
+    })));
+
+    crate::timeline::menu(s, shown, trigger, false, 396., move || {
+        let t = theme();
+        let timed = s.timed_subtitles();
+
+        fn item_card(
+            t: Theme,
+            title: &'static str,
+            desc: &'static str,
+            badge: Option<&'static str>,
+            checked: impl Fn() -> bool + Copy + 'static,
+            on_toggle: impl Fn() + 'static,
+            extra: Option<AnyElement>,
+        ) -> View {
+            let box_mark = view()
+                .w(px(15.))
+                .h(px(15.))
+                .mt(px(2.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(move || rgb(if checked() { t.accent } else { t.edge }))
+                .bg(move || {
+                    if checked() {
+                        rgb(t.accent)
+                    } else {
+                        t.surface_bg()
+                    }
+                })
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .child(when(checked, move || glyph(CHECK, on_accent(), 10.5)));
+            view()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(move || {
+                    if checked() {
+                        rgb(t.soft_border)
+                    } else {
+                        rgba(0)
+                    }
+                })
+                .bg(move || {
+                    if checked() {
+                        rgb(t.soft)
+                    } else {
+                        rgb(t.subpanel)
+                    }
+                })
+                .px(px(10.))
+                .py(px(8.))
+                .gap(px(8.))
+                .child(
+                    action(title, on_toggle)
+                        .w_full()
+                        .p(px(0.))
+                        .items_start()
+                        .justify_start()
+                        .gap(px(8.))
+                        .hover(|v| v.bg(rgba(0)))
+                        .child(box_mark)
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(2.))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            line(title, 12.5, t.fg)
+                                                .font_weight(FontWeight::MEDIUM),
+                                        )
+                                        .when_some(badge, |v, b| {
+                                            v.child(
+                                                view()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(t.surface_bg())
+                                                    .child(line(b, 10.5, t.accent)),
+                                            )
+                                        }),
+                                )
+                                .child(line(desc, 11.5, t.subtle)),
+                        ),
+                )
+                .when_some(extra, |v, ext| v.child(ext))
+        }
+
+        let undo_hint = if cfg!(target_os = "macos") {
+            "⌘Z"
+        } else {
+            "Ctrl+Z"
+        };
+
+        view()
+            .p(px(10.))
+            .gap(px(10.))
+            // 顶部标题与全选
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(line("AI 字幕优化", 13.5, t.fg).font_weight(FontWeight::SEMIBOLD))
+                            .when(timed, |v| {
+                                v.child(
+                                    view()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(t.subpanel))
+                                        .child(line("逐字时间戳驱动", 10.5, t.subtle)),
+                                )
+                            }),
+                    )
+                    .child(
+                        action("全选所有项", move || {
+                            let all_on = s.optimize_plan.with_untracked(|p| p.all_selected());
+                            s.optimize_plan.update(|p| p.set_all(!all_on));
+                        })
+                        .h(px(24.))
+                        .px(px(6.))
+                        .child(
+                            text(move || {
+                                let lbl = if s.optimize_plan.with(|p| p.all_selected()) {
+                                    "取消全选"
+                                } else {
+                                    "全选所有项"
+                                };
+                                crate::i18n::t(lbl).into_owned()
+                            })
+                            .font_family(FONT)
+                            .text_size(px(12.))
+                            .text_color(rgb(t.accent))
+                            .font_weight(FontWeight::MEDIUM),
+                        ),
+                    ),
+            )
+            // 紧凑模型切换栏与思考深度（内联展开，不触发嵌套浮层冲突或整栏重绘）
+            .child(
+                view()
+                    .rounded(px(8.))
+                    .bg(rgb(t.subpanel))
+                    .overflow_hidden()
+                    .child(
+                        action("选择优化模型", move || {
+                            if let Ok(list) = kind.options(s) {
+                                entries.set(list);
+                            }
+                            model_list_open.update(|v| *v = !*v);
+                        })
+                        .w_full()
+                        .h(px(32.))
+                        .px(px(10.))
+                        .justify_between()
+                        .child(line("优化模型", 12., t.subtle))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .min_w(px(0.))
+                                .child(
+                                    text(move || kind.current(s))
+                                        .font_family(FONT)
+                                        .text_size(px(12.))
+                                        .text_color(rgb(t.fg))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .truncate(),
+                                )
+                                .child(
+                                    view()
+                                        .transition_transform()
+                                        .duration(duration(FAST))
+                                        .rotate(move || {
+                                            deg(if model_list_open.get() { 180. } else { 0. })
+                                        })
+                                        .child(glyph(DOWN, t.subtle, 11.5)),
+                                ),
+                        ),
+                    )
+                    .child(when(
+                        move || model_list_open.get(),
+                        move || {
+                            let cur = kind.current(s);
+                            let list = entries.get();
+                            scroll()
+                                .max_h(px(140.))
+                                .border_t_1()
+                                .border_color(rgb(t.line))
+                                .p(px(4.))
+                                .children(list.into_iter().enumerate().map(move |(idx, label)| {
+                                    let active = label == cur;
+                                    action(&label, move || {
+                                        kind.choose(s, idx, entries, devices);
+                                        model_list_open.set(false);
+                                    })
+                                    .w_full()
+                                    .h(px(28.))
+                                    .px(px(8.))
+                                    .rounded(px(5.))
+                                    .justify_between()
+                                    .when(active, |v| v.bg(t.surface_bg()))
+                                    .child(
+                                        raw_line(label, 12., if active { t.accent } else { t.fg })
+                                            .when(active, |v| v.font_weight(FontWeight::MEDIUM))
+                                            .truncate()
+                                            .flex_1(),
+                                    )
+                                    .when(active, |v| v.child(glyph(CHECK, t.accent, 12.)))
+                                }))
+                        },
+                    ))
+                    .child(when(
+                        move || s.prefs.with(|p| p.uses_service(engine::Task::Optimize)),
+                        move || {
+                            view()
+                                .border_t_1()
+                                .border_color(rgb(t.line))
+                                .h(px(32.))
+                                .px(px(10.))
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(line("思考深度", 12., t.subtle))
+                                .child(view().flex_row().items_center().gap(px(4.)).children(
+                                    [
+                                        services::Thinking::Off,
+                                        services::Thinking::Low,
+                                        services::Thinking::Medium,
+                                        services::Thinking::High,
+                                    ]
+                                    .into_iter()
+                                    .map(move |level| {
+                                        let is_on = move || {
+                                            s.optimize_plan.with(|p| p.thinking == level)
+                                        };
+                                        action(level.label(), move || {
+                                            s.optimize_plan.update(|p| p.thinking = level);
+                                        })
+                                        .h(px(22.))
+                                        .px(px(8.))
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(move || {
+                                            if is_on() {
+                                                rgb(t.accent)
+                                            } else {
+                                                rgb(t.edge)
+                                            }
+                                        })
+                                        .bg(move || {
+                                            if is_on() {
+                                                t.surface_bg()
+                                            } else {
+                                                rgba(0)
+                                            }
+                                        })
+                                        .child(
+                                            text(move || crate::i18n::t(level.label()).into_owned())
+                                                .font_family(FONT)
+                                                .text_size(px(11.))
+                                                .text_color(move || {
+                                                    rgb(if is_on() { t.accent } else { t.subtle })
+                                                }),
+                                        )
+                                    }),
+                                ))
+                        },
+                    )),
+            )
+            // 6 项可勾选优化模块（外层 scroll 与各卡片保持挂载，切换任意选项零闪烁、零跳滚）
+            .child(
+                scroll()
+                    .max_h(px(330.))
+                    .gap(px(6.))
+                    .child(item_card(
+                        t,
+                        "智能断句与错字校对",
+                        "结合热词词库与逐字时间戳修正同音错字并按语义断句",
+                        Some("推荐"),
+                        move || s.optimize_plan.with(|p| p.proofread),
+                        move || s.optimize_plan.update(|p| p.proofread = !p.proofread),
+                        None,
+                    ))
+                    .child(item_card(
+                        t,
+                        "时间轴精修（波形贴合）",
+                        "基于 20ms 波形能量起止点贴合字幕边界，消除早出与尾音拖尾",
+                        Some("20ms 精度"),
+                        move || s.optimize_plan.with(|p| p.timeline),
+                        move || s.optimize_plan.update(|p| p.timeline = !p.timeline),
+                        Some(
+                            when(
+                                move || s.optimize_plan.with(|p| p.timeline),
+                                move || {
+                                    view()
+                                        .pt(px(7.))
+                                        .pl(px(23.))
+                                        .border_t_1()
+                                        .border_color(rgb(t.line))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            line(
+                                                "附带波形概览图辅助模型判断（多模态）",
+                                                11.5,
+                                                t.muted,
+                                            )
+                                            .flex_1(),
+                                        )
+                                        .child(switch(
+                                            "波形图辅助",
+                                            move || s.optimize_plan.with(|p| p.vision_check),
+                                            move || {
+                                                s.optimize_plan
+                                                    .update(|p| p.vision_check = !p.vision_check)
+                                            },
+                                        ))
+                                },
+                            )
+                            .into_element(),
+                        ),
+                    ))
+                    .child(item_card(
+                        t,
+                        "字幕翻译（支持双语）",
+                        "结合上下文逐句翻译，保持与原时间轴精准对齐",
+                        None,
+                        move || s.optimize_plan.with(|p| p.translate),
+                        move || s.optimize_plan.update(|p| p.translate = !p.translate),
+                        Some(
+                            when(
+                                move || s.optimize_plan.with(|p| p.translate),
+                                move || {
+                                    view()
+                                        .pt(px(7.))
+                                        .pl(px(23.))
+                                        .border_t_1()
+                                        .border_color(rgb(t.line))
+                                        .gap(px(6.))
+                                        .child(
+                                            view().flex_row().flex_wrap().gap(px(4.)).children(
+                                                crate::engine::OPTIMIZE_TARGET_LANGS.iter().map(
+                                                    move |&(code, lbl)| {
+                                                        let is_on = move || {
+                                                            s.optimize_plan
+                                                                .with(|p| p.target_lang == code)
+                                                        };
+                                                        action(lbl, move || {
+                                                            s.optimize_plan.update(|p| {
+                                                                p.target_lang = code.to_owned();
+                                                            });
+                                                        })
+                                                        .h(px(24.))
+                                                        .px(px(8.))
+                                                        .rounded(px(5.))
+                                                        .border_1()
+                                                        .border_color(move || {
+                                                            if is_on() {
+                                                                rgb(t.accent)
+                                                            } else {
+                                                                rgb(t.edge)
+                                                            }
+                                                        })
+                                                        .bg(move || {
+                                                            if is_on() {
+                                                                t.surface_bg()
+                                                            } else {
+                                                                rgba(0)
+                                                            }
+                                                        })
+                                                        .child(
+                                                            text(move || {
+                                                                crate::i18n::t(lbl).into_owned()
+                                                            })
+                                                            .font_family(FONT)
+                                                            .text_size(px(11.5))
+                                                            .text_color(move || {
+                                                                rgb(if is_on() {
+                                                                    t.accent
+                                                                } else {
+                                                                    t.muted
+                                                                })
+                                                            }),
+                                                        )
+                                                    },
+                                                ),
+                                            ),
+                                        )
+                                        .child(
+                                            view().flex_row().flex_wrap().gap(px(4.)).children(
+                                                [
+                                                    crate::engine::BilingualLayout::OriginalTop,
+                                                    crate::engine::BilingualLayout::TranslationTop,
+                                                    crate::engine::BilingualLayout::TranslationOnly,
+                                                ]
+                                                .into_iter()
+                                                .map(move |layout| {
+                                                    let is_on = move || {
+                                                        s.optimize_plan
+                                                            .with(|p| p.bilingual == layout)
+                                                    };
+                                                    action(layout.label(), move || {
+                                                        s.optimize_plan
+                                                            .update(|p| p.bilingual = layout);
+                                                    })
+                                                    .h(px(24.))
+                                                    .px(px(7.))
+                                                    .rounded(px(5.))
+                                                    .border_1()
+                                                    .border_color(move || {
+                                                        if is_on() {
+                                                            rgb(t.accent)
+                                                        } else {
+                                                            rgb(t.edge)
+                                                        }
+                                                    })
+                                                    .bg(move || {
+                                                        if is_on() {
+                                                            t.surface_bg()
+                                                        } else {
+                                                            rgba(0)
+                                                        }
+                                                    })
+                                                    .child(
+                                                        text(move || {
+                                                            crate::i18n::t(layout.label())
+                                                                .into_owned()
+                                                        })
+                                                        .font_family(FONT)
+                                                        .text_size(px(11.))
+                                                        .text_color(move || {
+                                                            rgb(if is_on() {
+                                                                t.accent
+                                                            } else {
+                                                                t.subtle
+                                                            })
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                        )
+                                },
+                            )
+                            .into_element(),
+                        ),
+                    ))
+                    .child(item_card(
+                        t,
+                        "去除语气词与口语顺滑",
+                        "清理「嗯、啊、那个」及结巴重复，完整保留原话信息",
+                        None,
+                        move || s.optimize_plan.with(|p| p.fillers),
+                        move || s.optimize_plan.update(|p| p.fillers = !p.fillers),
+                        None,
+                    ))
+                    .child(item_card(
+                        t,
+                        "节奏与时长规范",
+                        "自动补足过短一闪而过字幕（<0.8s）并弥合极小闪烁间隙",
+                        None,
+                        move || s.optimize_plan.with(|p| p.pacing),
+                        move || s.optimize_plan.update(|p| p.pacing = !p.pacing),
+                        None,
+                    ))
+                    .child(item_card(
+                        t,
+                        "标点与排版规范",
+                        "去除行尾句号逗号（保留？！），规范中英文空格与大小写",
+                        None,
+                        move || s.optimize_plan.with(|p| p.punctuation),
+                        move || s.optimize_plan.update(|p| p.punctuation = !p.punctuation),
+                        None,
+                    )),
+            )
+            // 底部执行栏
+            .child(
+                view()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(rgb(t.line))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        text(move || {
+                            let count = s.optimize_plan.with(|p| p.selected_count());
+                            if count == 0 {
+                                crate::i18n::t("请至少选择一项").into_owned()
+                            } else {
+                                format!("已选 {count} 项 · 支持 {undo_hint} 撤销")
+                            }
+                        })
+                        .font_family(FONT)
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.subtle)),
+                    )
+                    .child(
+                        button("开始优化", true, move || {
+                            let chosen = s.optimize_plan.get_untracked();
+                            close();
+                            s.optimize_with_plan(chosen);
+                        })
+                        .h(px(30.))
+                        .px(px(14.))
+                        .disabled(move || s.optimize_plan.with(|p| p.selected_count() == 0)),
+                    ),
+            )
+    })
 }
 fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let name = match kind {
@@ -1579,28 +2211,18 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     }
     let disabled = move || {
         #[cfg(windows)]
-        if matches!(kind, Picker::Probe(_,active) if active.get()) {
+        if matches!(kind, Picker::Probe(_, active) if active.get()) {
             return true;
         }
         kind.paused(s)
-            || matches!(kind, Picker::Interpret(f) if f.locked(s))
-            || matches!(
+            || picker_busy_locked(
                 kind,
-                Picker::Polish | Picker::PolishTemplate | Picker::DefaultModel
-            ) && s.mode_locked()
-            || matches!(
-                kind,
-                Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel
-            ) && s
-                .busy
-                .get()
-                .is_some_and(|b| b != (Page::Captions, Activity::Mic))
+                s.busy.get(),
+                s.interpreting.active.get() || s.interpreting.starting.get(),
+            )
             || kind == Picker::Anchor && s.prefs.with(|p| p.broadcast.mode != 0)
             || kind == Picker::ObsScene && !s.broadcast.can_select()
-            || (compare || matches!(kind, Picker::Asr(_))) && s.busy.get().is_some()
             || kind == Picker::CueHold && !s.prefs.with(|p| p.cues.hold)
-            || matches!(kind, Picker::CaptionSource | Picker::Asr(_))
-                && s.busy.get() == Some((Page::Captions, Activity::Mic))
     };
     let place = signal(None::<Position>);
     let query = signal(String::new());
@@ -1610,6 +2232,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         kind,
         Picker::Usage(engine::Task::Translate) | Picker::SubtitleModel
     );
+    let show_mode_ui = shows_asr_mode_ui(kind);
     // 每次打开时冻结来源、底层模型 ID 和行号。排序只改变可见顺序，提交仍使用 options 生成的原始索引。
     let sources = stored(Vec::<crate::model_sources::Source>::new());
     let source_ids = stored(Vec::<usize>::new());
@@ -1632,7 +2255,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     let v_tr = crate::i18n::t(v);
                     let raw_id = entry_model_ids
                         .with(|mids| mids.get(i).cloned().unwrap_or_default());
-                    ((filter.get() == 0 || filter.get() == category(v))
+                    ((!show_mode_ui || filter.get() == 0 || filter.get() == category(v))
                         && (src_name.to_lowercase().contains(&needle)
                             || src_tr.to_lowercase().contains(&needle)
                             || v.to_lowercase().contains(&needle)
@@ -2132,171 +2755,197 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 size_menu()
             }
         })
-        .gap(px(12.))
-        .px(px(12.))
+        .justify_start()
+        .gap(px(6.))
+        .px(px(8.))
+        .min_w(px(0.))
         .max_w(relative(0.68))
+        .overflow_hidden()
         .border_1()
         .bg(move || -> AdaptiveColor {
-            if opened.get() {
-                t.hover_bg().into()
-            } else if standalone {
+            if opened.get() || standalone {
                 t.surface_bg().into()
             } else {
                 rgba(0).into()
             }
         })
         .border_color(move || -> AdaptiveColor {
-            if opened.get() || standalone {
+            if opened.get() {
+                rgb(t.edge).into()
+            } else if standalone {
                 rgb(t.line).into()
             } else {
                 rgba(0).into()
             }
         })
-        .hover(move |v| v.bg(t.hover_bg()).border_color(rgb(t.line)))
-        .when(screen_text, |v| {
-            v.child(dynamic(move || {
-                let id = selected.with(|name| {
-                    if name != crate::ocr::LABEL
-                        && let Some(c) =
-                            s.prefs.with(|p| p.ocr_plugins().find(|c| &c.label == name))
-                    {
-                        return c.credential_provider.unwrap_or(c.provider);
-                    }
-                    "local".to_owned()
-                });
-                crate::provider::brand(&id, 15.)
-            }))
-        })
-        .when(model && !toolbar, |v| {
-            v.child(dynamic(move || {
-                let brand_id = selected.with(|name| {
-                    if name.is_empty()
-                        || name == services::FOLLOW
-                        || name == "不选择模型"
-                        || name == "请选择模型"
-                    {
-                        return None;
-                    }
-                    if matches!(kind, Picker::Asr(_) | Picker::Compare(_))
-                        && let Some(m) = engine::cloud::by_label(name)
-                    {
-                        if m.provider_id == "apple-speech"
-                            || m.id == engine::cloud::APPLE_SPEECH_MODEL_ID
-                        {
-                            return Some("local".to_owned());
-                        }
-                        return Some(m.provider_id.clone());
-                    }
-                    if translation
-                        && let Some(m) = engine::cloud::translations().find(|m| name == m.label)
-                    {
-                        return Some(m.provider.to_owned());
-                    }
-                    if kind == Picker::Interpret(Field::Model)
-                        && let Some(choice) =
-                            s.prefs.with(|p| p.interpreters().find(|m| &m.label == name))
-                    {
-                        return Some(choice.credential_provider.unwrap_or(choice.provider));
-                    }
-                    if let Some(choice) = s.prefs.with(|p| match kind {
-                        Picker::Asr(u) => p
-                            .custom_asr_choices(u)
-                            .into_iter()
-                            .find(|m| &m.label == name)
-                            .or_else(|| p.plugin_choices(Some(u)).find(|m| &m.label == name)),
-                        Picker::Compare(_) => p
-                            .custom_asr_choices(Recognition::Dictation)
-                            .into_iter()
-                            .chain(p.custom_asr_choices(Recognition::File))
-                            .find(|m| &m.label == name)
-                            .or_else(|| {
-                                p.plugin_choices(Some(Recognition::Dictation))
-                                    .chain(p.plugin_choices(Some(Recognition::File)))
-                                    .find(|m| &m.label == name)
-                            }),
-                        _ if translation => p.plugin_choices(None).find(|m| &m.label == name),
-                        _ => None,
-                    }) {
-                        return Some(choice.credential_provider.unwrap_or(choice.provider));
-                    }
-                    if let Some(brand) = s.prefs.with(|p| {
-                        if let Some((pid, lbl)) = p.pending_default()
-                            && name == lbl
-                        {
-                            return Some(pid.to_owned());
-                        }
-                        let svc = p.services.iter().find(|svc| &svc.title() == name)?;
-                        if svc.endpoint.starts_with("plugin:") {
-                            return Some(
-                                p.find_plugin_llm(svc)
-                                    .map(|(ext, _)| {
-                                        ext.credential_provider
-                                            .clone()
-                                            .unwrap_or_else(|| ext.provider.clone())
-                                    })
-                                    .unwrap_or_else(|| format!("plugin:{}", svc.id)),
-                            );
-                        }
-                        if svc.endpoint.starts_with("acp:") {
-                            return Some(
-                                p.find_acp_provider(svc)
-                                    .map(|cp| cp.kind.clone())
-                                    .unwrap_or_else(|| svc.endpoint.clone()),
-                            );
-                        }
-                        if let Some(pid) = svc.provider_id.as_deref() {
-                            return Some(
-                                p.custom_providers
-                                    .iter()
-                                    .find(|cp| cp.id == pid)
-                                    .map(|cp| cp.kind.clone())
-                                    .unwrap_or_else(|| pid.to_owned()),
-                            );
-                        }
-                        Some(services::service_adapter(svc).to_owned())
-                    }) {
-                        return Some(brand);
-                    }
-                    if SpeechModel::ALL
-                        .into_iter()
-                        .any(|m| name == m.title(Recognition::Dictation) || name == m.title(Recognition::File))
-                        || Polish::ALL.into_iter().any(|m| name == m.label())
-                        || s.downloads.has_installed_extra_display_name(name)
-                    {
-                        return Some("local".to_owned());
-                    }
-                    None
-                });
-                if let Some(id) = brand_id {
-                    crate::provider::brand(&id, 15.)
-                } else {
-                    view()
-                }
-            }))
-        })
+        .hover(move |v| v.bg(t.surface_bg()).border_color(rgb(t.line)))
         .when(!toolbar, |v| {
             v.child(
-                text(move || {
-                    selected.with(|v| {
-                        if kind.paused(s) {
-                            return crate::i18n::t("当前模式已暂停").into_owned();
-                        }
-                        if model && v.is_empty() {
-                            return crate::i18n::t("请选择模型").into_owned();
-                        }
-                        let raw = label(v);
-                        if kind == Picker::UiLocale {
-                            raw.to_owned()
-                        } else {
-                            crate::i18n::t(raw).into_owned()
-                        }
+                view()
+                    .flex_row()
+                    .items_center()
+                    .min_w(px(0.))
+                    .flex_shrink(1.)
+                    .overflow_hidden()
+                    .when(screen_text, |v| {
+                        v.child(
+                            view().flex_none().mr(px(6.)).child(dynamic(move || {
+                                let id = selected.with(|name| {
+                                    if name != crate::ocr::LABEL
+                                        && let Some(c) = s
+                                            .prefs
+                                            .with(|p| p.ocr_plugins().find(|c| &c.label == name))
+                                    {
+                                        return c.credential_provider.unwrap_or(c.provider);
+                                    }
+                                    "local".to_owned()
+                                });
+                                crate::provider::brand(&id, 15.)
+                            })),
+                        )
                     })
-                })
-                .font_family(FONT)
-                .text_size(px(13.))
-                .text_color(rgb(t.fg))
-                .min_w(px(0.))
-                .truncate(),
+                    .when(model, |v| {
+                        v.child(dynamic(move || {
+                            let brand_id = selected.with(|name| {
+                                if name.is_empty()
+                                    || name == services::FOLLOW
+                                    || name == "不选择模型"
+                                    || name == "请选择模型"
+                                {
+                                    return None;
+                                }
+                                if matches!(kind, Picker::Asr(_) | Picker::Compare(_))
+                                    && let Some(m) = engine::cloud::by_label(name)
+                                {
+                                    if m.provider_id == "apple-speech"
+                                        || m.id == engine::cloud::APPLE_SPEECH_MODEL_ID
+                                    {
+                                        return Some("local".to_owned());
+                                    }
+                                    return Some(m.provider_id.clone());
+                                }
+                                if translation
+                                    && let Some(m) =
+                                        engine::cloud::translations().find(|m| name == m.label)
+                                {
+                                    return Some(m.provider.to_owned());
+                                }
+                                if kind == Picker::Interpret(Field::Model)
+                                    && let Some(choice) = s
+                                        .prefs
+                                        .with(|p| p.interpreters().find(|m| &m.label == name))
+                                {
+                                    return Some(
+                                        choice.credential_provider.unwrap_or(choice.provider),
+                                    );
+                                }
+                                if let Some(choice) = s.prefs.with(|p| match kind {
+                                    Picker::Asr(u) => p
+                                        .custom_asr_choices(u)
+                                        .into_iter()
+                                        .find(|m| &m.label == name)
+                                        .or_else(|| {
+                                            p.plugin_choices(Some(u)).find(|m| &m.label == name)
+                                        }),
+                                    Picker::Compare(_) => p
+                                        .custom_asr_choices(Recognition::Dictation)
+                                        .into_iter()
+                                        .chain(p.custom_asr_choices(Recognition::File))
+                                        .find(|m| &m.label == name)
+                                        .or_else(|| {
+                                            p.plugin_choices(Some(Recognition::Dictation))
+                                                .chain(p.plugin_choices(Some(Recognition::File)))
+                                                .find(|m| &m.label == name)
+                                        }),
+                                    _ if translation => {
+                                        p.plugin_choices(None).find(|m| &m.label == name)
+                                    }
+                                    _ => None,
+                                }) {
+                                    return Some(
+                                        choice.credential_provider.unwrap_or(choice.provider),
+                                    );
+                                }
+                                if let Some(brand) = s.prefs.with(|p| {
+                                    if let Some((pid, lbl)) = p.pending_default()
+                                        && name == lbl
+                                    {
+                                        return Some(pid.to_owned());
+                                    }
+                                    let svc =
+                                        p.services.iter().find(|svc| &svc.title() == name)?;
+                                    if svc.endpoint.starts_with("plugin:") {
+                                        return Some(
+                                            p.find_plugin_llm(svc)
+                                                .map(|(ext, _)| {
+                                                    ext.credential_provider
+                                                        .clone()
+                                                        .unwrap_or_else(|| ext.provider.clone())
+                                                })
+                                                .unwrap_or_else(|| format!("plugin:{}", svc.id)),
+                                        );
+                                    }
+                                    if svc.endpoint.starts_with("acp:") {
+                                        return Some(
+                                            p.find_acp_provider(svc)
+                                                .map(|cp| cp.kind.clone())
+                                                .unwrap_or_else(|| svc.endpoint.clone()),
+                                        );
+                                    }
+                                    if let Some(pid) = svc.provider_id.as_deref() {
+                                        return Some(
+                                            p.custom_providers
+                                                .iter()
+                                                .find(|cp| cp.id == pid)
+                                                .map(|cp| cp.kind.clone())
+                                                .unwrap_or_else(|| pid.to_owned()),
+                                        );
+                                    }
+                                    Some(services::service_adapter(svc).to_owned())
+                                }) {
+                                    return Some(brand);
+                                }
+                                if SpeechModel::ALL.into_iter().any(|m| {
+                                    name == m.title(Recognition::Dictation)
+                                        || name == m.title(Recognition::File)
+                                }) || Polish::ALL.into_iter().any(|m| name == m.label())
+                                    || s.downloads.has_installed_extra_display_name(name)
+                                {
+                                    return Some("local".to_owned());
+                                }
+                                None
+                            });
+                            if let Some(id) = brand_id {
+                                view().flex_none().mr(px(6.)).child(crate::provider::brand(&id, 15.))
+                            } else {
+                                view()
+                            }
+                        }))
+                    })
+                    .child(
+                        text(move || {
+                            selected.with(|v| {
+                                if kind.paused(s) {
+                                    return crate::i18n::t("当前模式已暂停").into_owned();
+                                }
+                                if model && v.is_empty() {
+                                    return crate::i18n::t("请选择模型").into_owned();
+                                }
+                                let raw = label(v);
+                                if kind == Picker::UiLocale {
+                                    raw.to_owned()
+                                } else {
+                                    crate::i18n::t(raw).into_owned()
+                                }
+                            })
+                        })
+                        .font_family(FONT)
+                        .text_size(px(13.))
+                        .text_color(rgb(t.fg))
+                        .flex_shrink(1.)
+                        .min_w(px(0.))
+                        .truncate(),
+                    ),
             )
         })
         .child(
@@ -2305,7 +2954,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .transition_transform()
                 .duration(duration(200.))
                 .rotate(move || deg(if opened.get() { 180. } else { 0. }))
-                .child(glyph(DOWN, t.muted, 16.)),
+                .child(glyph(DOWN, t.muted, 14.)),
         );
     #[cfg(windows)]
     if !toolbar && s.preview && screenshot::popup(s, kind) {
@@ -2372,7 +3021,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                 .prefs
                                 .with(|p| p.service(task).map(application::Service::title))
                             {
-                                format!("将字幕和热词发给 {service}，可能产生费用")
+                                format!("使用 {service} 优化字幕")
                             } else {
                                 format!("使用 {} 优化字幕", selected.get())
                             },
@@ -2381,7 +3030,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         )
                     }))),
                 )
-                .child(trigger.w(px(24.)).h(px(28.)).px(px(4.)).max_w(px(24.)))
+                .child(
+                    trigger
+                        .justify_center()
+                        .gap(px(0.))
+                        .w(px(24.))
+                        .h(px(28.))
+                        .px(px(4.))
+                        .max_w(px(24.)),
+                )
         } else if compare {
             trigger
                 .w_full()
@@ -2416,7 +3073,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .h(px(28.))
                 .justify_between()
         } else {
-            row(name, trigger)
+            row(name, trigger.mr(px(-8.)))
         })
         .when(kind == Picker::Polish, |v| {
             v.child(dynamic(move || {
@@ -2745,13 +3402,23 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     })
                                 })
                                 .h(px(if model { 36. } else { 32. }))
-                                .rounded(px(if model { 6. } else { 4. }))
-                                .gap(px(12.))
+                                .rounded(px(if model { 7. } else { 5. }))
+                                .gap(px(8.))
                                 .justify_start()
                                 .when(active, |v| {
-                                    v.bg(rgb(accent())).hover(|v| v.bg(rgb(accent())))
+                                    v.bg(t.subpanel_bg()).hover(move |v| v.bg(t.subpanel_bg()))
                                 })
                                 .when(!active, |v| v.hover(move |v| v.bg(t.hover_bg())))
+                                .when(model, |v| {
+                                    v.child(
+                                        view()
+                                            .flex_none()
+                                            .w(px(14.))
+                                            .items_center()
+                                            .justify_center()
+                                            .when(active, |c| c.child(glyph(CHECK, t.accent, 14.))),
+                                    )
+                                })
                                 .when(screen_text, |v| {
                                     let opt_label = &items[i];
                                     if opt_label == crate::ocr::LABEL {
@@ -2777,35 +3444,30 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                         raw_line(
                                             title.to_owned(),
                                             13.,
-                                            if active { on_accent() } else { t.muted },
+                                            if active { t.fg } else { t.muted },
                                         )
                                     } else {
-                                        line(title, 13., if active { on_accent() } else { t.muted })
+                                        line(title, 13., if active { t.fg } else { t.muted })
                                     }
+                                    .when(active, |l| l.font_weight(FontWeight::MEDIUM))
                                     .min_w(px(0.))
                                     .truncate()
                                     .flex_1(),
                                 )
                                 .when_some(price_text, |v, price| {
-                                    v.child(line(
-                                        price,
-                                        12.,
-                                        if active { on_accent() } else { t.subtle },
-                                    ))
+                                    v.child(line(price, 12., t.subtle))
                                 })
                                 .when(
-                                    matches!(kind, Picker::Asr(_) | Picker::Compare(_))
-                                        && items[i] != "不选择模型",
+                                    show_mode_ui && items[i] != "不选择模型",
                                     |v| {
                                     v.child(
                                         view()
                                             .rounded(px(4.))
-                                            .border_1()
-                                            .border_color(rgb(if active {
-                                                on_accent()
+                                            .bg(if active {
+                                                t.surface_bg()
                                             } else {
-                                                t.line
-                                            }))
+                                                t.subpanel_bg()
+                                            })
                                             .px(px(6.))
                                             .py(px(2.))
                                             .child(line(
@@ -2815,7 +3477,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                                     "实时"
                                                 },
                                                 11.,
-                                                if active { on_accent() } else { t.subtle },
+                                                t.subtle,
                                             )),
                                     )
                                 })
@@ -2823,29 +3485,18 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     v.child(
                                         view()
                                             .rounded(px(4.))
-                                            .border_1()
-                                            .border_color(rgb(if active {
-                                                on_accent()
+                                            .bg(if active {
+                                                t.surface_bg()
                                             } else {
-                                                t.line
-                                            }))
+                                                t.subpanel_bg()
+                                            })
                                             .px(px(6.))
                                             .py(px(2.))
-                                            .child(line(
-                                                "ACP",
-                                                10.,
-                                                if active { on_accent() } else { t.subtle },
-                                            )),
+                                            .child(line("ACP", 10., t.subtle)),
                                     )
                                 })
                                 .when(active && !model, |v| {
-                                    v.child(
-                                        view()
-                                            .w(px(6.))
-                                            .h(px(6.))
-                                            .rounded_full()
-                                            .bg(rgb(on_accent())),
-                                    )
+                                    v.child(glyph(CHECK, t.accent, 14.))
                                 })
                                 .into_element(),
                         );
@@ -2876,7 +3527,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .label(crate::i18n::t(name).into_owned())
                 .w_full()
                 .h_full()
-                .rounded(px(if model { 10. } else { 8. }))
+                .rounded(px(if model { 12. } else { 8. }))
                 .border_1()
                 .border_color(rgb(t.edge))
                 .bg(t.overlay_bg())
@@ -3012,7 +3663,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                             } else {
                                 1.0_f32
                             })
-                            .when(active, |v| v.bg(t.hover_bg()))
+                            .when(active, |v| v.bg(t.subpanel_bg()))
                             .when(!compact, |v| {
                                 if source.tab == usize::MAX {
                                     return v.child(glyph(SPARKLES_RAIL, t.subtle, 14.));
@@ -3106,7 +3757,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     ),
                             )
                             .when(
-                                matches!(kind, Picker::Asr(_) | Picker::Compare(_))
+                                show_mode_ui
                                     && entries.with_untracked(|items| {
                                         items.iter().any(|v| category(v) > 0)
                                     }),
@@ -3129,31 +3780,51 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                 },
                             ),
                     )
-                    .when(
-                        (kind == Picker::Usage(engine::Task::Optimize)
-                            && s.prefs.with(|p| p.is_acp_route(engine::Task::Optimize)))
-                            || (kind == Picker::SubtitleModel
-                                && s.prefs.with(|p| {
-                                    p.dedicated_translation_for(true).is_none()
-                                        && p.caption_translation_is_acp()
-                                })),
-                        |v| {
-                            let msg = if kind == Picker::SubtitleModel {
-                                "实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型"
-                            } else {
-                                "字幕优化不支持 Agent（ACP），请在设置中改选云端或本地大模型"
-                            };
-                            v.child(
-                                view()
-                                    .px(px(12.))
-                                    .py(px(8.))
-                                    .border_b_1()
-                                    .border_color(rgb(t.line))
-                                    .bg(rgb(blend(t.bg, t.warn, 12)))
-                                    .child(line(msg, 12., t.warn)),
-                            )
-                        },
-                    )
+                    .child(dynamic(move || {
+                        let acp_msg = if kind == Picker::SubtitleModel
+                            && s.prefs.with(|p| {
+                                p.dedicated_translation_for(true).is_none()
+                                    && p.caption_translation_is_acp()
+                            })
+                        {
+                            Some("实时字幕翻译不支持 Agent（ACP），请在设置中改选云端或本地大模型".to_owned())
+                        } else if kind == Picker::Usage(engine::Task::Optimize)
+                            && s.prefs.with(|p| p.is_acp_route(engine::Task::Optimize))
+                        {
+                            Some("字幕优化不支持 Agent（ACP），请在设置中改选云端或本地大模型".to_owned())
+                        } else {
+                            None
+                        };
+                        let notice = acp_msg.or_else(|| {
+                            let cur = selected.get();
+                            let unavailable = !cur.is_empty()
+                                && !matches!(
+                                    cur.as_str(),
+                                    services::FOLLOW
+                                        | "不选择模型"
+                                        | "请选择模型"
+                                        | "选择同声传译模型"
+                                        | "当前模式已暂停"
+                                )
+                                && entries.with(|items| !items.iter().any(|v| v == &cur));
+                            unavailable.then(|| {
+                                format!(
+                                    "当前已选「{cur}」未启用或不可用，可直接改选下方模型，或点左下角「管理模型」启用。"
+                                )
+                            })
+                        });
+                        let Some(msg) = notice else {
+                            return view().h(px(0.)).into_element();
+                        };
+                        view()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .border_b_1()
+                            .border_color(rgb(t.line))
+                            .bg(rgb(blend(t.bg, t.warn, 12)))
+                            .child(line(msg, 12., t.warn))
+                            .into_element()
+                    }))
                     .child(
                         view()
                             .flex_1()
@@ -3240,6 +3911,24 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 .child(panel)
                 .into_element()
         }))
+}
+
+/// 仅在对应功能的实时采集/评测确实占用该模型或设备时锁定选择器；后台离线任务（如字幕优化、文件转写）均已快照配置，不阻塞用户切换模型。
+fn picker_busy_locked(
+    kind: Picker,
+    busy: Option<(Page, Activity)>,
+    interpreting_active: bool,
+) -> bool {
+    match kind {
+        Picker::Asr(Recognition::Dictation) => busy == Some((Page::Dictation, Activity::Mic)),
+        Picker::Asr(Recognition::Captions) | Picker::CaptionSource => {
+            busy == Some((Page::Captions, Activity::Mic))
+        }
+        Picker::Asr(Recognition::File | Recognition::Recording) => false,
+        Picker::Compare(_) => busy.is_some_and(|(p, _)| p == Page::Models),
+        Picker::Interpret(f) => f.locked_for(interpreting_active),
+        _ => false,
+    }
 }
 
 fn polish_current_label(
@@ -3342,6 +4031,17 @@ mod tests {
     }
 
     #[test]
+    fn asr_mode_ui_only_appears_for_mixed_realtime_and_file_scenes() {
+        assert!(super::shows_asr_mode_ui(Picker::Asr(Recognition::Dictation)));
+        assert!(super::shows_asr_mode_ui(Picker::Compare(0)));
+        assert!(!super::shows_asr_mode_ui(Picker::Asr(Recognition::Captions)));
+        assert!(!super::shows_asr_mode_ui(Picker::Asr(Recognition::File)));
+        assert!(!super::shows_asr_mode_ui(Picker::Asr(Recognition::Recording)));
+        assert!(!super::shows_asr_mode_ui(Picker::Polish));
+        assert!(!super::shows_asr_mode_ui(Picker::SubtitleModel));
+    }
+
+    #[test]
     fn cloud_polish_picker_returns_empty_when_dictation_route_missing() {
         let mut p = application::Preferences {
             execution: ExecutionMode::Cloud,
@@ -3357,5 +4057,59 @@ mod tests {
             polish_current_label(&p, engine::Model::Missing, false),
             services::FOLLOW
         );
+    }
+
+    #[test]
+    fn model_pickers_stay_openable_during_unrelated_background_tasks() {
+        let processing = Some((Page::Captions, Activity::Processing));
+        assert!(!picker_busy_locked(
+            Picker::Asr(Recognition::Dictation),
+            processing,
+            false
+        ));
+        assert!(!picker_busy_locked(
+            Picker::Asr(Recognition::Captions),
+            processing,
+            false
+        ));
+        assert!(!picker_busy_locked(
+            Picker::Asr(Recognition::File),
+            processing,
+            false
+        ));
+        assert!(!picker_busy_locked(Picker::DefaultModel, processing, false));
+        assert!(!picker_busy_locked(Picker::Polish, processing, false));
+        assert!(!picker_busy_locked(
+            Picker::Usage(engine::Task::Translate),
+            processing,
+            false
+        ));
+        assert!(!picker_busy_locked(
+            Picker::Interpret(Field::Model),
+            processing,
+            false
+        ));
+
+        // 对应实时麦克风/同传运行中才锁定该项自身
+        assert!(picker_busy_locked(
+            Picker::Asr(Recognition::Dictation),
+            Some((Page::Dictation, Activity::Mic)),
+            false
+        ));
+        assert!(!picker_busy_locked(
+            Picker::Asr(Recognition::Captions),
+            Some((Page::Dictation, Activity::Mic)),
+            false
+        ));
+        assert!(picker_busy_locked(
+            Picker::Asr(Recognition::Captions),
+            Some((Page::Captions, Activity::Mic)),
+            false
+        ));
+        assert!(picker_busy_locked(
+            Picker::Interpret(Field::Model),
+            Some((Page::Assistant, Activity::Mic)),
+            true
+        ));
     }
 }

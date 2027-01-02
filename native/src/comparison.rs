@@ -504,7 +504,7 @@ pub fn panel(s: Studio) -> View {
                                 .disabled(move || disabled() && !running(s))
                         }))
                         .child(line(
-                            "支持本地、云端与插件识别模型同场对比；包含云端模型时可能产生服务商费用。",
+                            "支持本地、云端与插件识别模型同场对比。",
                             12.,
                             t.subtle,
                         )),

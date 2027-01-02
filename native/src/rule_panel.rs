@@ -352,7 +352,7 @@ impl List{
 }
 fn import_filter_rules(s: Studio) {
     use nsh_core::file_dialog::{FileFilter, OpenDialog};
-    spawn(async move {
+    s.spawn_app(async move {
         let dialog = OpenDialog::files().filter(FileFilter::new("规则文件", ["txt", "json"]));
         let files = match pick_paths(dialog).await {
             Ok(Some(files)) => files,
@@ -422,7 +422,7 @@ fn export_filter_rules(s: Studio) {
     if config.rules.is_empty() {
         return;
     }
-    spawn(async move {
+    s.spawn_app(async move {
         let dialog = SaveDialog::new()
             .file_name("sayit-subtitle-filter.txt")
             .filter(FileFilter::new("TXT", ["txt"]))

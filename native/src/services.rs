@@ -2241,6 +2241,15 @@ const SUMMARY_SYSTEM_PROMPT: &str = "你是会议纪要助手。<transcript> 里
 四、待讨论问题：没有结论、需要后续跟进的问题。\n\
 只写转写稿里有的内容，不编造人名、数字和日期；某一部分没有内容就写「无」。只用纯文本和编号，不用 Markdown 符号。";
 
+/// 按任务时延敏感度决定默认思考档位：离线长文本任务（会议纪要）默认 High，智能助手尊重用户配置，实时/低延迟听写与翻译保持模型自身快速配置。
+pub(crate) fn resolve_task_thinking(task: Task, p: &Preferences) -> Option<Thinking> {
+    match task {
+        Task::Ask => Some(p.assistant.reasoning),
+        Task::Summary => Some(Thinking::High),
+        _ => None,
+    }
+}
+
 pub async fn request_with_cancel(
     service: &Service,
     dir: Option<PathBuf>,
@@ -2253,6 +2262,7 @@ pub async fn request_with_cancel(
     let web_search =
         task == Task::Ask && p.assistant.web_search_enabled && p.supports_web_search_for(service);
     let is_acp = service.endpoint.starts_with("acp:");
+    let task_thinking = resolve_task_thinking(task, p);
     let system = match task {
         Task::Ask => p
             .assistant
@@ -2274,11 +2284,7 @@ pub async fn request_with_cancel(
         text
     };
     let raw_out = if service.endpoint.starts_with("plugin:") {
-        let reasoning_effort = if task == Task::Ask {
-            p.assistant.reasoning.sdk_effort()
-        } else {
-            service.thinking.clone().unwrap_or_default()
-        };
+        let reasoning_effort = Thinking::sdk_effort_opt(task_thinking, service.thinking.as_deref());
         run_plugin_llm_text(
             p,
             service,
@@ -2292,11 +2298,7 @@ pub async fn request_with_cancel(
         .await?
     } else if service.endpoint.starts_with("acp:") {
         let profile = acp_wire_profile(p, service)?;
-        let reasoning_effort = if task == Task::Ask {
-            p.assistant.reasoning.sdk_effort()
-        } else {
-            service.thinking.clone().unwrap_or_default()
-        };
+        let reasoning_effort = Thinking::sdk_effort_opt(task_thinking, service.thinking.as_deref());
         let req = engine::cloud::wire::AcpPromptRequest {
             request_id: uuid::Uuid::new_v4().to_string(),
             profile,
@@ -2330,11 +2332,7 @@ pub async fn request_with_cancel(
         let key = credential(dir.clone(), &account)?
             .filter(|s| !s.trim().is_empty())
             .ok_or("请重新填写 API Key")?;
-        let reasoning = if task == Task::Ask {
-            p.assistant.reasoning.sdk_effort()
-        } else {
-            service.thinking.clone().unwrap_or_default()
-        };
+        let reasoning = Thinking::sdk_effort_opt(task_thinking, service.thinking.as_deref());
         let req = engine::cloud::wire::SdkLlmRequest {
             sdk_llm: true,
             adapter: adapter.clone(),
@@ -2357,8 +2355,16 @@ pub async fn request_with_cancel(
         .map_err(|_| "大模型线程异常退出".to_owned())??;
         final_text_from_output(&res.output)?
     } else {
-        complete_with_options(service, dir, &system, payload, web_search, bailian_workspace(p))
-            .await?
+        complete_with_options(
+            service,
+            dir,
+            &system,
+            payload,
+            task_thinking,
+            web_search,
+            bailian_workspace(p),
+        )
+        .await?
     };
     let raw_out = if service.endpoint.starts_with("plugin:") || service.endpoint.starts_with("acp:") {
         final_text_from_output(&raw_out)?
@@ -2383,19 +2389,21 @@ pub(crate) async fn complete_for_dictation(
     p: &Preferences,
     cancel: &std::sync::Arc<crate::cancellation::CancellationFlag>,
 ) -> Result<String, String> {
+    complete_with_thinking(service, dir, system, text, p, None, cancel).await
+}
+
+pub(crate) async fn complete_with_thinking(
+    service: &Service,
+    dir: Option<PathBuf>,
+    system: &str,
+    text: &str,
+    p: &Preferences,
+    thinking: Option<Thinking>,
+    cancel: &std::sync::Arc<crate::cancellation::CancellationFlag>,
+) -> Result<String, String> {
+    let effort = Thinking::sdk_effort_opt(thinking, service.thinking.as_deref());
     if service.endpoint.starts_with("plugin:") {
-        let reasoning_effort = service.thinking.clone().unwrap_or_default();
-        let raw = run_plugin_llm_text(
-            p,
-            service,
-            dir,
-            system,
-            text,
-            reasoning_effort,
-            false,
-            cancel,
-        )
-        .await?;
+        let raw = run_plugin_llm_text(p, service, dir, system, text, effort, false, cancel).await?;
         return final_text_from_output(&raw);
     }
     if service.endpoint.starts_with("acp:") {
@@ -2408,7 +2416,7 @@ pub(crate) async fn complete_for_dictation(
             images: Vec::new(),
             history_prefix: String::new(),
             model: service.model.clone(),
-            reasoning_effort: service.thinking.clone().unwrap_or_default(),
+            reasoning_effort: effort,
             permission_mode: "noTools".into(),
             allow_web: false,
             workspace_dir: None,
@@ -2442,7 +2450,7 @@ pub(crate) async fn complete_for_dictation(
                 system: system.to_owned(),
                 user: text.to_owned(),
                 images: Vec::new(),
-                reasoning: service.thinking.clone().unwrap_or_default(),
+                reasoning: effort,
                 web_search: false,
                 non_stream: false,
             };
@@ -2455,7 +2463,16 @@ pub(crate) async fn complete_for_dictation(
             .and_then(|res| final_text_from_output(&res.output));
         }
     }
-    complete_with_workspace(service, dir, system, text, bailian_workspace(p)).await
+    complete_with_options(
+        service,
+        dir,
+        system,
+        text,
+        thinking,
+        false,
+        bailian_workspace(p),
+    )
+    .await
 }
 
 pub(crate) fn plugin_llm_wire_request(
@@ -2572,7 +2589,7 @@ pub async fn complete(
     system: &str,
     text: &str,
 ) -> Result<String, String> {
-    complete_with_options(service, dir, system, text, false, None).await
+    complete_with_options(service, dir, system, text, None, false, None).await
 }
 
 pub(crate) async fn complete_with_workspace(
@@ -2582,7 +2599,7 @@ pub(crate) async fn complete_with_workspace(
     text: &str,
     workspace_id: Option<&str>,
 ) -> Result<String, String> {
-    complete_with_options(service, dir, system, text, false, workspace_id).await
+    complete_with_options(service, dir, system, text, None, false, workspace_id).await
 }
 
 async fn complete_with_options(
@@ -2590,6 +2607,7 @@ async fn complete_with_options(
     dir: Option<PathBuf>,
     system: &str,
     text: &str,
+    thinking: Option<Thinking>,
     web_search: bool,
     workspace_id: Option<&str>,
 ) -> Result<String, String> {
@@ -2600,7 +2618,7 @@ async fn complete_with_options(
         text,
         &[],
         false,
-        None,
+        thinking,
         web_search,
         workspace_id,
     )
@@ -2720,6 +2738,7 @@ fn is_gemini_native(url: &reqwest::Url) -> bool {
 fn build_http_client(no_proxy: bool, timeout_secs: u64) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(timeout_secs));
     if no_proxy {
         builder = builder.no_proxy();
@@ -2817,8 +2836,19 @@ pub(crate) async fn chat_with_full_options(
         vault_get_with_legacy(&vault, &service.account())?.ok_or("请重新填写 API Key")?,
     );
     let adapter = service_adapter(service);
+    let timeout_secs = if stream
+        && matches!(
+            thinking,
+            Some(Thinking::High | Thinking::XHigh | Thinking::Max)
+        ) {
+        300
+    } else if stream {
+        180
+    } else {
+        90
+    };
     let build_and_send = |no_proxy: bool| {
-        let client = build_http_client(no_proxy, 90);
+        let client = build_http_client(no_proxy, timeout_secs);
         let url = url.clone();
         let key_str = key.as_str().to_owned();
         let ws_opt = workspace_id.map(str::to_owned);
@@ -5904,5 +5934,16 @@ pub(crate) mod tests {
             Some(plugin_svc.id.as_str())
         );
         assert_eq!(p.read_context, context::Permission::Online(plugin_svc));
+    }
+
+    #[test]
+    fn resolve_task_thinking_defaults_high_only_for_latency_insensitive_tasks() {
+        let mut p = Preferences::default();
+        p.assistant.reasoning = Thinking::Medium;
+        assert_eq!(resolve_task_thinking(Task::Summary, &p), Some(Thinking::High));
+        assert_eq!(resolve_task_thinking(Task::Ask, &p), Some(Thinking::Medium));
+        assert_eq!(resolve_task_thinking(Task::Polish, &p), None);
+        assert_eq!(resolve_task_thinking(Task::Translate, &p), None);
+        assert_eq!(resolve_task_thinking(Task::Edit, &p), None);
     }
 }

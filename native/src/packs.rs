@@ -1687,8 +1687,13 @@ pub struct Manager {
     available: Signal<engine::Models>,
     prefs: Signal<Preferences>,
     persist: bool,
+    owner: nsh_core::element::Owner,
 }
 impl Manager {
+    fn spawn_root<T: 'static>(self, future: impl std::future::Future<Output = T> + 'static) {
+        let _ = self.owner.run(|| spawn(future));
+    }
+
     pub fn new(
         persist: bool,
         available: Signal<engine::Models>,
@@ -1716,6 +1721,7 @@ impl Manager {
             available,
             prefs,
             persist,
+            owner: nsh_core::element::Owner::current(),
         };
         if persist {
             let _ = crate::settings_ext::effective_data_dir();
@@ -1949,7 +1955,7 @@ impl Manager {
         }
         let _ = self.online_loading.try_set(true);
         let _ = self.online_error.try_set(None);
-        spawn(async move {
+        self.spawn_root(async move {
             let res = nsh_core::element::blocking(|| {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -2058,7 +2064,7 @@ impl Manager {
         self.extra_progress.update(|m| {
             m.insert(id.clone(), (0, total));
         });
-        spawn(async move {
+        self.spawn_root(async move {
             let (report, mut updates) = mpsc::unbounded_channel::<(u64, u64)>();
             let id_done = id.clone();
             let work = nsh_core::element::blocking(move || {
@@ -2130,7 +2136,7 @@ impl Manager {
         self.extra_progress.update(|m| {
             m.insert(id.clone(), (0, size));
         });
-        spawn(async move {
+        self.spawn_root(async move {
             let id_fetch = id.clone();
             let ver_fetch = version.clone();
             let cancel_fetch = cancel.clone();
@@ -2499,7 +2505,7 @@ impl Manager {
                 command: Command::Run,
             });
         });
-        spawn(async move {
+        self.spawn_root(async move {
             let (report, mut updates) = mpsc::unbounded_channel::<(u64, u64)>();
             let work = nsh_core::element::blocking(move || {
                 install(job, control, manifest_cancel, report)

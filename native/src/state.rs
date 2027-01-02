@@ -12,7 +12,7 @@ pub enum Activity {
     Processing,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Alignment {
     Manual,
     File,
@@ -35,6 +35,15 @@ struct Draft {
     original: String,
     track: Vec<Cue>,
     recording: Recording,
+}
+
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct OptimizeDiff {
+    pub changed_cues: usize,
+    pub timeline_refined: usize,
+    pub pacing_adjusted: usize,
+    pub translated: bool,
+    pub orig_texts: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -64,6 +73,8 @@ pub struct Recording {
     pub custom_script: bool,
     /// 记录产出本稿件时所用识别模型是否提供词级时间戳，供转写导出菜单按文档自身能力决定是否显示 SRT/VTT/LRC。
     pub has_alignment_timestamps: bool,
+    /// 最近一次 AI 字幕优化的改动摘要与原文快照，供工作台展开前后对比。
+    pub optimize_diff: Option<OptimizeDiff>,
 }
 
 // 撤销只保存变化区间，长录音的波形和未修改字幕不随每次按键复制。
@@ -454,6 +465,8 @@ pub struct Studio {
     pub script: Signal<String>,
     align_file: Stored<Option<(String, bool)>>,
     optimization: Stored<Option<Draft>>,
+    pub optimize_plan: Signal<crate::engine::SubtitleOptimizePlan>,
+    pub optimize_show_diff: Signal<bool>,
     pub assistant: Document,
     pub answer: Stored<crate::answer::Session>,
     restart_answer: Stored<bool>,
@@ -560,6 +573,7 @@ pub struct Studio {
     file_waveform: Stored<Vec<f32>>,
     file_source: Stored<Option<std::path::PathBuf>>,
     file_align: Stored<Option<(String, bool)>>,
+    file_started: Stored<Option<std::time::Instant>>,
     file_gen: Stored<u64>,
     pub busy: Signal<Option<(Page, Activity)>>,
     pub elapsed: Signal<u64>,
@@ -618,6 +632,7 @@ pub struct Studio {
 
     tx: Stored<tokio::sync::mpsc::UnboundedSender<Update>>,
     task: Stored<ActiveTask>,
+    owner: nsh_core::element::Owner,
 }
 
 const CAPTION_BUFFER_MAX_LINES: usize = 12;
@@ -626,6 +641,46 @@ const CAPTION_TRANSCRIPT_MAX_ENTRIES: usize = 10_000;
 const REPLACE_CONTINUE_GAP_MS: u64 = 2500;
 const REPLACE_MAX_CHARS: usize = 1800;
 const LIVE_HISTORY_THROTTLE_MS: u64 = 1000;
+
+fn optimize_completion_summary(before: &[Cue], after: &[Cue]) -> (usize, String) {
+    let mut counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(before.len());
+    for cue in before {
+        *counts.entry(cue.text.as_str()).or_insert(0) += 1;
+    }
+    let mut unchanged = 0usize;
+    for cue in after {
+        if let Some(n) = counts.get_mut(cue.text.as_str())
+            && *n > 0
+        {
+            *n -= 1;
+            unchanged += 1;
+        }
+    }
+    let modified = after.len().saturating_sub(unchanged);
+    let changed = if modified > 0 {
+        modified
+    } else {
+        before.len().abs_diff(after.len())
+    };
+    let undo = if cfg!(target_os = "macos") {
+        "⌘Z"
+    } else {
+        "Ctrl+Z"
+    };
+    let note = if changed == 0 && before.len() == after.len() {
+        "AI 优化已完成：当前字幕无需调整".to_owned()
+    } else if before.len() != after.len() {
+        format!(
+            "AI 优化已完成：调整了 {changed} 处（{} → {} 条），可按 {undo} 撤销",
+            before.len(),
+            after.len()
+        )
+    } else {
+        format!("AI 优化已完成：优化了 {changed} 条字幕，可按 {undo} 撤销")
+    };
+    (changed, note)
+}
 
 fn should_reuse_raw_finals_for_optimize(recording: &Recording, user_edited: bool) -> bool {
     !user_edited
@@ -1524,6 +1579,8 @@ impl Studio {
             script: signal(String::new()),
             align_file: stored(None),
             optimization: stored(None),
+            optimize_plan: signal(crate::engine::SubtitleOptimizePlan::default()),
+            optimize_show_diff: signal(false),
             voice: stored(None),
             command: signal(String::new()),
             pending_input: stored(false),
@@ -1642,6 +1699,7 @@ impl Studio {
             file_waveform: stored(Vec::new()),
             file_source: stored(None),
             file_align: stored(None),
+            file_started: stored(None),
             file_gen: stored(0),
             busy: signal(None),
             elapsed: signal(0),
@@ -1705,6 +1763,7 @@ impl Studio {
             plugins: crate::plugins::Manager::new(),
             tx: stored(tx),
             task: stored(ActiveTask::default()),
+            owner: nsh_core::element::Owner::current(),
         };
         s.lab.watch(s);
         s.plugins.watch(s);
@@ -2130,7 +2189,7 @@ impl Studio {
         } else {
             self.show_toast_with_action(message, ToastTone::Err, "复制原文", move || {
                 let copy_text = raw_text.clone();
-                spawn(async move {
+                self.spawn_app(async move {
                     match set_clipboard_text(copy_text).await {
                         ClipboardWrite::Failed => self.show_error("无法复制到系统剪贴板"),
                         ClipboardWrite::Written | ClipboardWrite::Requested => {
@@ -2478,7 +2537,26 @@ impl Studio {
             self.file_waveform.replace(Vec::new());
             self.file_elapsed.set(0);
             self.file_status.set("正在转写".into());
+            self.file_started.replace(Some(std::time::Instant::now()));
             self.file_busy.set(Some(page));
+            if let Source::File(path, usage) = &source {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let size_kb = std::fs::metadata(path).map(|m| m.len() / 1024).unwrap_or(0);
+                let model_label = job_settings.asr_label(*usage);
+                crate::settings_ext::record_diag(
+                    self,
+                    "task",
+                    &format!(
+                        "start page={} activity=File ext={ext} size_kb={size_kb} model={model_label}",
+                        page.name()
+                    ),
+                    None,
+                );
+            }
             let stop = Arc::new(crate::engine::Stop::default());
             let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
             self.file_task.replace(ActiveTask {
@@ -2492,7 +2570,7 @@ impl Studio {
             });
             let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
             let main_tx = self.tx.get();
-            spawn(async move {
+            self.spawn_app(async move {
                 while let Some(ev) = file_rx.recv().await {
                     let _ = main_tx.send(Update::FileEvent(file_gen, page, Box::new(ev)));
                 }
@@ -2837,7 +2915,7 @@ impl Studio {
             let (dev_tx, mut dev_rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
             let main_tx = self.tx.get();
             let preempted_c = preempted.clone();
-            spawn(async move {
+            self.spawn_app(async move {
                 while let Some(ev) = dev_rx.recv().await {
                     if preempted_c.load(Ordering::Acquire) {
                         break;
@@ -3025,7 +3103,7 @@ impl Studio {
         let (bench_tx, mut bench_rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
         let forward_tx = main_tx.clone();
         let tools_check = self.tools;
-        spawn(async move {
+        self.spawn_app(async move {
             while let Some(ev) = bench_rx.recv().await {
                 if !tools_check.is_current_bench(bench_gen) {
                     break;
@@ -3104,7 +3182,7 @@ impl Studio {
             return;
         }
         self.shutdown_pending.replace(true);
-        spawn(async move {
+        self.spawn_app(async move {
             let graceful = async move {
                 let acp = nsh_core::element::blocking(
                     crate::engine::cloud::acp_shutdown_daemon_blocking,
@@ -3131,7 +3209,7 @@ impl Studio {
             self.shutdown_pending.replace(false);
             self.finish_exit();
         });
-        spawn(async move {
+        self.spawn_app(async move {
             nsh_core::prelude::timer(std::time::Duration::from_secs(4)).await;
             if self.exiting.get() && !self.exit_dispatched.get() {
                 crate::dlog!("[quit] graceful exit timed out after 4s, forcing exit");
@@ -3378,6 +3456,12 @@ impl Studio {
                     .with(|t| t.cancel.load(Ordering::Acquire))
                     || err.starts_with("已取消");
                 if !cancelled {
+                    crate::settings_ext::record_diag(
+                        self,
+                        "meeting",
+                        &format!("end status=失败 err={err}"),
+                        None,
+                    );
                     self.meeting_error.set(err.clone());
                     if matches!(prev, Some(Activity::Mic | Activity::Saving))
                         && crate::recorder_overlay::take_stopped_from_overlay()
@@ -3386,10 +3470,27 @@ impl Studio {
                         crate::indicator::show_notice(&prefs, &err);
                     }
                     self.message.set(err);
+                } else {
+                    crate::settings_ext::record_diag(
+                        self,
+                        "meeting",
+                        "end status=已取消",
+                        None,
+                    );
                 }
                 return;
             }
             Update::Recorded(path, warning) => {
+                crate::settings_ext::record_diag(
+                    self,
+                    "meeting",
+                    &format!(
+                        "complete duration_ms={} has_warning={}",
+                        self.meeting_elapsed.get_untracked(),
+                        !warning.is_empty()
+                    ),
+                    None,
+                );
                 self.meeting_state.set(None);
                 self.meeting_status.set(String::new());
                 if self.exiting.get() {
@@ -3635,7 +3736,7 @@ impl Studio {
                             } else {
                                 0
                             };
-                            spawn(async move {
+                            self.spawn_app(async move {
                                 let text_for_inject = raw_text.clone();
                                 let outcome = nsh_core::element::blocking(move || {
                                     crate::delivery::inject_raw_fallback(
@@ -4977,13 +5078,38 @@ impl Studio {
                     return;
                 }
                 let ok = result.is_ok();
+                let elapsed_ms = self
+                    .file_started
+                    .replace(None)
+                    .map_or(0, |started| started.elapsed().as_millis());
+                let cue_count = self.file_cues.with(|v| v.len());
                 match result {
                     Ok(text) => {
+                        crate::settings_ext::record_diag(
+                            self,
+                            "task",
+                            &format!(
+                                "complete page={} activity=File cues={cue_count} chars={} elapsed_ms={elapsed_ms}",
+                                page.name(),
+                                text.chars().count()
+                            ),
+                            None,
+                        );
                         if !text.is_empty() && self.file_cues.with(|v| v.is_empty()) {
                             doc.text.set(text);
                         }
                     }
                     Err(e) => {
+                        let status_kind = if cancelled { "已取消" } else { "失败" };
+                        crate::settings_ext::record_diag(
+                            self,
+                            "task",
+                            &format!(
+                                "end page={} activity=File status={status_kind} elapsed_ms={elapsed_ms} err={e}",
+                                page.name()
+                            ),
+                            None,
+                        );
                         if !cancelled {
                             self.message.set(e);
                         }
@@ -5031,7 +5157,7 @@ impl Studio {
         let paste_mode = true;
         let win = nsh_core::element::desktop::current_window();
         win.hide();
-        spawn(async move {
+        self.spawn_app(async move {
             let result = nsh_core::element::blocking(move || {
                 crate::delivery::reinject_text(&text, paste_mode, &expected_app)
             })
@@ -5158,7 +5284,7 @@ impl Studio {
         let cue_dir = crate::cues::directory();
         let mic = self.input.get();
         self.history.retranscribing.set(Some(id));
-        spawn(async move {
+        self.spawn_app(async move {
             let result = nsh_core::element::blocking(move || {
                 Job::transcribe_saved_wav(settings, path, credentials, cue_dir, mic)
             })
@@ -5740,21 +5866,237 @@ impl Studio {
         })
     }
     pub fn optimize(self) {
+        let plan = self.optimize_plan.get_untracked();
+        self.optimize_with_plan(plan);
+    }
+
+    pub fn optimize_with_plan(self, plan: crate::engine::SubtitleOptimizePlan) {
         if self.busy.get_untracked().is_some() || !self.finish_caption() {
+            return;
+        }
+        if plan.selected_count() == 0 {
+            self.message.set("请至少选择一项 AI 优化内容".into());
             return;
         }
         let doc = self.captions;
         let track = doc.track.get_untracked();
+        if track.is_empty() {
+            self.message.set("当前没有可优化的字幕".into());
+            return;
+        }
+        if plan.needs_llm() && !self.assistant_ready(Task::Optimize) {
+            self.message
+                .set("请先在 AI 优化面板中选择可用的优化模型".into());
+            return;
+        }
         let edited_text = doc.text.get_untracked();
         let user_edited = doc.can_revert(false)
             || doc.original.with_untracked(|orig| orig != &edited_text);
-        let source = doc
+        let before = doc.snapshot();
+        let (words, raw_file_finals, peaks, duration_ms, offset_ms, use_raw_timing) = doc
             .recording
-            .with_untracked(|r| build_optimize_input(&track, &edited_text, r, user_edited));
-        match source {
-            Ok(text) => self.start(Page::Captions, Source::Text(Task::Optimize, text)),
-            Err(e) => self.message.set(e),
-        }
+            .with_untracked(|r| {
+                (
+                    r.words.clone(),
+                    r.raw_file_finals.clone(),
+                    r.peaks.clone(),
+                    r.duration,
+                    r.offset_ms,
+                    should_reuse_raw_finals_for_optimize(r, user_edited),
+                )
+            });
+        let (prefs, width, typography) = self.prefs.with_untracked(|p| {
+            (
+                p.clone(),
+                p.line_width(),
+                (!p.disable_caption_format).then(|| p.typography()),
+            )
+        });
+        let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
+        self.optimization.replace(Some(before.clone()));
+        self.task.replace(ActiveTask {
+            cancel: cancel.clone(),
+            stop: Arc::default(),
+            preempted: Arc::default(),
+        });
+        self.status.set("正在准备 AI 优化…".into());
+        self.busy.set(Some((Page::Captions, Activity::Processing)));
+
+        let started = std::time::Instant::now();
+        let budget = crate::engine::resolve_optimize_budget(&prefs);
+        crate::settings_ext::record_diag(
+            self,
+            "optimize",
+            &format!(
+                "start cues={} thinking={:?} ctx={} max_out={} chunk_chars={} translate_batch={} proofread={} timeline={} vision={} translate={} fillers={} pacing={} punct={}",
+                track.len(),
+                plan.thinking,
+                budget.context_window,
+                budget.max_output_tokens,
+                budget.single_limit_chars,
+                budget.translate_batch,
+                plan.proofread,
+                plan.timeline,
+                plan.vision_check,
+                plan.translate,
+                plan.fillers,
+                plan.pacing,
+                plan.punctuation
+            ),
+            None,
+        );
+
+        let credentials = crate::services::directory();
+        let (status_tx, mut status_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let input = crate::engine::SubtitleOptimizeInput {
+            plan: plan.clone(),
+            track,
+            words,
+            raw_file_finals,
+            edited_text,
+            user_edited,
+            use_raw_timing,
+            peaks,
+            duration_ms,
+            offset_ms,
+            width,
+            typography,
+        };
+        let cancel_worker = cancel.clone();
+        self.spawn_app(async move {
+            let status_task = spawn(async move {
+                while let Some(msg) = status_rx.recv().await {
+                    self.status.try_set(msg);
+                }
+            });
+            let result = nsh_core::element::blocking(move || {
+                crate::engine::run_subtitle_optimize_pipeline(
+                    &prefs,
+                    credentials,
+                    input,
+                    &cancel_worker,
+                    move |msg| {
+                        let _ = status_tx.send(msg.to_owned());
+                    },
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|v| v);
+            drop(status_task);
+
+            self.optimization.replace(None);
+            self.busy.set(None);
+            self.status.set(String::new());
+            if self.exiting.get() {
+                self.finish_exit();
+                return;
+            }
+            let cancelled = cancel.load(Ordering::Acquire);
+            let result = if cancelled {
+                Err("已取消字幕优化".into())
+            } else if before != doc.snapshot() {
+                Err("字幕已更改，请重新优化".into())
+            } else {
+                result
+            };
+            match result {
+                Ok(outcome) => {
+                    let (changed_text, _) =
+                        optimize_completion_summary(&before.track, &outcome.cues);
+                    let orig_texts: Vec<String> = before
+                        .track
+                        .iter()
+                        .map(|c| c.text.replace('\u{2028}', " / "))
+                        .collect();
+                    let changed_total = changed_text
+                        .max(outcome.timeline_refined)
+                        .max(outcome.pacing_adjusted);
+                    crate::settings_ext::record_diag(
+                        self,
+                        "optimize",
+                        &format!(
+                            "complete cues={} text_changed={} timeline_refined={} pacing={} translated={} vision={} elapsed_ms={}",
+                            outcome.cues.len(),
+                            changed_text,
+                            outcome.timeline_refined,
+                            outcome.pacing_adjusted,
+                            outcome.translated,
+                            outcome.vision_used,
+                            started.elapsed().as_millis()
+                        ),
+                        None,
+                    );
+                    let after_len = outcome.cues.len();
+                    let before_len = before.track.len();
+                    doc.edit_track(outcome.cues);
+                    doc.recording.update(|r| {
+                        if outcome.used_model_alignment {
+                            r.words.clear();
+                        }
+                        r.export_suffix = Some("_optimized");
+                        if user_edited || outcome.translated {
+                            r.custom_script = true;
+                        }
+                        r.optimize_diff = Some(OptimizeDiff {
+                            changed_cues: changed_text,
+                            timeline_refined: outcome.timeline_refined,
+                            pacing_adjusted: outcome.pacing_adjusted,
+                            translated: outcome.translated,
+                            orig_texts,
+                        });
+                    });
+                    self.optimize_show_diff.set(false);
+                    self.remember("已完成", doc.text.get_untracked());
+
+                    let undo = if cfg!(target_os = "macos") {
+                        "⌘Z"
+                    } else {
+                        "Ctrl+Z"
+                    };
+                    let mut parts = Vec::new();
+                    if changed_text > 0 {
+                        if before_len != after_len {
+                            parts.push(format!("调整文案 {changed_text} 处（{before_len} → {after_len} 条）"));
+                        } else {
+                            parts.push(format!("优化文案 {changed_text} 条"));
+                        }
+                    }
+                    if outcome.timeline_refined > 0 {
+                        parts.push(format!("波形贴合 {} 条时间轴", outcome.timeline_refined));
+                    }
+                    if outcome.pacing_adjusted > 0 {
+                        parts.push(format!("规范 {} 条节奏", outcome.pacing_adjusted));
+                    }
+                    if outcome.translated {
+                        parts.push(format!(
+                            "已译为{}",
+                            crate::engine::optimize_target_lang_label(&plan.target_lang)
+                        ));
+                    }
+                    let note = if parts.is_empty() && changed_total == 0 {
+                        "AI 优化已完成：当前字幕无需调整".to_owned()
+                    } else {
+                        format!("AI 优化已完成：{}，可按 {undo} 撤销", parts.join("、"))
+                    };
+                    self.message.set(note);
+                }
+                Err(e) => {
+                    let status_kind = if cancelled { "已取消" } else { "失败" };
+                    crate::settings_ext::record_diag(
+                        self,
+                        "optimize",
+                        &format!(
+                            "end status={status_kind} elapsed_ms={} err={e}",
+                            started.elapsed().as_millis()
+                        ),
+                        None,
+                    );
+                    self.remember(status_kind, String::new());
+                    self.message.set(e);
+                }
+            }
+        });
     }
     pub fn align(self) {
         if self.busy.get_untracked().is_none()
@@ -5795,7 +6137,14 @@ impl Studio {
             self.status.set("正在对齐文稿…".into());
             self.busy.set(Some((Page::Captions, Activity::Processing)));
         }
-        spawn(async move {
+        let align_started = std::time::Instant::now();
+        crate::settings_ext::record_diag(
+            self,
+            "alignment",
+            &format!("start origin={origin:?} script_chars={}", script.chars().count()),
+            None,
+        );
+        self.spawn_app(async move {
             let source = before.clone();
             let (width, typography) = self.prefs.with_untracked(|p| {
                 (
@@ -5864,6 +6213,23 @@ impl Studio {
             };
             match result {
                 Ok([(exact, exact_meta), (corrected, corrected_meta)]) => {
+                    let (changed_cues, opt_note) = if origin == Alignment::Model {
+                        let (changed, note) = optimize_completion_summary(&before.track, &exact);
+                        (changed, Some(note))
+                    } else {
+                        (0, None)
+                    };
+                    crate::settings_ext::record_diag(
+                        self,
+                        "alignment",
+                        &format!(
+                            "complete origin={origin:?} cues={} changed={changed_cues} elapsed_ms={}",
+                            exact.len(),
+                            align_started.elapsed().as_millis()
+                        ),
+                        None,
+                    );
+                    let final_len = exact.len();
                     doc.edit_track(exact);
                     doc.recording.update(|r| {
                         if from_import {
@@ -5885,10 +6251,25 @@ impl Studio {
                     if origin != Alignment::Manual {
                         self.remember("已完成", doc.text.get_untracked())
                     }
+                    if let Some(note) = opt_note {
+                        self.message.set(note);
+                    } else if origin == Alignment::Manual {
+                        self.message.set(format!("文稿对齐已完成（共 {final_len} 条字幕）"));
+                    }
                 }
                 Err(e) => {
+                    let status_kind = if cancelled { "已取消" } else { "失败" };
+                    crate::settings_ext::record_diag(
+                        self,
+                        "alignment",
+                        &format!(
+                            "end origin={origin:?} status={status_kind} elapsed_ms={} err={e}",
+                            align_started.elapsed().as_millis()
+                        ),
+                        None,
+                    );
                     if origin != Alignment::Manual {
-                        self.remember(if cancelled { "已取消" } else { "失败" }, String::new());
+                        self.remember(status_kind, String::new());
                     }
                     self.message.set(e)
                 }
@@ -5907,13 +6288,21 @@ impl Studio {
             Err(e)=>self.message.set(e),
         }
     }
+    /// 在工作台根作用域下启动异步任务，避免动态按钮重建或弹窗关闭销毁局部 `Owner` 时误取消后台任务。
+    pub(crate) fn spawn_app<T: 'static>(
+        self,
+        future: impl std::future::Future<Output = T> + 'static,
+    ) {
+        let _ = self.owner.run(|| spawn(future));
+    }
+
     pub fn link_media(self) {
         if !self.finish_caption() {
             return;
         }
         let doc = self.imported;
         let before = doc.snapshot();
-        spawn(async move {
+        self.spawn_app(async move {
             let dialog = nsh_core::file_dialog::OpenDialog::files().filter(
                 nsh_core::file_dialog::FileFilter::new(
                     "音视频文件",
@@ -5965,7 +6354,7 @@ impl Studio {
     }
     pub fn import_captions(self) {
         use nsh_core::file_dialog::{FileFilter, OpenDialog};
-        spawn(async move {
+        self.spawn_app(async move {
             let dialog = OpenDialog::files().filter(FileFilter::new("字幕文件", ["srt", "vtt"]));
             let files = match pick_paths(dialog).await {
                 Ok(Some(files)) => files,
@@ -6008,7 +6397,7 @@ impl Studio {
             return;
         }
         let before = self.imported.snapshot();
-        spawn(async move {
+        self.spawn_app(async move {
             let path = file.clone();
             let result = nsh_core::element::blocking(move || {
                 std::fs::read_to_string(path)
@@ -6083,7 +6472,7 @@ impl Studio {
     }
 
     pub fn file(self, page: Page) {
-        spawn(async move {
+        self.spawn_app(async move {
             let dialog = nsh_core::file_dialog::OpenDialog::files().filter(
                 nsh_core::file_dialog::FileFilter::new(
                     "音视频文件",
@@ -6148,7 +6537,7 @@ impl Studio {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        spawn(async move {
+        self.spawn_app(async move {
             match nsh_core::element::blocking(move || std::fs::write(path, data)).await {
                 Ok(Ok(())) => self.message.set(format!("已保存到 {name}")),
                 Ok(Err(e)) => self.message.set(format!("保存失败：{e}")),
@@ -6293,7 +6682,7 @@ impl Studio {
         self.save_text(name, data);
     }
     pub fn save_text(self, name: String, data: String) {
-        spawn(async move {
+        self.spawn_app(async move {
             let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(name);
             match pick_save_path(dialog).await {
                 Ok(Some(path)) => {
@@ -7691,5 +8080,64 @@ mod tests {
             build_optimize_input(&manual_track, "用户手动改写后的台词", &no_words_rec, false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn spawn_app_survives_immediate_disposal_of_nested_dynamic_owner() {
+        static APP_TASK_RAN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        static BARE_TASK_RAN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        APP_TASK_RAN.store(false, Ordering::Release);
+        BARE_TASK_RAN.store(false, Ordering::Release);
+
+        #[component]
+        fn OwnerScopeProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            let (child_owner, _) = nsh_core::element::create_root(|| {
+                s.spawn_app(async move {
+                    APP_TASK_RAN.store(true, Ordering::Release);
+                });
+                spawn(async move {
+                    BARE_TASK_RAN.store(true, Ordering::Release);
+                });
+            });
+            // 模拟点击动态按钮后立即重建并销毁按钮所在的子 Owner。
+            child_owner.dispose();
+            view()
+        }
+
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(640.), px(480.)));
+        core.mount_root(&nsh_core::element::Root::new::<OwnerScopeProbe>(|| ()));
+        core.commit().expect("spawn_app 作用域测试");
+        core.run_component_tasks();
+        assert!(
+            APP_TASK_RAN.load(Ordering::Acquire),
+            "spawn_app 任务不应随动态子 Owner 销毁被取消"
+        );
+        assert!(
+            !BARE_TASK_RAN.load(Ordering::Acquire),
+            "裸 spawn 任务会在子 Owner 销毁时被取消"
+        );
+    }
+
+    #[test]
+    fn optimize_completion_summary_counts_merged_and_unchanged_cues() {
+        let cue = |text: &str| Cue {
+            start: 0,
+            end: 1000,
+            text: text.into(),
+            speaker: None,
+        };
+        let before = vec![cue("Hello"), cue("world"), cue("again")];
+        let same = vec![cue("Hello"), cue("world"), cue("again")];
+        let (changed, note) = optimize_completion_summary(&before, &same);
+        assert_eq!(changed, 0);
+        assert!(note.contains("无需调整"));
+
+        let merged = vec![cue("Hello world"), cue("again")];
+        let (changed, note) = optimize_completion_summary(&before, &merged);
+        assert_eq!(changed, 1);
+        assert!(note.contains("3 → 2 条"));
     }
 }

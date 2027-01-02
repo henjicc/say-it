@@ -347,7 +347,7 @@ pub fn observe_environment(s: Studio) {
             return;
         }
         s.checking.set(true);
-        spawn(async move {
+        s.spawn_app(async move {
             let result = nsh_core::element::blocking(move || {
                 let mic = engine::Device::Input(name).check_input();
                 let models = refresh_models.then(|| {

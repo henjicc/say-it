@@ -475,6 +475,12 @@ impl Session {
             Self::Sentence(session) => session.accept(pcm, stop),
         }
     }
+    pub fn take_extracted_waveform(&mut self) -> Option<(Vec<f32>, u64)> {
+        match self {
+            Self::Cloud(s) => s.take_extracted_waveform(),
+            _ => None,
+        }
+    }
     pub fn finish(self, elapsed: u64) -> Result<Output, String> {
         match self {
             Self::Cloud(s) => s.finish(elapsed),

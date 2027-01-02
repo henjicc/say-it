@@ -176,10 +176,13 @@ impl Field {
         }
     }
     pub fn locked(self, s: Studio) -> bool {
+        self.locked_for(s.interpreting.active.get() || s.interpreting.starting.get())
+    }
+    pub fn locked_for(self, active: bool) -> bool {
         !matches!(
             self,
             Self::Subtitle | Self::Layout | Self::Kind | Self::Time | Self::Text
-        ) && s.busy.get().is_some()
+        ) && active
     }
     pub fn device_label(d: &engine::Device) -> String {
         match d {
@@ -392,7 +395,7 @@ fn settings(s: Studio, pro: bool) -> View {
     let route = computed(move || s.prefs.with(|p| p.interpret.route));
     let voice = move || route.get() != Route::Silent;
     let section = move |title: &str| group(title).pt(px(if pro { 28. } else { 20. })).pb(px(6.));
-    let locked = move || s.busy.get().is_some();
+    let locked = move || s.interpreting.active.get() || s.interpreting.starting.get();
     view()
         .when(!pro, |v| {
             v.child(
@@ -708,7 +711,7 @@ fn export(s: Studio) {
     let options = s.interpreting.export.get_untracked();
     let ext = record.files(options.kind)[0];
     s.modal.set(None);
-    spawn(async move {
+    s.spawn_app(async move {
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M");
         let dialog = nsh_core::file_dialog::SaveDialog::new()
             .file_name(format!("live-interpret-{stamp}.{ext}"));

@@ -8,6 +8,11 @@ mod comparison;
 pub(crate) mod interpreting;
 mod optimize;
 pub use comparison::{CompareStatus, Compared};
+pub(crate) use optimize::{resolve_optimize_budget, run_subtitle_optimize_pipeline};
+pub use optimize::{
+    BilingualLayout, OPTIMIZE_TARGET_LANGS, SubtitleOptimizeInput, SubtitleOptimizeOutcome,
+    SubtitleOptimizePlan, optimize_target_lang_label,
+};
 pub(crate) mod lab;
 mod meeting;
 pub(crate) mod mic;
@@ -228,10 +233,13 @@ pub(crate) fn import_sound(file: &Path) -> Result<Vec<u8>, String> {
     Ok(buf.into_inner())
 }
 
+/// 5ms（200Hz）高细节波形采样率，放大时间轴后仍能清晰分辨辅音起音、音节起伏与气口停顿。
+pub(crate) const WAVEFORM_HZ: usize = 200;
+
 pub fn waveform(path: &Path) -> Result<(Vec<f32>, u64), String> {
     let mut count = 0usize;
     let mut peaks = Vec::new();
-    let bucket = TARGET_SAMPLE_RATE as usize / 10;
+    let bucket = (TARGET_SAMPLE_RATE as usize / WAVEFORM_HZ).max(1);
     decode_audio_to_pcm_chunks(
         path,
         || Ok(()),
@@ -2385,7 +2393,9 @@ impl Job {
             let raw_copy = cached.finals.clone();
             let mut peaks = cached.peaks;
             let mut duration_ms = cached.duration_ms;
-            if peaks.is_empty()
+            let low_res_cache = duration_ms > 0
+                && (peaks.len() as u64).saturating_mul(1000) / duration_ms < 120;
+            if (peaks.is_empty() || low_res_cache)
                 && let Source::File(path, _) = &self.source
                 && let Ok((decoded_peaks, decoded_ms)) = waveform(path)
             {
@@ -2627,7 +2637,7 @@ impl Job {
                 let _ = self.send(Event::DictationAudio(std::mem::take(history_pcm)));
             }
         };
-        let session = match session_res {
+        let mut session = match session_res {
             Ok(session) => session,
             Err(err) => {
                 emit_cancel_audio(&mut history_pcm);
@@ -2658,6 +2668,7 @@ impl Job {
             self.send(Event::Processing(Stage::Recognize))?;
         }
         let final_elapsed = samples * 1000 / TARGET_SAMPLE_RATE as u64;
+        let extracted_waveform = session.take_extracted_waveform();
         let finish_res = {
             let gpu_active = is_local_gpu_asr && last_local_asr_stat().is_none_or(|s| s.on_gpu);
             let _asr_turn = gpu_active.then(sayit_sdk_host::local_llm::asr_gpu_turn);
@@ -2694,7 +2705,22 @@ impl Job {
             && collect_raw_finals
             && !raw_finals_for_cache.is_empty()
         {
-            let (peaks, duration_ms) = waveform(path).unwrap_or_default();
+            let (peaks, duration_ms) = if let Some(cached) = extracted_waveform {
+                cached
+            } else {
+                let wf_started = Instant::now();
+                let res = waveform(path).unwrap_or_default();
+                crate::settings_ext::record_bg_diag(
+                    "file_asr",
+                    &format!(
+                        "waveform duration_ms={} peaks={} elapsed_ms={}",
+                        res.1,
+                        res.0.len(),
+                        wf_started.elapsed().as_millis()
+                    ),
+                );
+                res
+            };
             if !peaks.is_empty() {
                 let _ = self.send(Event::FileWaveform(peaks.clone(), duration_ms));
             }
@@ -2927,11 +2953,12 @@ impl Job {
         match &self.source {
             Source::File(path, _) => {
                 let mut session = open()?;
-                self.send(Event::Status("正在转写"))?;
                 if raw_feed_only {
-                    // 云端文件识别直传原始音频文件，不经 Symphonia 转码膨胀为未压缩 WAV。
+                    self.send(Event::Status("正在上传并识别…"))?;
+                    // 云端文件识别直传音频（视频已在 open 阶段抽离为轻量纯音频），不经 Symphonia 转码膨胀为未压缩 WAV。
                     return Ok(session);
                 }
+                self.send(Event::Status("正在转写"))?;
                 decode_audio_to_pcm_chunks(
                     path,
                     || {
@@ -6049,7 +6076,8 @@ mod tests {
         };
         let (peaks, duration) = waveform(&path).unwrap();
         assert_eq!(duration, 1000);
-        assert_eq!(peaks, vec![0.; 10]);
+        assert_eq!(peaks.len(), WAVEFORM_HZ);
+        assert!(peaks.iter().all(|&v| v == 0.));
         let result = job.run();
         std::fs::remove_file(path).unwrap();
         assert_eq!(result.unwrap_err(), "没有识别到语音");

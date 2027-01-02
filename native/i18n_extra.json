@@ -3,6 +3,14 @@
     "更多",
     "More"
   ],
+  "正在提取音频…": [
+    "正在擷取音訊…",
+    "Extracting audio…"
+  ],
+  "正在上传并识别…": [
+    "正在上傳並辨識…",
+    "Uploading & transcribing…"
+  ],
   "说吧输入法": [
     "說吧輸入法",
     "SayIt Input Method"
@@ -6294,5 +6302,33 @@
   "鼠标手势需要输入监控权限": [
     "滑鼠手勢需要輸入監控權限",
     "Mouse gestures require Input Monitoring permission"
+  ],
+  "主窗口原生渲染，常驻待机内存大幅下降": [
+    "主視窗原生算繪，常駐待機記憶體大幅下降",
+    "Native UI rendering with much lower idle memory usage"
+  ],
+  "原位承接全部配置与插件，支持随时无损回退旧版": [
+    "原位承接全部設定與外掛，支援隨時無損回退舊版",
+    "Keeps all settings and plugins in place with lossless rollback"
+  ],
+  "使用中如遇问题或有改进建议，欢迎随时进群反馈": [
+    "使用中如遇問題或有改進建議，歡迎隨時進群回饋",
+    "Join our community group anytime for feedback or support"
+  ],
+  "加入 QQ 交流群": [
+    "加入 QQ 交流群",
+    "Join QQ Group"
+  ],
+  "问题反馈、功能建议与版本尝鲜": [
+    "問題回饋、功能建議與版本嘗鮮",
+    "Feedback, feature ideas & previews"
+  ],
+  "点击直接加群": [
+    "點擊直接加群",
+    "Open Invite Link"
+  ],
+  "扫码或点击打开 QQ 加群链接": [
+    "掃碼或點擊開啟 QQ 加群連結",
+    "Scan QR code or click to open QQ group invite"
   ]
 }

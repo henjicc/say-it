@@ -78,6 +78,58 @@ static PRICING: LazyLock<PricingCatalog> = LazyLock::new(|| {
         .expect("SDK 参考定价无效")
 });
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LlmModelLimits {
+    pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+}
+
+static LLM_LIMITS: LazyLock<HashMap<String, LlmModelLimits>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/llm-limits.json")))
+        .expect("SDK 模型上下文目录无效")
+});
+
+/// 与 `@henjicc/ai-sdk/llm` 的 `normalizeCatalogModelId` 对齐：去掉厂商前缀、`:tier`、`-latest` 与日期快照后缀。
+pub(crate) fn normalize_llm_catalog_id(model_id: &str) -> String {
+    let trimmed = model_id.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_vendor = trimmed
+        .rsplit_once('/')
+        .map_or(trimmed.as_str(), |(_, tail)| tail);
+    let without_tier = without_vendor.split(':').next().unwrap_or(without_vendor);
+    let without_latest = without_tier.strip_suffix("-latest").unwrap_or(without_tier);
+    if let Some((stem, suffix)) = without_latest.rsplit_once('-') {
+        let is_ymd = suffix.len() == 6 || suffix.len() == 8;
+        if is_ymd && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return stem.to_owned();
+        }
+        // 处理 -YYYY-MM-DD（分三段拆）
+        let parts: Vec<&str> = without_latest.rsplitn(4, '-').collect();
+        if parts.len() == 4
+            && parts[0].len() == 2
+            && parts[1].len() == 2
+            && parts[2].len() == 4
+            && parts[0..3]
+                .iter()
+                .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return parts[3].to_owned();
+        }
+    }
+    without_latest.to_owned()
+}
+
+pub(crate) fn llm_model_limits(model_id: &str) -> Option<LlmModelLimits> {
+    let key = normalize_llm_catalog_id(model_id);
+    if key.is_empty() {
+        return None;
+    }
+    LLM_LIMITS.get(&key).copied()
+}
+
 pub(crate) fn recommended_llm_models(adapter: &str) -> &'static [RecommendedLlm] {
     RECOMMENDED
         .get(adapter)
@@ -1008,7 +1060,7 @@ fn llm_group(
         let acc_check = acc.clone();
         let ws_check = ws.clone();
         let adapter_check = adapter_now.clone();
-        spawn(async move {
+        s.spawn_app(async move {
             let res = nsh_core::element::blocking(move || {
                 let fp_before = services::credential_fingerprint(dir.clone(), &acc)?;
                 let fetched = crate::engine::local_runtime()?.block_on(
@@ -1988,7 +2040,7 @@ pub(crate) fn start_probe_acp(s: Studio, provider_id: String) {
         args: cp.args.clone(),
         acp_snapshot: None,
     };
-    spawn(async move {
+    s.spawn_app(async move {
         let res = nsh_core::element::blocking(move || {
             cloud::acp_request(cloud::wire::AcpRequest::Probe(wire))
         })
@@ -2179,7 +2231,7 @@ fn acp_connection_group(s: Studio, cp_id: String, simple: bool) -> View {
                                                     args: cp_for_login.args.clone(),
                                                     acp_snapshot: None,
                                                 };
-                                                spawn(async move {
+                                                s.spawn_app(async move {
                                                     let res = nsh_core::element::blocking(move || {
                                                         cloud::acp_request(
                                                             cloud::wire::AcpRequest::LaunchLogin(

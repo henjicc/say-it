@@ -529,17 +529,15 @@ impl Panel {
             })
         };
         let message = if self.source.get() == 1 && s.tools.latest.with(String::is_empty) {
-            "请在开发者模式下先完成一次语音输入。"
-        } else if selected > 0 && self.source.get() == 1 {
-            "将向所选服务发送最近一次听写原文，按量计费的模型会产生费用。"
+            Some("请在开发者模式下先完成一次语音输入。")
         } else if self.compare {
-            "云端按量计费的模型会产生费用，本地模型的加载时间不计入。"
+            Some("本地模型的加载时间不计入对比耗时。")
         } else {
-            "按量计费的模型会产生费用。"
+            None
         };
         view()
             .child(row(&title, button))
-            .child(line(message, 12., theme().muted))
+            .when_some(message, |v, msg| v.child(line(msg, 12., theme().muted)))
     }
     pub fn view(self, s: Studio) -> View {
         let busy = move || s.busy.get().is_some() || s.tools.active.get().is_some();

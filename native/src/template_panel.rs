@@ -114,9 +114,8 @@ impl Trial {
                     .mt(px(12.))
                     .flex_row()
                     .flex_wrap()
-                    .justify_between()
+                    .justify_end()
                     .items_center()
-                    .child(line("试运行可能产生服务费用。", 12., t.subtle))
                     .child(dynamic(move || {
                         if s.trial.get() == Some(tab) {
                             stop_button("取消处理", 28., move || s.stop())

@@ -1081,22 +1081,38 @@ fn dual_column_model_select(
                                                         ..Default::default()
                                                     })
                                                     .tooltip(tip(&item_label))
-                                                    .h(px(34.))
+                                                    .h(px(36.))
                                                     .w_full()
                                                     .px(px(12.))
-                                                    .rounded(px(6.))
-                                                    .justify_between()
+                                                    .rounded(px(7.))
+                                                    .justify_start()
                                                     .gap(px(8.))
-                                                    .when(active, |v| v.bg(rgb(accent())))
+                                                    .when(active, |v| {
+                                                        v.bg(t.subpanel_bg())
+                                                            .hover(move |v| v.bg(t.subpanel_bg()))
+                                                    })
                                                     .when(!active, |v| {
                                                         v.hover(move |v| v.bg(t.hover_bg()))
                                                     })
                                                     .child(
+                                                        view()
+                                                            .flex_none()
+                                                            .w(px(14.))
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .when(active, |c| {
+                                                                c.child(glyph(CHECK, t.accent, 14.))
+                                                            }),
+                                                    )
+                                                    .child(
                                                         line(
                                                             item_label,
                                                             13.,
-                                                            if active { on_accent() } else { t.fg },
+                                                            if active { t.fg } else { t.muted },
                                                         )
+                                                        .when(active, |l| {
+                                                            l.font_weight(FontWeight::MEDIUM)
+                                                        })
                                                         .min_w(px(0.))
                                                         .flex_1()
                                                         .truncate(),
@@ -1106,23 +1122,18 @@ fn dual_column_model_select(
                                                             text(crate::i18n::t(&p).into_owned())
                                                                 .font_family(MONO_FONT)
                                                                 .text_size(px(11.5))
-                                                                .text_color(rgb(if active {
-                                                                    on_accent()
-                                                                } else {
-                                                                    t.subtle
-                                                                })),
+                                                                .text_color(rgb(t.subtle)),
                                                         )
                                                     })
                                                     .when_some(item_asr_mode, |v, m| {
                                                         v.child(
                                                             view()
                                                                 .rounded(px(4.))
-                                                                .border_1()
-                                                                .border_color(rgb(if active {
-                                                                    on_accent()
+                                                                .bg(if active {
+                                                                    t.surface_bg()
                                                                 } else {
-                                                                    t.line
-                                                                }))
+                                                                    t.subpanel_bg()
+                                                                })
                                                                 .px(px(6.))
                                                                 .py(px(2.))
                                                                 .child(line(
@@ -1132,11 +1143,7 @@ fn dual_column_model_select(
                                                                         "实时"
                                                                     },
                                                                     11.,
-                                                                    if active {
-                                                                        on_accent()
-                                                                    } else {
-                                                                        t.subtle
-                                                                    },
+                                                                    t.subtle,
                                                                 )),
                                                         )
                                                     })
@@ -1144,23 +1151,14 @@ fn dual_column_model_select(
                                                         v.child(
                                                             view()
                                                                 .rounded(px(4.))
-                                                                .border_1()
-                                                                .border_color(rgb(if active {
-                                                                    on_accent()
+                                                                .bg(if active {
+                                                                    t.surface_bg()
                                                                 } else {
-                                                                    t.line
-                                                                }))
+                                                                    t.subpanel_bg()
+                                                                })
                                                                 .px(px(6.))
                                                                 .py(px(2.))
-                                                                .child(line(
-                                                                    "ACP",
-                                                                    10.,
-                                                                    if active {
-                                                                        on_accent()
-                                                                    } else {
-                                                                        t.subtle
-                                                                    },
-                                                                )),
+                                                                .child(line("ACP", 10., t.subtle)),
                                                         )
                                                     })
                                                     .into_element(),

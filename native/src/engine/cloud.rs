@@ -2191,8 +2191,41 @@ fn transcribe_file_in_process(
     if cancel.load(Ordering::Acquire) {
         return Err("已取消识别".into());
     }
+    let started = Instant::now();
+    let provider_id = req.provider.clone();
+    let model_id = req.model.clone();
+    let (input_ext, input_kb) = req
+        .audio
+        .as_deref()
+        .map(|p| {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let kb = std::fs::metadata(p).map(|m| m.len() / 1024).unwrap_or(0);
+            (ext, kb)
+        })
+        .unwrap_or_default();
     let speech = request_to_speech(req);
-    let segments = with_host_cancel_flag(cancel, |flag| host::transcribe_file(speech, flag))?;
+    let res = with_host_cancel_flag(cancel, |flag| host::transcribe_file(speech, flag));
+    let elapsed_ms = started.elapsed().as_millis();
+    match &res {
+        Ok(segments) => crate::settings_ext::record_bg_diag(
+            "file_asr",
+            &format!(
+                "cloud_transcribe ok provider={provider_id} model={model_id} ext={input_ext} size_kb={input_kb} segments={} elapsed_ms={elapsed_ms}",
+                segments.len()
+            ),
+        ),
+        Err(err) => crate::settings_ext::record_bg_diag(
+            "file_asr",
+            &format!(
+                "cloud_transcribe err provider={provider_id} model={model_id} ext={input_ext} size_kb={input_kb} elapsed_ms={elapsed_ms} err={err}"
+            ),
+        ),
+    }
+    let segments = res?;
     if cancel.load(Ordering::Acquire) {
         return Err("已取消识别".into());
     }
@@ -2241,7 +2274,308 @@ enum Input {
         hound::WavWriter<BufWriter<std::fs::File>>,
         Request,
     ),
-    DirectFile(Request),
+    DirectFile {
+        req: Request,
+        extracted: Option<TemporaryFile>,
+        waveform: Option<(Vec<f32>, u64)>,
+    },
+}
+
+const VIDEO_MEDIA_EXTENSIONS: [&str; 11] = [
+    "avi", "flv", "m4v", "mkv", "mov", "mp4", "mpeg", "ts", "webm", "wmv", "3gp",
+];
+
+pub(crate) fn is_video_media_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            VIDEO_MEDIA_EXTENSIONS
+                .iter()
+                .any(|video| video.eq_ignore_ascii_case(ext))
+        })
+}
+
+fn prefers_ogg_extraction(choice: &Choice) -> bool {
+    if choice.extension.is_some() || choice.config_provider.is_some() {
+        return false;
+    }
+    matches!(
+        choice.provider.as_str(),
+        "bailian" | "llm-groq" | "llm-gemini" | "llm-minimax" | "volcengine" | "siliconflow"
+    ) && !matches!(
+        choice.model.as_str(),
+        "qwen3-asr-flash" | "qwen3-asr-flash-2026-02-10"
+    )
+}
+
+fn ogg_crc(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &byte in data {
+        crc ^= (byte as u32) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+struct OggOpusWriter<W: std::io::Write> {
+    writer: W,
+    encoder: audiopus::coder::Encoder,
+    serial: u32,
+    page_seq: u32,
+    pre_skip: u16,
+    lookahead_16k: usize,
+    pcm_buf: Vec<i16>,
+    encoded_frames: u64,
+    page_segments: Vec<u8>,
+    page_payload: Vec<u8>,
+    page_packets: usize,
+    packet_scratch: Vec<u8>,
+}
+
+const OPUS_FRAME_SAMPLES_16K: usize = 320;
+const OPUS_FRAME_GRANULE_48K: u64 = 960;
+
+impl<W: std::io::Write> OggOpusWriter<W> {
+    const MAX_PACKETS_PER_PAGE: usize = 50;
+
+    fn new(writer: W) -> Result<Self, String> {
+        let mut encoder = audiopus::coder::Encoder::new(
+            audiopus::SampleRate::Hz16000,
+            audiopus::Channels::Mono,
+            audiopus::Application::Audio,
+        )
+        .map_err(|e| format!("初始化 Opus 编码器失败：{e}"))?;
+        let _ = encoder.set_bitrate(audiopus::Bitrate::BitsPerSecond(32_000));
+        let lookahead_16k = encoder.lookahead().unwrap_or(104) as usize;
+        let pre_skip = (lookahead_16k.saturating_mul(3)).min(u16::MAX as usize) as u16;
+        let mut this = Self {
+            writer,
+            encoder,
+            serial: 0x5341_5949,
+            page_seq: 0,
+            pre_skip,
+            lookahead_16k,
+            pcm_buf: Vec::with_capacity(OPUS_FRAME_SAMPLES_16K * 2),
+            encoded_frames: 0,
+            page_segments: Vec::with_capacity(64),
+            page_payload: Vec::with_capacity(8192),
+            page_packets: 0,
+            packet_scratch: vec![0u8; 4000],
+        };
+        let mut head = [0u8; 19];
+        head[..8].copy_from_slice(b"OpusHead");
+        head[8] = 1;
+        head[9] = 1;
+        head[10..12].copy_from_slice(&pre_skip.to_le_bytes());
+        head[12..16].copy_from_slice(&16_000u32.to_le_bytes());
+        this.write_single_packet_page(&head, 0x02, 0)?;
+
+        let mut tags = Vec::with_capacity(21);
+        tags.extend_from_slice(b"OpusTags");
+        tags.extend_from_slice(&5u32.to_le_bytes());
+        tags.extend_from_slice(b"sayit");
+        tags.extend_from_slice(&0u32.to_le_bytes());
+        this.write_single_packet_page(&tags, 0x00, 0)?;
+        Ok(this)
+    }
+
+    fn write_page(
+        &mut self,
+        header_type: u8,
+        granule: u64,
+        segments: &[u8],
+        payload: &[u8],
+    ) -> Result<(), String> {
+        let mut page = Vec::with_capacity(27 + segments.len() + payload.len());
+        page.extend_from_slice(b"OggS");
+        page.push(0);
+        page.push(header_type);
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&self.serial.to_le_bytes());
+        page.extend_from_slice(&self.page_seq.to_le_bytes());
+        page.extend_from_slice(&[0u8; 4]);
+        page.push(segments.len() as u8);
+        page.extend_from_slice(segments);
+        page.extend_from_slice(payload);
+        let crc = ogg_crc(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        self.page_seq = self.page_seq.wrapping_add(1);
+        self.writer
+            .write_all(&page)
+            .map_err(|e| format!("写入音频页失败：{e}"))
+    }
+
+    fn write_single_packet_page(
+        &mut self,
+        packet: &[u8],
+        header_type: u8,
+        granule: u64,
+    ) -> Result<(), String> {
+        let mut segs = Vec::with_capacity(packet.len() / 255 + 1);
+        let mut rem = packet.len();
+        while rem >= 255 {
+            segs.push(255);
+            rem -= 255;
+        }
+        segs.push(rem as u8);
+        self.write_page(header_type, granule, &segs, packet)
+    }
+
+    fn flush_audio_page(&mut self, eos: bool, granule: u64) -> Result<(), String> {
+        if self.page_packets == 0 {
+            return Ok(());
+        }
+        let segs = std::mem::take(&mut self.page_segments);
+        let payload = std::mem::take(&mut self.page_payload);
+        self.page_packets = 0;
+        self.write_page(if eos { 0x04 } else { 0x00 }, granule, &segs, &payload)
+    }
+
+    fn encode_frame(&mut self, frame: &[i16; OPUS_FRAME_SAMPLES_16K]) -> Result<(), String> {
+        let len = self
+            .encoder
+            .encode(frame, &mut self.packet_scratch)
+            .map_err(|e| format!("Opus 编码失败：{e}"))?;
+        let need_segs = len / 255 + 1;
+        if self.page_packets >= Self::MAX_PACKETS_PER_PAGE
+            || self.page_segments.len() + need_segs > 255
+        {
+            let granule = self.encoded_frames * OPUS_FRAME_GRANULE_48K;
+            self.flush_audio_page(false, granule)?;
+        }
+        let mut rem = len;
+        while rem >= 255 {
+            self.page_segments.push(255);
+            rem -= 255;
+        }
+        self.page_segments.push(rem as u8);
+        self.page_payload.extend_from_slice(&self.packet_scratch[..len]);
+        self.page_packets += 1;
+        self.encoded_frames += 1;
+        Ok(())
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> Result<(), String> {
+        for &s in samples {
+            self.pcm_buf.push(sample(s));
+            if self.pcm_buf.len() == OPUS_FRAME_SAMPLES_16K {
+                let mut frame = [0i16; OPUS_FRAME_SAMPLES_16K];
+                frame.copy_from_slice(&self.pcm_buf);
+                self.pcm_buf.clear();
+                self.encode_frame(&frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, total_16k_samples: u64) -> Result<(), String> {
+        // 追加 lookahead 静音样本以冲刷编码器尾部，并在 EOS 页写入精确 48kHz 结束位置保持时间戳不漂移。
+        for _ in 0..self.lookahead_16k {
+            self.pcm_buf.push(0);
+            if self.pcm_buf.len() == OPUS_FRAME_SAMPLES_16K {
+                let mut frame = [0i16; OPUS_FRAME_SAMPLES_16K];
+                frame.copy_from_slice(&self.pcm_buf);
+                self.pcm_buf.clear();
+                self.encode_frame(&frame)?;
+            }
+        }
+        if !self.pcm_buf.is_empty() {
+            let mut frame = [0i16; OPUS_FRAME_SAMPLES_16K];
+            frame[..self.pcm_buf.len()].copy_from_slice(&self.pcm_buf);
+            self.pcm_buf.clear();
+            self.encode_frame(&frame)?;
+        }
+        let exact_granule = u64::from(self.pre_skip) + total_16k_samples.saturating_mul(3);
+        self.flush_audio_page(true, exact_granule)?;
+        self.writer
+            .flush()
+            .map_err(|e| format!("刷新音频文件失败：{e}"))
+    }
+}
+
+fn extract_video_audio_for_upload(
+    path: &std::path::Path,
+    use_ogg: bool,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Result<(TemporaryFile, (Vec<f32>, u64)), String> {
+    let ext = if use_ogg { "ogg" } else { "wav" };
+    let tmp = TemporaryFile::create_readable_with_ext(ext)
+        .map_err(|e| format!("创建临时音频文件失败：{e}"))?;
+    let writer = BufWriter::new(
+        tmp.writer()
+            .try_clone()
+            .map_err(|e| format!("打开临时音频句柄失败：{e}"))?,
+    );
+    enum AudioSink {
+        Ogg(OggOpusWriter<BufWriter<std::fs::File>>),
+        Wav(hound::WavWriter<BufWriter<std::fs::File>>),
+    }
+    let mut sink = if use_ogg {
+        AudioSink::Ogg(OggOpusWriter::new(writer)?)
+    } else {
+        AudioSink::Wav(
+            hound::WavWriter::new(
+                writer,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: TARGET_SAMPLE_RATE,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .map_err(|e| format!("初始化 WAV 写入器失败：{e}"))?,
+        )
+    };
+    // 5ms（200Hz）高细节包络采样，与 engine::waveform 保持一致。
+    let bucket = (TARGET_SAMPLE_RATE as usize / crate::engine::WAVEFORM_HZ).max(1);
+    let mut count = 0usize;
+    let mut peaks = Vec::new();
+    crate::engine::decode_audio_to_pcm_chunks(
+        path,
+        || {
+            if cancel.load(Ordering::Acquire) {
+                Err("已取消识别".into())
+            } else {
+                Ok(())
+            }
+        },
+        |pcm| {
+            for &v in pcm {
+                if count % bucket == 0 {
+                    peaks.push(0f32);
+                }
+                peaks[count / bucket] = peaks[count / bucket].max(v.abs());
+                count += 1;
+            }
+            match &mut sink {
+                AudioSink::Ogg(enc) => enc.write_samples(pcm),
+                AudioSink::Wav(wav) => {
+                    for &v in pcm {
+                        wav.write_sample(sample(v))
+                            .map_err(|e| format!("写入 WAV 样本失败：{e}"))?;
+                    }
+                    Ok(())
+                }
+            }
+        },
+    )?;
+    if count == 0 {
+        return Err("文件中未检测到可识别的音轨".into());
+    }
+    match sink {
+        AudioSink::Ogg(enc) => enc.finish(count as u64)?,
+        AudioSink::Wav(wav) => wav
+            .finalize()
+            .map_err(|e| format!("完成 WAV 文件写入失败：{e}"))?,
+    }
+    let duration_ms = count as u64 * 1000 / u64::from(TARGET_SAMPLE_RATE);
+    Ok((tmp, (peaks, duration_ms)))
 }
 const MAX_PREROLL_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 300 / 1000;
 const MAX_RECONNECT_ATTEMPTS: u32 = 6;
@@ -2500,8 +2834,81 @@ impl Session {
             .flatten();
         let input = if m.category == "file" {
             if let crate::engine::Source::File(path, _) = &job.source {
-                req.audio = Some(path.clone());
-                Input::DirectFile(req)
+                if is_video_media_extension(path) {
+                    let _ = job.send(Event::Status("正在提取音频…"));
+                    let extract_started = Instant::now();
+                    let use_ogg = prefers_ogg_extraction(m);
+                    let orig_bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+                    match extract_video_audio_for_upload(path, use_ogg, &cancel) {
+                        Ok((tmp, wf)) => {
+                            let audio_bytes = std::fs::metadata(tmp.readable_path())
+                                .map(|meta| meta.len())
+                                .unwrap_or(0);
+                            let fmt = if use_ogg { "ogg" } else { "wav" };
+                            let orig_allowed =
+                                file_recognition_issue_raw(path, Some(&m.model)).is_none();
+                            if audio_bytes > 0 && (audio_bytes < orig_bytes || !orig_allowed) {
+                                crate::settings_ext::record_bg_diag(
+                                    "file_asr",
+                                    &format!(
+                                        "extract_audio ok fmt={fmt} orig_kb={} audio_kb={} duration_ms={} elapsed_ms={}",
+                                        orig_bytes / 1024,
+                                        audio_bytes / 1024,
+                                        wf.1,
+                                        extract_started.elapsed().as_millis()
+                                    ),
+                                );
+                                req.audio = Some(tmp.readable_path().to_path_buf());
+                                Input::DirectFile {
+                                    req,
+                                    extracted: Some(tmp),
+                                    waveform: Some(wf),
+                                }
+                            } else {
+                                crate::settings_ext::record_bg_diag(
+                                    "file_asr",
+                                    &format!(
+                                        "extract_audio skipped_larger fmt={fmt} orig_kb={} audio_kb={} elapsed_ms={}",
+                                        orig_bytes / 1024,
+                                        audio_bytes / 1024,
+                                        extract_started.elapsed().as_millis()
+                                    ),
+                                );
+                                req.audio = Some(path.clone());
+                                Input::DirectFile {
+                                    req,
+                                    extracted: None,
+                                    waveform: Some(wf),
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if cancel.load(Ordering::Acquire) {
+                                return Err("已取消识别".into());
+                            }
+                            crate::settings_ext::record_bg_diag(
+                                "file_asr",
+                                &format!(
+                                    "extract_audio fallback elapsed_ms={} err={err}",
+                                    extract_started.elapsed().as_millis()
+                                ),
+                            );
+                            req.audio = Some(path.clone());
+                            Input::DirectFile {
+                                req,
+                                extracted: None,
+                                waveform: None,
+                            }
+                        }
+                    }
+                } else {
+                    req.audio = Some(path.clone());
+                    Input::DirectFile {
+                        req,
+                        extracted: None,
+                        waveform: None,
+                    }
+                }
             } else {
                 let file = TemporaryFile::create_readable().map_err(|e| e.to_string())?;
                 req.audio = Some(file.readable_path().into());
@@ -2734,7 +3141,7 @@ impl Session {
             return Err("已取消识别".into());
         }
         match &mut self.input {
-            Input::DirectFile(_) => {}
+            Input::DirectFile { .. } => {}
             Input::Wave(_, writer, _) => {
                 for &s in pcm {
                     writer.write_sample(sample(s)).map_err(|e| e.to_string())?
@@ -2972,19 +3379,26 @@ impl Session {
         }
         Ok(out)
     }
+    pub(super) fn take_extracted_waveform(&mut self) -> Option<(Vec<f32>, u64)> {
+        match &mut self.input {
+            Input::DirectFile { waveform, .. } => waveform.take(),
+            _ => None,
+        }
+    }
     pub(super) fn finish(mut self, elapsed: u64) -> Result<Output, String> {
         if self.cancel.load(Ordering::Acquire) {
             return Err("已取消识别".into());
         }
-        if elapsed == 0 && !matches!(self.input, Input::DirectFile(_)) {
+        if elapsed == 0 && !matches!(self.input, Input::DirectFile { .. }) {
             if matches!(self.input, Input::Live { is_captions: true, .. }) {
                 return Ok(Output::default());
             }
             return Err("没有可识别的音频".into());
         }
         match self.input {
-            Input::DirectFile(req) => {
+            Input::DirectFile { req, extracted, .. } => {
                 let segments = transcribe_file_in_process(req, &self.cancel)?;
+                drop(extracted);
                 let mut out = Output::default();
                 consume(&mut out, &mut self.start, elapsed, Reply::Transcript(segments))?;
                 out.partial = None;
@@ -3347,7 +3761,7 @@ pub(crate) fn is_supported_media_extension(path: &std::path::Path) -> bool {
         })
 }
 
-pub(crate) fn file_recognition_issue(
+fn file_recognition_issue_raw(
     path: &std::path::Path,
     model_id: Option<&str>,
 ) -> Option<String> {
@@ -3391,6 +3805,21 @@ pub(crate) fn file_recognition_issue(
         return Some(format!("当前模型仅支持 {exts} 格式"));
     }
     None
+}
+
+pub(crate) fn file_recognition_issue(
+    path: &std::path::Path,
+    model_id: Option<&str>,
+) -> Option<String> {
+    let size = std::fs::metadata(path).ok().map(|m| m.len()).unwrap_or(0);
+    if size > MAX_MEDIA_FILE_BYTES {
+        return Some("音频文件体积不能超过 2 GB".into());
+    }
+    if is_video_media_extension(path) {
+        // 视频文件会在上传云端前自动抽离为轻量纯音频，不在选文件阶段按原始视频容器格式或体积误拦。
+        return None;
+    }
+    file_recognition_issue_raw(path, model_id)
 }
 
 pub(super) enum Translator<'a> {
@@ -4293,5 +4722,111 @@ mod tests {
         Session::promote_pending_partial(&mut last_partial, &mut out2, &mut start, 1700);
         assert_eq!(out2.finals.len(), 1);
         assert_eq!(out2.finals[0].0.text, "完整句子。");
+    }
+
+    #[test]
+    fn video_media_extension_and_ogg_preference_match_provider_limits() {
+        assert!(is_video_media_extension(std::path::Path::new("demo.mp4")));
+        assert!(is_video_media_extension(std::path::Path::new("clip.MOV")));
+        assert!(is_video_media_extension(std::path::Path::new("clip.mkv")));
+        assert!(!is_video_media_extension(std::path::Path::new("voice.mp3")));
+        assert!(!is_video_media_extension(std::path::Path::new("voice.m4a")));
+        assert!(!is_video_media_extension(std::path::Path::new("voice.wav")));
+
+        let bailian = Choice::builtin(
+            "qwen-audio-3.1-asr-flash-filetrans",
+            "Qwen-Audio-3.1-ASR-Flash-Filetrans",
+            "bailian",
+            "file",
+            true,
+        );
+        assert!(prefers_ogg_extraction(&bailian));
+
+        let mimo = Choice::builtin("mimo-v2.5-asr", "MiMo-V2.5-ASR", "llm-mimo", "file", false);
+        assert!(!prefers_ogg_extraction(&mimo));
+
+        let qwen_sync = Choice::builtin(
+            "qwen3-asr-flash-2026-02-10",
+            "Qwen3-ASR-Flash",
+            "bailian",
+            "file",
+            false,
+        );
+        assert!(!prefers_ogg_extraction(&qwen_sync));
+
+        // 视频文件会在上传前自动抽音，不应因原始视频后缀被纯音频模型误拦。
+        let video_path = std::env::temp_dir().join(format!(
+            "sayit-video-limit-{}.mp4",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&video_path, vec![0u8; 64]).unwrap();
+        assert_eq!(
+            file_recognition_issue(&video_path, Some("mimo-v2.5-asr")),
+            None
+        );
+        let _ = std::fs::remove_file(&video_path);
+    }
+
+    #[test]
+    fn ogg_opus_extraction_round_trips_through_symphonia_with_exact_duration() {
+        let wav_path = std::env::temp_dir().join(format!(
+            "sayit-ogg-roundtrip-{}.wav",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let mut w = hound::WavWriter::create(
+                &wav_path,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: TARGET_SAMPLE_RATE,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            let total = TARGET_SAMPLE_RATE as usize * 3 / 2; // 1.5s
+            for i in 0..total {
+                let t = i as f32 / TARGET_SAMPLE_RATE as f32;
+                let v = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5;
+                w.write_sample((v * i16::MAX as f32) as i16).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let wav_len = std::fs::metadata(&wav_path).unwrap().len();
+        let cancel = crate::cancellation::CancellationFlag::new(false);
+        let (tmp_ogg, (peaks, duration_ms)) =
+            extract_video_audio_for_upload(&wav_path, true, &cancel).unwrap();
+        let ogg_len = std::fs::metadata(tmp_ogg.readable_path()).unwrap().len();
+
+        // 1.5s 16kHz mono WAV ~48 KB -> 32kbps Ogg/Opus ~6 KB
+        assert!(
+            ogg_len > 500 && ogg_len * 4 < wav_len,
+            "ogg={ogg_len} wav={wav_len}"
+        );
+        assert!((duration_ms as i64 - 1500).abs() <= 20);
+        assert!(!peaks.is_empty());
+
+        // 用 Symphonia + Opus 解码器完整回读验证封装规范性与时长精度
+        let mut decoded_samples = 0u64;
+        let mut max_amp = 0f32;
+        crate::engine::decode_audio_to_pcm_chunks(
+            tmp_ogg.readable_path(),
+            || Ok(()),
+            |pcm| {
+                decoded_samples += pcm.len() as u64;
+                for &s in pcm {
+                    max_amp = max_amp.max(s.abs());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let decoded_ms = decoded_samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
+        assert!(
+            (decoded_ms as i64 - 1500).abs() <= 30,
+            "decoded_ms={decoded_ms}"
+        );
+        assert!(max_amp > 0.2, "max_amp={max_amp}");
+        let _ = std::fs::remove_file(&wav_path);
     }
 }

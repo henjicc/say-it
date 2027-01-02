@@ -27,7 +27,13 @@ fn parse_clock(value: &str) -> Option<u64> {
     (ms < 360_000_000.).then_some(ms as u64)
 }
 const SCALE: f32 = 60.;
-const ZOOM: [f32; 6] = [0.5, 0.75, 1., 1.5, 2., 3.];
+const ZOOM: [f32; 9] = [0.25, 0.4, 0.6, 0.85, 1., 1.4, 2., 3., 4.5];
+const DEFAULT_ZOOM_IDX: usize = 4;
+const AMP_ZOOM: [f32; 8] = [0.5, 0.75, 1., 1.35, 1.8, 2.5, 3.5, 5.];
+const DEFAULT_AMP_IDX: usize = 2;
+const DEFAULT_WAVE_HEIGHT: f32 = 72.;
+const MIN_WAVE_HEIGHT: f32 = 48.;
+const MAX_WAVE_HEIGHT: f32 = 260.;
 
 fn timeline_zoom_modifier(mods: nsh_core::keymap::Modifiers) -> bool {
     if cfg!(target_os = "macos") {
@@ -37,11 +43,65 @@ fn timeline_zoom_modifier(mods: nsh_core::keymap::Modifiers) -> bool {
     }
 }
 
+/// 根据非静音帧的 99 分位峰值自动计算非削顶波形增益（1.0~8.0×），让轻声音频清晰可见同时保留强音细节与谷底起伏。
+fn auto_waveform_gain(peaks: &[f32]) -> f32 {
+    if peaks.is_empty() {
+        return 1.0;
+    }
+    let mut vals: Vec<f32> = peaks
+        .iter()
+        .map(|v| v.abs())
+        .filter(|&v| v > 0.004)
+        .collect();
+    if vals.is_empty() {
+        let max_v = peaks
+            .iter()
+            .map(|v| v.abs())
+            .fold(0f32, f32::max);
+        return if max_v > 0.0005 {
+            (0.90 / max_v).clamp(1.0, 8.0)
+        } else {
+            1.0
+        };
+    }
+    let idx = ((vals.len() - 1) * 99) / 100;
+    let (_, p99, _) = vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+    if *p99 <= 0.001 {
+        1.0
+    } else {
+        (0.90 / *p99).clamp(1.0, 8.0)
+    }
+}
+
+fn split_bilingual(text: &str) -> Option<(&str, &str)> {
+    text.split_once('\u{2028}')
+}
+
+fn replace_cue_layer(current: &str, layer: usize, edited: &str) -> String {
+    let clean = edited.trim();
+    if let Some((top, bot)) = split_bilingual(current) {
+        let (next_top, next_bot) = if layer == 0 {
+            (clean, bot.trim())
+        } else {
+            (top.trim(), clean)
+        };
+        match (next_top.is_empty(), next_bot.is_empty()) {
+            (false, false) => format!("{next_top}\n{next_bot}"),
+            (false, true) => next_top.to_owned(),
+            (true, false) => next_bot.to_owned(),
+            (true, true) => String::new(),
+        }
+    } else {
+        clean.to_owned()
+    }
+}
+
 pub fn menu(s:Studio, shown:Signal<bool>, trigger:View, above:bool, width:f32, body:impl Fn()->View+'static)->View{
     let t=theme();
     let anchor=element_ref();
     let mounted = signal(shown.get_untracked());
     let close = move || shown.set(false);
+    let body = std::rc::Rc::new(body);
     effect(move || {
         if shown.get() {
             mounted.set(true)
@@ -62,8 +122,10 @@ pub fn menu(s:Studio, shown:Signal<bool>, trigger:View, above:bool, width:f32, b
             if shown.get(){let _=phase.timing(1.,duration(150.),Easing::Bezier(0.22,1.,0.36,1.));}
             else {let _=phase.timing(0.,duration(125.),Easing::Bezier(0.4,0.,1.,1.));}
         });
+        // body 放在内层 dynamic 中，避免内部状态变更（如勾选优化项）触发外层 overlay 销毁重建与淡入闪烁。
+        let body_inner = body.clone();
         let panel=view().p(px(4.)).bg(t.overlay_bg()).when(t.glass, |v| v.backdrop_blur(px(12.))).border_1().border_color(rgb(t.edge)).rounded(px(8.)).shadow(menu_shadow())
-            .bind_opacity(&phase).child(body());
+            .bind_opacity(&phase).child(dynamic(move || body_inner()));
         overlay().anchor(&anchor).align(Align::End).placement(if above{Placement::Top}else{Placement::Bottom})
             .offset(px(6.)).margin(px(8.)).w(px(width)).closing(move||!shown.get())
             .on_press_outside(move|_:&Point<Points>|close()).on_cancel(move||{close();anchor.focus()}).child(panel).into_element()
@@ -101,18 +163,65 @@ struct Timeline {
     position: Signal<u64>,
     full: bool,
     row: Signal<f32>,
+    wave_height: Signal<f32>,
     zoom: Signal<usize>,
     amplitude: Signal<usize>,
     selected: Signal<Option<usize>>,
+    hovered: Signal<Option<usize>>,
+    block_edit: Signal<Option<(usize, usize)>>,
     seen_revision: Stored<u64>,
     list: ElementRef,
     ruler: ElementRef,
-    zoom_handled_at: Stored<Option<std::time::Instant>>,
 }
 
 impl Timeline {
     fn row_height(self) -> f32 {
         self.row.get()
+    }
+
+    fn focus_track_cue(self, i: usize, ms: u64) {
+        self.block_edit.set(None);
+        self.hovered.set(Some(i));
+        self.list.scroll_to(
+            point(
+                px(0.),
+                px((i as f32 * self.row_height() - self.row_height()).max(0.)),
+            ),
+            !reduce_motion(),
+        );
+        self.seek(ms);
+    }
+
+    fn commit_layer(self, i: usize, layer: usize, edited: &str) {
+        if self
+            .doc
+            .edit
+            .with_untracked(|v| v.as_ref().is_some_and(|e| e.insert))
+            || !self.s.finish_caption()
+        {
+            return;
+        }
+        let Some((start, end, current_text)) = self
+            .doc
+            .track
+            .with_untracked(|v| v.get(i).map(|c| (c.start, c.end, c.text.clone())))
+        else {
+            return;
+        };
+        let next_text = replace_cue_layer(&current_text, layer, edited);
+        if next_text.replace('\n', "\u{2028}") == current_text {
+            return;
+        }
+        self.doc.edit.set(Some(CueEdit {
+            insert: false,
+            index: i,
+            start: start.to_string(),
+            end: end.to_string(),
+            text: next_text,
+        }));
+        if self.doc.commit_cue(Change::Save, self.s.message) {
+            reveal();
+        }
     }
 
     fn select(self, i: usize, ms: u64, seek: bool) {
@@ -156,7 +265,7 @@ impl Timeline {
     fn controls(self) -> View {
         let t = theme();
         let gap = signal("500".to_string());
-        let attach = |text: &'static str, index: Signal<usize>, hint: &'static str| {
+        let attach = |text: &'static str, index: Signal<usize>, table: &'static [f32], hint: &'static str| {
             view()
                 .rounded(px(4.))
                 .border_1()
@@ -169,7 +278,7 @@ impl Timeline {
                         format!(
                             "{} {:.0}%",
                             crate::i18n::t(text),
-                            100. * ZOOM[index.get()]
+                            100. * table[index.get().min(table.len() - 1)]
                         )
                     })
                     .text_size(px(11.))
@@ -234,19 +343,21 @@ impl Timeline {
             .child(attach(
                 "时间轴",
                 self.zoom,
+                &ZOOM,
                 if cfg!(target_os = "macos") {
-                    "按住 ⌘ 并滚动鼠标滚轮可缩放时间轴。"
+                    "光标悬停波形区按住 ⌘ 并滚动鼠标滚轮可缩放时间轴。"
                 } else {
-                    "按住 Ctrl 并滚动鼠标滚轮可缩放时间轴。"
+                    "光标悬停波形区按住 Ctrl 并滚动鼠标滚轮可缩放时间轴。"
                 },
             ))
             .child(attach(
                 "波形",
                 self.amplitude,
+                &AMP_ZOOM,
                 if cfg!(target_os = "macos") {
-                    "按住 ⌥ 并滚动鼠标滚轮可缩放波形。"
+                    "光标悬停波形区按住 ⌥ 并滚动鼠标滚轮可缩放波形。"
                 } else {
-                    "按住 Alt 并滚动鼠标滚轮可缩放波形。"
+                    "光标悬停波形区按住 Alt 并滚动鼠标滚轮可缩放波形。"
                 },
             ))
             .child(
@@ -333,11 +444,16 @@ impl Timeline {
                     .justify_center()
                     .label(crate::i18n::t("播放进度").into_owned())
                     .cursor_pointer()
+                    .focusable(false)
                     .pointer_events(PointerEvents::BoxOnly)
                     .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
                     .claim_touches(TouchClaim::on_move())
                     .on_responder_move(move |e: &ResponderEvent| seek(e.location.x.0))
-                    .on_press(move |e: &PressEvent| seek(e.position.x.0))
+                    .on_press(move |e: &PressEvent| {
+                        if e.clicks > 0 {
+                            seek(e.position.x.0)
+                        }
+                    })
                     .child(
                         view()
                             .w_full()
@@ -358,226 +474,635 @@ impl Timeline {
         let t = theme();
         let width = signal(620f32);
         let amplitude = self.amplitude;
-        let offset = signal(0.);
+        let offset = signal(0f32);
         let tracks = computed(move || self.doc.track());
-        let left = move || self.position.get() as f32 * self.scale() / 1000.;
+        let has_bilingual = computed(move || {
+            tracks.with(|v| v.iter().any(|c| c.text.contains('\u{2028}')))
+        });
+        let blocks_top = move || 24f32 + self.wave_height.get() + 6f32;
+        let track_height = move || {
+            blocks_top() + if has_bilingual.get() { 70f32 } else { 42f32 }
+        };
+        let auto_gain = computed(move || self.doc.recording.with(|r| auto_waveform_gain(&r.peaks)));
+        let duration_ms = computed(move || {
+            tracks
+                .with(|v| v.last().map_or(0, |c| c.end))
+                .max(self.doc.recording.with(|r| r.duration))
+        });
+        let total_width = computed(move || {
+            let scale = self.scale() / 1000.;
+            width.get().max(duration_ms.get() as f32 * scale + 96.)
+        });
         let viewport =
-            computed(move || ((offset.get() / 128.) as usize, width.get().ceil() as usize));
+            computed(move || ((offset.get() / 256.) as usize, width.get().ceil() as usize));
+        let smooth_target = stored(0f32);
+        let smooth_active = stored(false);
+        let pan_anchor = stored(None::<(f32, f32)>);
+
         if let Some(player) = self.player {
             effect(move || {
-                let x = left();
+                let scale = self.scale() / 1000.;
+                let x = self.position.get() as f32 * scale;
                 let start = offset.get_untracked();
                 if player.playing.get() && (x < start + 48. || x > start + width.get() - 88.) {
-                    self.ruler
-                        .scroll_to(point(px((x - width.get() / 3.).max(0.)), px(0.)), false);
+                    let next = (x - width.get() / 3.).max(0.);
+                    smooth_active.replace(false);
+                    smooth_target.replace(next);
+                    self.ruler.scroll_to(point(px(next), px(0.)), false);
                 }
             });
         }
-        let pan_anchor = stored(None::<(f32, f32)>);
-        view()
-            .h(px(119.))
-            .bg(t.canvas_bg())
-            .flex_none()
-            .border_b_1()
-            .border_color(rgb(t.line))
-            .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
-            .child(
-                scroll()
-                    .horizontal()
-                    .flex_1()
-                    .element_ref(&self.ruler)
-                    .on_scroll(move |e: &ScrollEvent| offset.set(e.offset.x.0))
-                    .on_mouse_move(move |e: &MouseEvent| {
-                        if e.pressed_button == Some(nsh_core::MouseButton::Middle) {
-                            let anchor = pan_anchor.with(|a| {
-                                *a.get_or_insert((e.page_position.x.0, offset.get_untracked()))
-                            });
-                            let next = (anchor.1 - (e.page_position.x.0 - anchor.0)).max(0.);
-                            self.ruler.scroll_to(point(px(next), px(0.)), false);
-                        } else {
-                            pan_anchor.replace(None);
-                        }
-                    })
-                    .on_mouse_up(move |e: &MouseEvent| {
-                        if e.button == Some(nsh_core::MouseButton::Middle) {
-                            pan_anchor.replace(None);
-                        }
-                    })
-                    .on_mouse_leave(move |_: &MouseEvent| {
-                        pan_anchor.replace(None);
-                    })
-                    .child(dynamic(move || {
-                        let scale = self.scale() / 1000.;
-                        let length = tracks
-                            .with(|v| v.last().map_or(0, |c| c.end))
-                            .max(self.doc.recording.with(|r| r.duration));
-                        let total = width.get().max(length as f32 * scale + 96.);
-                        let (tile, w) = viewport.get();
-                        let a = tile.saturating_sub(1) as f32 * 128.;
-                        let b = (a + w as f32 + 384.).min(total);
-                        let secs = (a / self.scale()).floor() as usize
-                            ..=(b / self.scale()).min(length as f32 / 1000.).floor() as usize;
-                        let peaks = self.doc.recording.with(|r| {
-                            if r.peaks.is_empty() || r.duration == 0 {
-                                return vec![];
+
+        // 单张视口级 GPU Canvas：合并渲染自适应刻度尺、选中高亮带、高细节单层波形与播放头，
+        // 拖拽调高、滚动、Ctrl 缩放与 Alt 调波幅绝不销毁重建节点，零闪烁、零掉帧。
+        let backdrop = nsh_core::element::canvas(move || {
+            let t = theme();
+            let w = width.get().max(1.);
+            let wave_h = self.wave_height.get();
+            let h = track_height();
+            let scroll_x = offset.get();
+            let px_per_sec = self.scale();
+            let scale = px_per_sec / 1000.;
+            let length = duration_ms.get();
+            let gain = auto_gain.get() * AMP_ZOOM[amplitude.get().min(AMP_ZOOM.len() - 1)];
+            let pos = self.position.get();
+            let active_idx = self.hovered.get().or_else(|| self.selected.get());
+            let active_span = active_idx.and_then(|i| {
+                self.doc
+                    .track
+                    .with(|v| v.get(i).map(|c| (c.start, c.end)))
+            });
+
+            let mut p = nsh_core::element::Painter::new();
+            let ruler_h = 22f32;
+            let wave_top = 24f32;
+            let wave_mid = wave_top + wave_h / 2.;
+            let max_half = (wave_h / 2. - 4.).max(8.);
+
+            // 1. 顶部时间刻度尺（按当前缩放自适应 0.5s / 1s / 2s / 5s / 10s 主刻度）
+            let line_col = rgb(t.line);
+            p = p
+                .fill_color(line_col)
+                .fill_rect(0., ruler_h, w, 1.);
+
+            let major_ms: u64 = if px_per_sec >= 200. {
+                1000
+            } else if px_per_sec >= 110. {
+                1000
+            } else if px_per_sec >= 55. {
+                2000
+            } else if px_per_sec >= 26. {
+                5000
+            } else {
+                10000
+            };
+            let minor_ms: u64 = if px_per_sec >= 200. {
+                200
+            } else if major_ms >= 5000 {
+                1000
+            } else {
+                major_ms / 4
+            };
+            let start_ms = ((scroll_x / scale).max(0.) as u64 / minor_ms) * minor_ms;
+            let end_ms = (((scroll_x + w) / scale).ceil().max(0.) as u64)
+                .min(length.saturating_add(minor_ms));
+            p = p
+                .font("10px ui-monospace, SFMono-Regular, Consolas, monospace")
+                .text_baseline(nsh_core::canvas::CanvasTextBaseline::Top);
+            let mut tick_ms = start_ms;
+            while tick_ms <= end_ms {
+                let x = (tick_ms as f32 * scale - scroll_x).round();
+                if x >= -2. && x <= w + 48. {
+                    let is_major = tick_ms % major_ms == 0;
+                    p = p
+                        .fill_color(line_col)
+                        .fill_rect(
+                            x,
+                            if is_major { 0. } else { 15. },
+                            1.,
+                            if is_major { ruler_h } else { ruler_h - 15. },
+                        );
+                    if is_major {
+                        p = p
+                            .fill_color(rgb(t.muted))
+                            .fill_text(&short_clock(tick_ms), x + 4., 5.);
+                    }
+                }
+                tick_ms = tick_ms.saturating_add(minor_ms);
+            }
+
+            // 2. 选中或悬停字幕区间在波形上的联动高亮带
+            if let Some((a_start, a_end)) = active_span {
+                let x1 = (a_start as f32 * scale - scroll_x).max(0.);
+                let x2 = (a_end as f32 * scale - scroll_x).min(w);
+                if x2 > x1 {
+                    p = p
+                        .fill_color(rgba((t.accent << 8) | 0x1A))
+                        .fill_rect(x1, wave_top, x2 - x1, wave_h);
+                }
+            }
+
+            // 3. 波形静音中轴基线
+            p = p
+                .fill_color(line_col)
+                .fill_rect(0., wave_mid.round(), w, 1.);
+
+            // 4. 高细节单层波形竖条（5ms 200Hz 采样 + 峰值/RMS 混合 + 99 分位非削顶动态归一化，放大后音节起伏清晰锐利）
+            let play_x = pos as f32 * scale - scroll_x;
+            p = self.doc.recording.with(|r| {
+                if r.peaks.is_empty() || r.duration == 0 {
+                    return p;
+                }
+                let n = r.peaks.len();
+                let ms_per_bucket = r.duration as f32 / n as f32;
+                let step = 2.0f32;
+                let bar_w = 1.5f32;
+                let played_col = rgba((t.accent << 8) | if dark() { 0xC2 } else { 0xB8 });
+                let unplayed_col = rgba((t.faint << 8) | if dark() { 0xA8 } else { 0xAE });
+
+                let mut x = 0f32;
+                while x < w {
+                    let ms0 = (x + scroll_x) / scale;
+                    let ms1 = (x + step + scroll_x) / scale;
+                    if ms0 >= 0. && ms0 <= r.duration as f32 {
+                        let i0 = ((ms0 / ms_per_bucket).floor() as isize)
+                            .clamp(0, n as isize - 1) as usize;
+                        let i1 = ((ms1 / ms_per_bucket).floor() as isize)
+                            .clamp(i0 as isize, n as isize - 1) as usize;
+                        let mut peak = 0f32;
+                        let mut sum_sq = 0f32;
+                        for &v in &r.peaks[i0..=i1] {
+                            let a = v.abs();
+                            if a > peak {
+                                peak = a;
                             }
-                            let n = r.peaks.len();
-                            let end = r.duration as f32 * scale;
-                            ((a / 3.) as usize..(b.min(end) / 3.) as usize)
-                                .map(|i| {
-                                    let k = ((i * 3) as f32 * n as f32 / end) as usize;
-                                    (
-                                        i as f32 * 3.,
-                                        (r.peaks[k.min(n - 1)].clamp(0., 1.).sqrt()
-                                            * 46.
-                                            * ZOOM[amplitude.get()])
-                                        .clamp(2., 52.),
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        });
-                        view()
-                            .relative()
-                            .w(px(total))
-                            .h(px(118.))
-                            .overflow_hidden()
-                            .on_wheel(move |e: &WheelEvent| {
-                                let delta = e.delta.points(px(32.));
-                                let shift = if delta.x.0.abs() > delta.y.0.abs() {
-                                    delta.x.0
-                                } else {
-                                    delta.y.0
-                                };
-                                if shift == 0. {
-                                    return;
+                            sum_sq += a * a;
+                        }
+                        let count = (i1 - i0 + 1) as f32;
+                        let rms = (sum_sq / count).sqrt();
+                        // 缩小时多桶合并采用峰值+RMS混合保留纹理；放大到单桶时自动呈现原始 5ms 瞬态峰值。
+                        let val = if i1 > i0 {
+                            0.65 * peak + 0.35 * rms
+                        } else {
+                            peak
+                        };
+                        let norm = (val * gain).min(1.0);
+                        let hh = (norm.powf(1.05) * max_half).clamp(1.0, max_half);
+                        let col = if x + bar_w * 0.5 <= play_x {
+                            played_col
+                        } else {
+                            unplayed_col
+                        };
+                        p = p.fill_color(col).fill_rect(
+                            x,
+                            (wave_mid - hh).round(),
+                            bar_w,
+                            (hh * 2.).round().max(2.),
+                        );
+                    }
+                    x += step;
+                }
+                p
+            });
+
+            // 5. 播放头（精准 1.5px 竖线 + 顶部小菱帽）
+            if play_x >= -4. && play_x <= w + 4. {
+                let px_x = play_x.round();
+                p = p
+                    .fill_color(rgb(t.accent))
+                    .fill_rect(px_x - 0.5, 0., 1.5, h)
+                    .begin_path()
+                    .move_to(px_x - 4., 0.)
+                    .line_to(px_x + 4., 0.)
+                    .line_to(px_x + 4., 5.)
+                    .line_to(px_x, 9.5)
+                    .line_to(px_x - 4., 5.)
+                    .close_path()
+                    .fill();
+            }
+            p
+        })
+        .absolute()
+        .inset(px(0.))
+        .w_full()
+        .h_full()
+        .pointer_events(PointerEvents::None);
+
+        // 挂在 scroll() 内部内容节点上：按 nsh-core 约定比 Scroll 更贴近指针，直接接管滚轮并彻底阻止原生横滚，
+        // 悬停即生效（无需点击聚焦），Ctrl 缩放与 Alt 调波幅绝不同时滚动时间轴。
+        let wheel_scroll = move |e: &WheelEvent| {
+            let delta = e.delta.points(px(32.));
+            let shift = if delta.x.0.abs() > delta.y.0.abs() {
+                delta.x.0
+            } else {
+                delta.y.0
+            };
+            if shift == 0. {
+                return;
+            }
+            let step_idx = |n: usize, len: usize| {
+                if shift < 0. {
+                    (n + 1).min(len - 1)
+                } else {
+                    n.saturating_sub(1)
+                }
+            };
+            if timeline_zoom_modifier(e.modifiers) {
+                let old_idx = self.zoom.get_untracked();
+                let new_idx = step_idx(old_idx, ZOOM.len());
+                if new_idx == old_idx {
+                    return;
+                }
+                let cur_scroll = offset.get_untracked();
+                let vp_w = width.get_untracked().max(1.);
+                // e.position.x 在内部内容坐标系中已含当前 scroll_x，换算为视口内光标位置锁定时间点。
+                let content_x = e.position.x.0.max(0.);
+                let cursor_x = (content_x - cur_scroll).clamp(0., vp_w);
+                let ratio = ZOOM[new_idx] / ZOOM[old_idx];
+                let new_scale = SCALE * ZOOM[new_idx] / 1000.;
+                let new_total = vp_w.max(duration_ms.get_untracked() as f32 * new_scale + 96.);
+                let max_scroll = (new_total - vp_w).max(0.);
+                let next_scroll = (content_x * ratio - cursor_x).clamp(0., max_scroll);
+                smooth_active.replace(false);
+                smooth_target.replace(next_scroll);
+                self.zoom.set(new_idx);
+                offset.set(next_scroll);
+                self.ruler.scroll_to(point(px(next_scroll), px(0.)), false);
+            } else if e.modifiers.alt {
+                amplitude.update(|i| *i = step_idx(*i, AMP_ZOOM.len()));
+            } else {
+                let max_scroll = (total_width.get_untracked() - width.get_untracked()).max(0.);
+                let base = if smooth_active.get() {
+                    smooth_target.get()
+                } else {
+                    offset.get_untracked()
+                };
+                let target = (base + shift * 1.15).clamp(0., max_scroll);
+                smooth_target.replace(target);
+                if !smooth_active.replace(true) {
+                    spawn(async move {
+                        while smooth_active.get() {
+                            let _ = nsh_core::element::next_frame().await;
+                            let cur = offset.get_untracked();
+                            let tgt = smooth_target.get();
+                            let diff = tgt - cur;
+                            if diff.abs() < 0.6 {
+                                smooth_active.replace(false);
+                                offset.set(tgt);
+                                self.ruler.scroll_to(point(px(tgt), px(0.)), false);
+                                break;
+                            }
+                            let step = cur + diff * 0.28;
+                            offset.set(step);
+                            self.ruler.scroll_to(point(px(step), px(0.)), false);
+                        }
+                    });
+                }
+            }
+        };
+
+        // 底部可拖拽分隔条：按住上下拖动自由调整波形轨道高度，双击恢复默认高度。
+        let resize_hovered = signal(false);
+        let resize_dragging = signal(false);
+        let resize_origin = stored(DEFAULT_WAVE_HEIGHT);
+        let resize_handle = view()
+            .flex_none()
+            .h(px(7.))
+            .my(px(-3.))
+            .z_index(12)
+            .w_full()
+            .items_center()
+            .justify_center()
+            .cursor(nsh_core::Cursor::NsResize)
+            .pointer_events(PointerEvents::BoxOnly)
+            .label(crate::i18n::t("拖动调整波形高度").into_owned())
+            .tooltip(tip("上下拖动调整波形区高度，双击恢复默认"))
+            .on_mouse_enter(move |_: &MouseEvent| resize_hovered.set(true))
+            .on_mouse_leave(move |_: &MouseEvent| resize_hovered.set(false))
+            .on_press(move |e: &PressEvent| {
+                if e.clicks == 2 {
+                    self.wave_height.set(DEFAULT_WAVE_HEIGHT);
+                }
+            })
+            .claim_touches(TouchClaim::on_move())
+            .on_responder_grant(move |_: &ResponderEvent| {
+                resize_dragging.set(true);
+                resize_origin.replace(self.wave_height.get_untracked());
+            })
+            .on_responder_move(move |e: &ResponderEvent| {
+                let next = (resize_origin.get() + e.gesture.delta.y.0)
+                    .clamp(MIN_WAVE_HEIGHT, MAX_WAVE_HEIGHT);
+                self.wave_height.set(next);
+            })
+            .on_responder_release(move |_: &ResponderEvent| resize_dragging.set(false))
+            .on_responder_terminate(move |_: &ResponderEvent| resize_dragging.set(false))
+            .child(
+                view()
+                    .w_full()
+                    .h(move || {
+                        Length::from(px(if resize_hovered.get() || resize_dragging.get() {
+                            2.
+                        } else {
+                            1.
+                        }))
+                    })
+                    .bg(move || {
+                        rgb(if resize_hovered.get() || resize_dragging.get() {
+                            t.accent
+                        } else {
+                            t.line
+                        })
+                    }),
+            );
+
+        view()
+            .flex_none()
+            .child(
+                view()
+                    .relative()
+                    .h(move || Length::from(px(track_height())))
+                    .bg(t.canvas_bg())
+                    .flex_none()
+                    .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+                    .child(backdrop)
+                    .child(
+                        scroll()
+                            .horizontal()
+                            .flex_1()
+                            .element_ref(&self.ruler)
+                            .on_scroll(move |e: &ScrollEvent| {
+                                let x = e.offset.x.0;
+                                offset.set(x);
+                                if !smooth_active.get() {
+                                    smooth_target.replace(x);
                                 }
-                                let next = |n: usize| {
-                                    if shift < 0. {
-                                        (n + 1).min(ZOOM.len() - 1)
-                                    } else {
-                                        n.saturating_sub(1)
-                                    }
-                                };
-                                let current = offset.get_untracked();
-                                let x = if timeline_zoom_modifier(e.modifiers) {
-                                    self.zoom_handled_at.replace(Some(std::time::Instant::now()));
-                                    let idx = next(self.zoom.get_untracked());
-                                    let ratio = ZOOM[idx] / ZOOM[self.zoom.get_untracked()];
-                                    self.zoom.set(idx);
-                                    current + e.position.x.0 * (ratio - 1.)
-                                } else if e.modifiers.alt {
-                                    self.zoom_handled_at.replace(Some(std::time::Instant::now()));
-                                    amplitude.update(|i| *i = next(*i));
-                                    return;
+                            })
+                            .on_mouse_move(move |e: &MouseEvent| {
+                                if e.pressed_button == Some(nsh_core::MouseButton::Middle) {
+                                    smooth_active.replace(false);
+                                    let anchor = pan_anchor.with(|a| {
+                                        *a.get_or_insert((
+                                            e.page_position.x.0,
+                                            offset.get_untracked(),
+                                        ))
+                                    });
+                                    let next = (anchor.1 - (e.page_position.x.0 - anchor.0)).max(0.);
+                                    smooth_target.replace(next);
+                                    self.ruler.scroll_to(point(px(next), px(0.)), false);
                                 } else {
-                                    current + shift
-                                };
-                                self.ruler.scroll_to(point(px(x.max(0.)), px(0.)), false)
+                                    pan_anchor.replace(None);
+                                }
+                            })
+                            .on_mouse_up(move |e: &MouseEvent| {
+                                if e.button == Some(nsh_core::MouseButton::Middle) {
+                                    pan_anchor.replace(None);
+                                }
+                            })
+                            .on_mouse_leave(move |_: &MouseEvent| {
+                                pan_anchor.replace(None);
                             })
                             .child(
                                 view()
-                                    .absolute()
-                                    .top(px(0.))
-                                    .left(px(0.))
-                                    .w_full()
-                                    .h_full()
-                                    .pointer_events(PointerEvents::BoxOnly)
-                                    .cursor_pointer()
-                                    .on_press(move |e: &PressEvent| {
-                                        self.seek(((e.position.x.0 / scale) as u64).min(length))
-                                    })
-                                    .child(view().h(px(20.)).border_b_1().border_color(rgb(t.line)))
-                                    .children(secs.map(move |i| {
+                                    .relative()
+                                    .h(move || Length::from(px(track_height())))
+                                    .w(move || Length::from(px(total_width.get())))
+                                    .overflow_hidden()
+                                    .on_wheel(wheel_scroll)
+                                    .child(
                                         view()
                                             .absolute()
-                                            .left(px(i as f32 * self.scale()))
-                                            .top(px(0.))
-                                            .h(px(20.))
-                                            .border_l_1()
-                                            .border_color(rgb(t.line))
-                                            .when(i % 10 == 0, |v| {
-                                                v.child(
-                                                    line(
-                                                        short_clock(i as u64 * 1000),
-                                                        10.,
-                                                        t.muted,
+                                            .inset(px(0.))
+                                            .pointer_events(PointerEvents::BoxOnly)
+                                            .cursor_pointer()
+                                            .focusable(false)
+                                            .on_press(move |e: &PressEvent| {
+                                                if e.clicks > 0 {
+                                                    self.block_edit.set(None);
+                                                    let scale = self.scale() / 1000.;
+                                                    let length = duration_ms.get_untracked();
+                                                    self.seek(
+                                                        ((e.position.x.0 / scale) as u64).min(length),
                                                     )
-                                                    .ml(px(3.))
-                                                    .mt(px(2.)),
-                                                )
-                                            })
-                                    }))
-                                    .when(self.full, |v| {
-                                        v.children([(24., 52.), (82., 26.)].into_iter().map(
-                                            move |(top, h)| {
-                                                view()
-                                                    .absolute()
-                                                    .top(px(top))
-                                                    .left(px(0.))
-                                                    .h(px(h))
-                                                    .w(px(length as f32 * scale + 80.))
-                                                    .border_1()
-                                                    .border_color(rgb(t.line))
-                                                    .rounded(px(8.))
-                                            },
-                                        ))
-                                    })
-                                    .children(peaks.into_iter().map(move |(x, h)| {
+                                                }
+                                            }),
+                                    )
+                                    .child(dynamic(move || {
+                                        let scale = self.scale() / 1000.;
+                                        let (tile, w) = viewport.get();
+                                        let a = tile.saturating_sub(1) as f32 * 256.;
+                                        let b = a + w as f32 + 512.;
+                                        let bilingual_mode = has_bilingual.get();
                                         view()
                                             .absolute()
-                                            .left(px(x))
-                                            .top(px(49. - h / 2.))
-                                            .h(px(h))
-                                            .w(px(2.))
-                                            .bg(rgb(t.faint))
-                                            .rounded_full()
+                                            .inset(px(0.))
+                                            .pointer_events(PointerEvents::BoxNone)
+                                            .children(tracks.with(|v| {
+                                                let first =
+                                                    v.partition_point(|c| c.end as f32 * scale < a);
+                                                let mut out = Vec::new();
+                                                for (i, c) in v
+                                                    .iter()
+                                                    .enumerate()
+                                                    .skip(first)
+                                                    .take_while(|(_, c)| {
+                                                        c.start as f32 * scale < b
+                                                    })
+                                                {
+                                                    out.extend(self.blocks(
+                                                        i,
+                                                        c,
+                                                        scale,
+                                                        bilingual_mode,
+                                                    ));
+                                                }
+                                                out
+                                            }))
+                                    }))
+                                    // 双击波形字幕块后的顶层就地编辑框（覆盖在被双击层上，宽度自适应，不遮挡、不抖动）
+                                    .child(dynamic(move || {
+                                        let Some((ei, elayer)) = self.block_edit.get() else {
+                                            return view().into_element();
+                                        };
+                                        let bilingual_mode = has_bilingual.get();
+                                        let scale = self.scale() / 1000.;
+                                        let base_y = blocks_top();
+                                        let Some((start, end, initial_layer)) =
+                                            self.doc.track.with(|v| {
+                                                v.get(ei).map(|c| {
+                                                    let txt = match split_bilingual(&c.text) {
+                                                        Some((top, bot)) => {
+                                                            if elayer == 0 {
+                                                                top.to_owned()
+                                                            } else {
+                                                                bot.to_owned()
+                                                            }
+                                                        }
+                                                        None => c.text.clone(),
+                                                    };
+                                                    (c.start, c.end, txt)
+                                                })
+                                            })
+                                        else {
+                                            return view().into_element();
+                                        };
+                                        let top_y = if bilingual_mode {
+                                            if elayer == 0 { base_y } else { base_y + 30. }
+                                        } else {
+                                            base_y
+                                        };
+                                        let box_h = if bilingual_mode { 26. } else { 28. };
+                                        let left_x = start as f32 * scale;
+                                        let box_w = ((end - start) as f32 * scale).max(200.);
+                                        let draft = signal(initial_layer);
+                                        let committed = stored(false);
+                                        let input_ref = element_ref();
+                                        let finish = move |save: bool| {
+                                            if committed.replace(true) {
+                                                return;
+                                            }
+                                            if save {
+                                                let txt = draft.get_untracked();
+                                                self.commit_layer(ei, elayer, &txt);
+                                            }
+                                            self.block_edit.set(None);
+                                        };
+                                        view()
+                                            .absolute()
+                                            .z_index(25)
+                                            .top(px(top_y))
+                                            .left(px(left_x))
+                                            .w(px(box_w))
+                                            .h(px(box_h))
+                                            .rounded(px(6.))
+                                            .bg(t.surface_bg())
+                                            .border_1()
+                                            .border_color(rgb(t.accent))
+                                            .shadow(menu_shadow())
+                                            .child(
+                                                nsh_core::element::input()
+                                                    .element_ref(&input_ref)
+                                                    .label(
+                                                        crate::i18n::t("编辑字幕块").into_owned(),
+                                                    )
+                                                    .multiline(false)
+                                                    .auto_focus(true)
+                                                    .value(move || draft.get())
+                                                    .on_change(move |v: &str| draft.set(v.into()))
+                                                    .on_submit(move |_: &str| finish(true))
+                                                    .on_blur(move || finish(true))
+                                                    .on_key_down(move |e: &KeyEvent| {
+                                                        if e.key.as_ref() == "Escape" {
+                                                            finish(false);
+                                                        }
+                                                    })
+                                                    .font_family(FONT)
+                                                    .text_size(px(12.))
+                                                    .text_color(rgb(t.fg))
+                                                    .w_full()
+                                                    .h_full()
+                                                    .px(px(6.))
+                                                    .bg(rgba(0)),
+                                            )
+                                            .into_element()
                                     })),
-                            )
-                            .children(tracks.with(|v| {
-                                let first = v.partition_point(|c| c.end as f32 * scale < a);
-                                v.iter()
-                                    .enumerate()
-                                    .skip(first)
-                                    .take_while(|(_, c)| c.start as f32 * scale < b)
-                                    .map(|(i, c)| self.block(i, c, scale))
-                                    .collect::<Vec<_>>()
-                            }))
-                            .child(
-                                view()
-                                    .absolute()
-                                    .top(px(0.))
-                                    .left(move || Length::from(px(left())))
-                                    .h_full()
-                                    .w(px(1.))
-                                    .bg(rgb(t.accent))
-                                    .pointer_events(PointerEvents::None),
-                            )
-                    })),
+                            ),
+                    ),
             )
+            .child(resize_handle)
     }
 
     fn playing(self, start: u64, end: u64) -> bool {
         self.player.is_some_and(|p| p.playing.get()) && (start..end).contains(&self.position.get())
     }
 
-    fn block(self, i: usize, c: &Cue, scale: f32) -> View {
-        let t = theme();
+    fn blocks(self, i: usize, c: &Cue, scale: f32, bilingual_mode: bool) -> Vec<View> {
         let start = c.start;
         let end = c.end;
         let bounds = signal((start, end));
         let handle = stored(0i32);
-        let selected = move || self.selected.get() == Some(i) || self.playing(start, end);
-        let doc = self.doc;
-        let limits = doc.track.with_untracked(|v| {
+        let limits = self.doc.track.with_untracked(|v| {
             (
                 if i == 0 { 0 } else { v[i - 1].end },
                 v.get(i + 1).map_or(359999999, |v| v.start),
             )
         });
+        if bilingual_mode && let Some((top, bot)) = split_bilingual(&c.text) {
+            vec![
+                self.block_layer(
+                    i,
+                    start,
+                    end,
+                    bounds,
+                    limits,
+                    handle,
+                    scale,
+                    0,
+                    top.to_owned(),
+                    0.,
+                    26.,
+                    false,
+                ),
+                self.block_layer(
+                    i,
+                    start,
+                    end,
+                    bounds,
+                    limits,
+                    handle,
+                    scale,
+                    1,
+                    bot.to_owned(),
+                    30.,
+                    26.,
+                    true,
+                ),
+            ]
+        } else {
+            let h = if bilingual_mode { 26. } else { 28. };
+            vec![self.block_layer(
+                i,
+                start,
+                end,
+                bounds,
+                limits,
+                handle,
+                scale,
+                0,
+                c.text.replace('\u{2028}', " "),
+                0.,
+                h,
+                false,
+            )]
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_layer(
+        self,
+        i: usize,
+        start: u64,
+        end: u64,
+        bounds: Signal<(u64, u64)>,
+        limits: (u64, u64),
+        handle: Stored<i32>,
+        scale: f32,
+        layer: usize,
+        display_text: String,
+        layer_offset: f32,
+        box_h: f32,
+        secondary_layer: bool,
+    ) -> View {
+        let t = theme();
+        let selected = move || {
+            self.selected.get() == Some(i)
+                || self.hovered.get() == Some(i)
+                || self.playing(start, end)
+        };
+        let doc = self.doc;
         view()
             .absolute()
-            .top(px(81.))
-            .h(px(28.))
+            .top(move || Length::from(px(24. + self.wave_height.get() + 6. + layer_offset)))
+            .h(px(box_h))
             .rounded(px(6.))
             .px(px(6.))
             .justify_center()
@@ -588,14 +1113,35 @@ impl Timeline {
             })
             .border_1()
             .border_color(move || rgb(if selected() { t.accent } else { t.edge }))
-            .bg(move || if selected() { rgb(t.soft) } else { t.strong_bg() })
+            .bg(move || {
+                if selected() {
+                    rgb(t.soft)
+                } else if secondary_layer {
+                    t.surface_bg()
+                } else {
+                    t.strong_bg()
+                }
+            })
             .overflow_hidden()
             .focusable(true)
             .cursor_pointer()
-            .label(c.text.clone())
+            .label(display_text.clone())
             .pointer_events(PointerEvents::BoxOnly)
             .hover(move |v| v.border_color(rgb(t.accent)))
-            .on_press(move |_: &PressEvent| self.select(i, start, true))
+            .on_mouse_enter(move |_: &MouseEvent| self.hovered.set(Some(i)))
+            .on_mouse_leave(move |_: &MouseEvent| {
+                if self.hovered.get_untracked() == Some(i) {
+                    self.hovered.set(None);
+                }
+            })
+            .on_press(move |e: &PressEvent| {
+                if e.clicks >= 2 {
+                    self.focus_track_cue(i, start);
+                    self.block_edit.set(Some((i, layer)));
+                } else if e.clicks == 1 {
+                    self.focus_track_cue(i, start);
+                }
+            })
             .claim_touches(TouchClaim::on_move())
             .on_responder_grant(move |e: &ResponderEvent| {
                 let x = e.location.x.0 - e.gesture.delta.x.0;
@@ -648,7 +1194,14 @@ impl Timeline {
                     bounds.set((start, end))
                 }
             })
-            .child(raw_line(c.text.replace('\u{2028}', " "), 11., t.muted).truncate())
+            .child(
+                raw_line(
+                    display_text,
+                    11.,
+                    if secondary_layer { t.subtle } else { t.fg },
+                )
+                .truncate(),
+            )
     }
 
     fn time_control(self, i: usize, start: bool, value: u64) -> View {
@@ -1090,6 +1643,26 @@ impl Timeline {
                 }
             }
         });
+        if !self.full {
+            effect(move || {
+                let show_diff = self.s.optimize_show_diff.get()
+                    && self
+                        .doc
+                        .recording
+                        .with(|r| r.optimize_diff.as_ref().is_some_and(|d| !d.translated));
+                let bilingual = self
+                    .doc
+                    .track
+                    .with(|v| v.iter().any(|c| c.text.contains('\u{2028}')));
+                self.row.set(if bilingual {
+                    72.
+                } else if show_diff {
+                    60.
+                } else {
+                    48.
+                });
+            });
+        }
         view()
             .min_h(px(0.))
             .when(inline, |v| {
@@ -1255,10 +1828,14 @@ impl Timeline {
                                                     }
                                                 })
                                                 .on_mouse_enter(move |_: &MouseEvent| {
-                                                    hovered.set(true)
+                                                    hovered.set(true);
+                                                    self.hovered.set(Some(i));
                                                 })
                                                 .on_mouse_leave(move |_: &MouseEvent| {
-                                                    hovered.set(false)
+                                                    hovered.set(false);
+                                                    if self.hovered.get_untracked() == Some(i) {
+                                                        self.hovered.set(None);
+                                                    }
                                                 })
                                                 .child(
                                                     action("跳转到字幕", move || {
@@ -1303,91 +1880,182 @@ impl Timeline {
                                                     let asr_badge =
                                                         meta.is_some_and(|m| m.asr_replaced);
                                                     let initial_text = row_text.clone();
+                                                    let diff_orig = if self.s.optimize_show_diff.get() {
+                                                        doc.recording.with(|r| {
+                                                            r.optimize_diff
+                                                                .as_ref()
+                                                                .filter(|d| !d.translated)
+                                                                .and_then(|d| d.orig_texts.get(i))
+                                                                .filter(|orig| {
+                                                                    let cur_plain = c
+                                                                        .text
+                                                                        .split('\u{2028}')
+                                                                        .next()
+                                                                        .unwrap_or(&c.text);
+                                                                    orig.as_str() != cur_plain
+                                                                        && orig.as_str() != c.text.as_str()
+                                                                })
+                                                                .cloned()
+                                                        })
+                                                    } else {
+                                                        None
+                                                    };
                                                     view()
                                                         .flex_1()
                                                         .flex_row()
                                                         .items_center()
                                                         .gap(px(6.))
                                                         .min_w(px(0.))
-                                                        .child(if let Some((top_line, bottom_line)) = bilingual_parts {
-                                                            // 双语字幕含 \u{2028} 分隔符，点击后进入无损多行编辑态，避免单行输入框压扁双语结构。
-                                                            action("编辑双语字幕", move || {
-                                                                self.select(i, start, false);
-                                                            })
-                                                            .flex_1()
-                                                            .min_w(px(0.))
-                                                            .h(px(40.))
-                                                            .px(px(4.))
-                                                            .justify_start()
-                                                            .child(
-                                                                view()
+                                                        .child(
+                                                            view()
+                                                                .flex_1()
+                                                                .min_w(px(0.))
+                                                                .gap(px(2.))
+                                                                .child(if let Some((top_line, bottom_line)) = bilingual_parts {
+                                                                    // 双语字幕在列表内提供独立的两行行内编辑框，原文与译文均可直接单击修改并无损保留 \u{2028} 分隔符。
+                                                                    let top_draft = signal(None::<String>);
+                                                                    let bot_draft = signal(None::<String>);
+                                                                    let top_ref = element_ref();
+                                                                    let bot_ref = element_ref();
+                                                                    let top_init = top_line.clone();
+                                                                    let bot_init = bottom_line.clone();
+                                                                    let top_init_commit = top_line.clone();
+                                                                    let bot_init_commit = bottom_line.clone();
+                                                                    let commit_bilingual = std::rc::Rc::new(move || {
+                                                                        if actions_hovered.get_untracked() {
+                                                                            return;
+                                                                        }
+                                                                        let td = top_draft.get_untracked();
+                                                                        let bd = bot_draft.get_untracked();
+                                                                        if td.is_none() && bd.is_none() {
+                                                                            return;
+                                                                        }
+                                                                        let next_top = td.unwrap_or_else(|| top_init_commit.clone());
+                                                                        let next_bot = bd.unwrap_or_else(|| bot_init_commit.clone());
+                                                                        let joined = match (next_top.trim().is_empty(), next_bot.trim().is_empty()) {
+                                                                            (false, false) => format!("{}\n{}", next_top.trim(), next_bot.trim()),
+                                                                            (false, true) => next_top.trim().to_owned(),
+                                                                            (true, false) => next_bot.trim().to_owned(),
+                                                                            (true, true) => String::new(),
+                                                                        };
+                                                                        inline_draft.set(Some(joined));
+                                                                        quick_commit(Change::Save);
+                                                                        top_draft.set(None);
+                                                                        bot_draft.set(None);
+                                                                    });
+                                                                    let commit_top = commit_bilingual.clone();
+                                                                    let commit_bot = commit_bilingual.clone();
+                                                                    view()
+                                                                        .flex_1()
+                                                                        .min_w(px(0.))
+                                                                        .gap(px(2.))
+                                                                        .child(
+                                                                            inline_editor(
+                                                                                "主行字幕",
+                                                                                "主行字幕",
+                                                                                28.,
+                                                                                move || {
+                                                                                    top_draft
+                                                                                        .get()
+                                                                                        .unwrap_or_else(|| top_init.clone())
+                                                                                },
+                                                                                move |v| top_draft.set(Some(v.into())),
+                                                                            )
+                                                                            .element_ref(&top_ref)
+                                                                            .text_size(px(13.5))
+                                                                            .w_full()
+                                                                            .on_submit(move |_: &str| top_ref.blur())
+                                                                            .on_blur(move || commit_top())
+                                                                            .on_key_down(move |e: &KeyEvent| {
+                                                                                if e.key.as_ref() == "Escape" {
+                                                                                    top_draft.set(None);
+                                                                                    top_ref.blur();
+                                                                                }
+                                                                            }),
+                                                                        )
+                                                                        .child(
+                                                                            inline_editor(
+                                                                                "次行字幕",
+                                                                                "次行字幕",
+                                                                                24.,
+                                                                                move || {
+                                                                                    bot_draft
+                                                                                        .get()
+                                                                                        .unwrap_or_else(|| bot_init.clone())
+                                                                                },
+                                                                                move |v| bot_draft.set(Some(v.into())),
+                                                                            )
+                                                                            .element_ref(&bot_ref)
+                                                                            .text_size(px(12.))
+                                                                            .text_color(rgb(t.subtle))
+                                                                            .w_full()
+                                                                            .on_submit(move |_: &str| bot_ref.blur())
+                                                                            .on_blur(move || commit_bot())
+                                                                            .on_key_down(move |e: &KeyEvent| {
+                                                                                if e.key.as_ref() == "Escape" {
+                                                                                    bot_draft.set(None);
+                                                                                    bot_ref.blur();
+                                                                                }
+                                                                            }),
+                                                                        )
+                                                                        .into_element()
+                                                                } else {
+                                                                    inline_editor(
+                                                                        "字幕内容",
+                                                                        "字幕内容",
+                                                                        30.,
+                                                                        move || {
+                                                                            inline_draft
+                                                                                .get()
+                                                                                .unwrap_or_else(|| {
+                                                                                    initial_text.clone()
+                                                                                })
+                                                                        },
+                                                                        move |v| {
+                                                                            inline_draft
+                                                                                .set(Some(v.into()))
+                                                                        },
+                                                                    )
+                                                                    .element_ref(&inline_ref)
                                                                     .flex_1()
                                                                     .min_w(px(0.))
-                                                                    .gap(px(1.))
-                                                                    .child(
-                                                                        raw_line(top_line, 13., t.fg)
-                                                                            .truncate(),
+                                                                    .on_selection_change(
+                                                                        move |e: &nsh_core::element::Selection| {
+                                                                            inline_caret.replace(e.start);
+                                                                        },
                                                                     )
-                                                                    .child(
+                                                                    .on_submit(move |_: &str| {
+                                                                        inline_ref.blur();
+                                                                    })
+                                                                    .on_blur(move || {
+                                                                        if !actions_hovered.get_untracked()
+                                                                            && inline_draft
+                                                                                .get_untracked()
+                                                                                .is_some()
+                                                                        {
+                                                                            quick_commit(Change::Save);
+                                                                        }
+                                                                    })
+                                                                    .on_key_down(move |e: &KeyEvent| {
+                                                                        if e.key.as_ref() == "Escape" {
+                                                                            inline_draft.set(None);
+                                                                            inline_ref.blur();
+                                                                        }
+                                                                    })
+                                                                    .into_element()
+                                                                })
+                                                                .when_some(diff_orig, |v, orig| {
+                                                                    v.child(
                                                                         raw_line(
-                                                                            bottom_line,
-                                                                            11.5,
+                                                                            format!("原：{orig}"),
+                                                                            11.,
                                                                             t.subtle,
                                                                         )
+                                                                        .px(px(6.))
                                                                         .truncate(),
-                                                                    ),
-                                                            )
-                                                            .into_element()
-                                                        } else {
-                                                            editor(
-                                                                "字幕内容",
-                                                                "字幕内容",
-                                                                30.,
-                                                                move || {
-                                                                    inline_draft
-                                                                        .get()
-                                                                        .unwrap_or_else(|| {
-                                                                            initial_text.clone()
-                                                                        })
-                                                                },
-                                                                move |v| {
-                                                                    inline_draft
-                                                                        .set(Some(v.into()))
-                                                                },
-                                                            )
-                                                            .element_ref(&inline_ref)
-                                                            .flex_1()
-                                                            .min_w(px(0.))
-                                                            .h(px(30.))
-                                                            .border_color(rgba(0))
-                                                            .bg(rgba(0))
-                                                            .px(px(4.))
-                                                            .text_size(px(14.))
-                                                            .on_selection_change(
-                                                                move |e: &nsh_core::element::Selection| {
-                                                                    inline_caret.replace(e.start);
-                                                                },
-                                                            )
-                                                            .on_submit(move |_: &str| {
-                                                                inline_ref.blur();
-                                                            })
-                                                            .on_blur(move || {
-                                                                if !actions_hovered.get_untracked()
-                                                                    && inline_draft
-                                                                        .get_untracked()
-                                                                        .is_some()
-                                                                {
-                                                                    quick_commit(Change::Save);
-                                                                }
-                                                            })
-                                                            .on_key_down(move |e: &KeyEvent| {
-                                                                if e.key.as_ref() == "Escape" {
-                                                                    inline_draft.set(None);
-                                                                    inline_ref.blur();
-                                                                }
-                                                            })
-                                                            .into_element()
-                                                        })
+                                                                    )
+                                                                }),
+                                                        )
                                                         .when_some(warn_badge, |v, m| {
                                                             let lbl = if m.interpolated {
                                                                 "插值".to_owned()
@@ -1613,18 +2281,21 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
         position: player.map(|p| p.position).unwrap_or_else(|| signal(0)),
         full: s.layout.get_untracked() == Layout::Pro,
         row: signal(48.),
-        zoom: signal(2),
-        amplitude: signal(2),
+        wave_height: signal(DEFAULT_WAVE_HEIGHT),
+        zoom: signal(DEFAULT_ZOOM_IDX),
+        amplitude: signal(DEFAULT_AMP_IDX),
         selected: signal(doc.edit.with_untracked(|v| v.as_ref().map(|e| e.index))),
+        hovered: signal(None),
+        block_edit: signal(None),
         seen_revision: stored(doc.revision.get_untracked()),
         list: element_ref(),
         ruler: element_ref(),
-        zoom_handled_at: stored(None),
     };
     effect(move || {
         let rev = doc.revision.get();
         if rev != ctl.seen_revision.replace(rev) {
             ctl.selected.set(None);
+            ctl.block_edit.set(None);
         }
     });
     let raw = signal(false);
@@ -1662,7 +2333,14 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
             return;
         }
         if let Some(p) = player {
-            on_key("space", move |_| p.toggle())
+            nsh_core::element::on_key_with(
+                "space",
+                nsh_core::element::KeyOptions {
+                    over_focused: nsh_core::keymap::OverFocused::Pointer,
+                    ..Default::default()
+                },
+                move |_| p.toggle(),
+            );
         }
         on_key("mod+z", move |_| undo(false));
         on_key("mod+shift+z", move |_| undo(true));
@@ -1791,6 +2469,73 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                                 .text_color(rgb(t.muted)),
                         ),
                 )
+                .child(dynamic(move || {
+                    if s.is_optimizing() {
+                        let st = s.status.get();
+                        let label = if st.is_empty() {
+                            "正在 AI 优化…".to_owned()
+                        } else {
+                            st
+                        };
+                        return view()
+                            .flex_none()
+                            .rounded(px(4.))
+                            .bg(rgb(t.soft))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .child(raw_line(label, 11., t.accent).truncate());
+                    }
+                    let Some(diff) = doc.recording.with(|r| r.optimize_diff.clone()) else {
+                        return view();
+                    };
+                    let total_hits = diff.changed_cues
+                        + diff.timeline_refined
+                        + diff.pacing_adjusted
+                        + usize::from(diff.translated);
+                    if total_hits == 0 {
+                        return view();
+                    }
+                    let show = s.optimize_show_diff.get();
+                    let summary = if diff.translated && diff.changed_cues > 0 {
+                        format!("AI 已优化 · {} 处 · 双语", diff.changed_cues)
+                    } else if diff.translated {
+                        "AI 已翻译双语".to_owned()
+                    } else if diff.timeline_refined > 0 && diff.changed_cues > 0 {
+                        format!(
+                            "AI 已优化 · 改 {} 处 · 贴合 {} 条",
+                            diff.changed_cues, diff.timeline_refined
+                        )
+                    } else if diff.timeline_refined > 0 {
+                        format!("波形已贴合 {} 条", diff.timeline_refined)
+                    } else {
+                        format!("AI 已优化 {} 处", diff.changed_cues.max(diff.pacing_adjusted))
+                    };
+                    view()
+                        .flex_none()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded(px(4.))
+                        .bg(rgb(blend(t.bg, t.success, 14)))
+                        .px(px(7.))
+                        .py(px(2.))
+                        .child(line(summary, 11., t.success))
+                        .when(!diff.translated && diff.changed_cues > 0, |v| {
+                            v.child(
+                                action(
+                                    if show { "隐藏对比" } else { "对比" },
+                                    move || s.optimize_show_diff.update(|v| *v = !*v),
+                                )
+                                .h(px(18.))
+                                .px(px(4.))
+                                .child(line(
+                                    if show { "隐藏对比" } else { "对比" },
+                                    10.5,
+                                    t.success,
+                                )),
+                            )
+                        })
+                }))
         }))
         .when(!full, |v| v.child(view().flex_1()))
         .child(when(
@@ -1832,55 +2577,6 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
     view()
         .min_h(px(0.))
         .when(!inline, |v| v.flex_1())
-        .on_wheel(move |e: &WheelEvent| {
-            let zoom_mod = timeline_zoom_modifier(e.modifiers);
-            if !zoom_mod && !e.modifiers.alt {
-                return;
-            }
-            if ctl
-                .zoom_handled_at
-                .with(|at| at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(10)))
-            {
-                return;
-            }
-            let delta = e.delta.points(px(32.));
-            let shift = if delta.x.0.abs() > delta.y.0.abs() {
-                delta.x.0
-            } else {
-                delta.y.0
-            };
-            if shift == 0. {
-                return;
-            }
-            let next = |n: usize| {
-                if shift < 0. {
-                    (n + 1).min(ZOOM.len() - 1)
-                } else {
-                    n.saturating_sub(1)
-                }
-            };
-            if zoom_mod {
-                ctl.zoom.update(|z| *z = next(*z));
-            } else if e.modifiers.alt {
-                ctl.amplitude.update(|a| *a = next(*a));
-            }
-        })
-        .child(when(
-            move || {
-                !imported
-                    && s.timed_subtitles()
-                    && s.prefs.with(|p| p.uses_service(engine::Task::Optimize))
-            },
-            move || {
-                line(
-                    "AI 优化会分段发送字幕和热词到云端，可能产生费用。",
-                    12.,
-                    t.muted,
-                )
-                .mx(px(20.))
-                .mt(px(6.))
-            },
-        ))
         .when(full, |v| {
             v.bg(t.surface_bg())
                 .rounded(px(8.))
@@ -1890,37 +2586,75 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                 .child(ctl.controls())
         })
         .child(header)
-        .child(dynamic(move || {
-            if raw.get() || !valid.get() {
-                return view()
-                    .flex_1()
-                    .p(px(12.))
-                    .child(editor(
-                        "全文",
-                        "每条字幕一行",
-                        180.,
-                        move || doc.text.get(),
-                        move |v| doc.text.set(v.into()),
-                    ))
-                    .child(line(
-                        "每条字幕保留一行，行数一致后可切回时间轴。",
-                        12.,
-                        t.muted,
-                    ))
-                    .child(
-                        button("时间轴", false, move || {
-                            if s.finish_caption() {
-                                raw.set(false)
-                            }
-                        })
-                        .disabled(move || !valid.get()),
-                    );
-            }
+        .child(
             view()
-                .when(!inline, |v| v.flex_1().min_h(px(0.)))
-                .child(ctl.ruler())
-                .child(ctl.rows(inline))
-        }))
+                .relative()
+                .min_h(px(0.))
+                .when(!inline, |v| v.flex_1())
+                .child(dynamic(move || {
+                    if raw.get() || !valid.get() {
+                        return view()
+                            .flex_1()
+                            .p(px(12.))
+                            .child(editor(
+                                "全文",
+                                "每条字幕一行",
+                                180.,
+                                move || doc.text.get(),
+                                move |v| doc.text.set(v.into()),
+                            ))
+                            .child(line(
+                                "每条字幕保留一行，行数一致后可切回时间轴。",
+                                12.,
+                                t.muted,
+                            ))
+                            .child(
+                                button("时间轴", false, move || {
+                                    if s.finish_caption() {
+                                        raw.set(false)
+                                    }
+                                })
+                                .disabled(move || !valid.get()),
+                            );
+                    }
+                    view()
+                        .when(!inline, |v| v.flex_1().min_h(px(0.)))
+                        .child(ctl.ruler())
+                        .child(ctl.rows(inline))
+                }))
+                .child(when(
+                    move || s.is_optimizing(),
+                    move || {
+                        let t = theme();
+                        view()
+                            .absolute()
+                            .inset(px(0.))
+                            .z_index(40)
+                            .bg(rgba((t.bg << 8) | if dark() { 0xE0 } else { 0xE6 }))
+                            .when(t.glass, |v| v.backdrop_blur(px(8.)))
+                            .items_center()
+                            .justify_center()
+                            .gap(px(12.))
+                            .px(px(24.))
+                            .child(
+                                view()
+                                    .flex_none()
+                                    .h(px(140.))
+                                    .child(crate::demo::weave(s, "正在 AI 优化字幕…")),
+                            )
+                            .child(line(
+                                "正在结合逐字时间戳深度思考与精修，请稍候…",
+                                12.,
+                                t.subtle,
+                            ))
+                            .child(
+                                secondary("取消优化", move || s.cancel_optimization())
+                                    .h(px(30.))
+                                    .px(px(14.)),
+                            )
+                    },
+                )),
+        )
         .when(imported && player.is_none(), |v| {
             v.child(
                 view()
@@ -1975,12 +2709,12 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
                     .child(exports(s, false, true)),
             )
         })
-        .when_some(player.filter(|_| !full), |v, p| v.child(p.bar(doc)))
+        .when_some(player.filter(|_| !full), |v, p| v.child(p.bar(doc, false)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{drag, parse_clock, precise_clock};
+    use super::{auto_waveform_gain, drag, parse_clock, precise_clock, replace_cue_layer};
     #[test]
     fn time_input_accepts_fractional_seconds_and_hours() {
         assert_eq!(parse_clock(&precise_clock(3723456)), Some(3723456));
@@ -1995,5 +2729,27 @@ mod tests {
         assert_eq!(change(-1, 900), (900, 1000));
         assert_eq!(change(1, -1000), (500, 600));
         assert_eq!(change(0, -5000), (100, 600));
+    }
+    #[test]
+    fn auto_waveform_gain_boosts_quiet_audio_and_preserves_loud_audio() {
+        let quiet = vec![0.0, 0.02, 0.12, 0.15, 0.10, 0.14, 0.08, 0.15];
+        let gain_quiet = auto_waveform_gain(&quiet);
+        assert!(gain_quiet > 4.0 && gain_quiet <= 8.0);
+
+        let loud = vec![0.1, 0.6, 0.9, 0.95, 0.88];
+        assert!((auto_waveform_gain(&loud) - 1.0).abs() < 1e-4);
+
+        let silence = vec![0.0, 0.0, 0.0];
+        assert!((auto_waveform_gain(&silence) - 1.0).abs() < 1e-4);
+    }
+    #[test]
+    fn replace_cue_layer_updates_target_layer_and_preserves_other_layer() {
+        let cue = "Hello world\u{2028}你好世界";
+        assert_eq!(replace_cue_layer(cue, 0, "Hi there"), "Hi there\n你好世界");
+        assert_eq!(
+            replace_cue_layer(cue, 1, "世界你好"),
+            "Hello world\n世界你好"
+        );
+        assert_eq!(replace_cue_layer("Single line", 0, "Updated"), "Updated");
     }
 }

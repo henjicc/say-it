@@ -258,7 +258,7 @@ pub fn polish_switch(s: Studio) -> View {
             });
         },
     )
-    .disabled(move || s.mode_locked())
+    .disabled(move || s.busy.get() == Some((Page::Dictation, Activity::Mic)))
 }
 
 fn ai(s: Studio, pro: bool) -> View {
@@ -673,7 +673,7 @@ pub(crate) fn asr_usage_issue(
                     });
                 }
                 return Some(UsageIssue {
-                    text: format!("{name} 的该识别模型已隐藏或不可用。"),
+                    text: format!("{name} 的该模型未启用，可直接点上方切换，或"),
                     is_err: false,
                     action: Some(("前往启用", tab, custom)),
                 });
@@ -696,7 +696,7 @@ pub(crate) fn asr_usage_issue(
                     });
                 }
                 return Some(UsageIssue {
-                    text: format!("{name} 的该识别模型已隐藏或不可用。"),
+                    text: format!("{name} 的该模型未启用，可直接点上方切换，或"),
                     is_err: false,
                     action: Some(("前往启用", tab, custom)),
                 });
@@ -722,7 +722,7 @@ pub(crate) fn asr_usage_issue(
                 }
                 if !p.asr_visibility.get(&m.id).copied().unwrap_or(true) {
                     return Some(UsageIssue {
-                        text: format!("{name} 的该识别模型已隐藏或不可用。"),
+                        text: format!("{name} 的该模型未启用，可直接点上方切换，或"),
                         is_err: false,
                         action: Some(("前往启用", tab, custom)),
                     });
@@ -983,7 +983,7 @@ fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> O
             }
             if !p.asr_visibility.get(m.id).copied().unwrap_or(true) {
                 return Some(UsageIssue {
-                    text: format!("{name} 的该模型已隐藏或不可用。"),
+                    text: format!("{name} 的该模型未启用，可直接点上方切换，或"),
                     is_err: false,
                     action: Some(("前往启用", tab, custom)),
                 });
@@ -1013,7 +1013,7 @@ fn task_usage_issue(p: &Preferences, installed: engine::Models, task: Task) -> O
             }
             if !p.asr_visibility.get(&m.id).copied().unwrap_or(true) {
                 return Some(UsageIssue {
-                    text: format!("{name} 的该模型已隐藏或不可用。"),
+                    text: format!("{name} 的该模型未启用，可直接点上方切换，或"),
                     is_err: false,
                     action: Some(("前往启用", tab, custom)),
                 });
@@ -1101,7 +1101,7 @@ fn live_interpret_usage_issue(p: &Preferences) -> Option<UsageIssue> {
     }
     if !p.asr_visibility.get(&m.id).copied().unwrap_or(true) {
         return Some(UsageIssue {
-            text: format!("{name} 的该模型已隐藏或不可用。"),
+            text: format!("{name} 的该模型未启用，可直接点上方切换，或"),
             is_err: false,
             action: Some(("前往启用", tab, custom)),
         });
@@ -1272,7 +1272,7 @@ pub fn model_actions(s: Studio) -> View {
                 let prefs = s.prefs.get_untracked();
                 s.downloads.refresh_extra();
                 s.downloads.refresh_online_catalog();
-                spawn(async move {
+                s.spawn_app(async move {
                     let res = nsh_core::element::blocking(move || {
                         let mut issues: Vec<(String, String)> =
                             crate::packs::verify_installed_hashes(&prefs)
@@ -1334,7 +1334,7 @@ pub fn model_folder(s: Studio) -> View {
                 .flex_row()
                 .flex_wrap()
                 .child(button("选择目录", true, move || {
-                    spawn(async move {
+                    s.spawn_app(async move {
                         match pick_paths(OpenDialog::folders()).await {
                             Ok(Some(paths)) => {
                                 if let Some(dir) = paths.first() {
@@ -2353,7 +2353,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                     let label = if pro { "打开文件夹" } else { "打开" };
                     action(label, move || {
                         let Some(dir) = s.meetings_dir() else { return };
-                        spawn(async move {
+                        s.spawn_app(async move {
                             if let Err(e) = std::fs::create_dir_all(&dir) {
                                 s.message.set(format!("无法打开录音文件夹：{e}"));
                                 return;

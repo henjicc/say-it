@@ -1010,7 +1010,7 @@ fn model_modals_overlay(
                         uninstalling.set(true);
                         let prefs = s.prefs.get_untracked();
                         let name_done = name.clone();
-                        spawn(async move {
+                        s.spawn_app(async move {
                             let res = nsh_core::element::blocking(move || {
                                 pack.uninstall(&prefs)
                                     .map(|()| crate::engine::Models::detect(&prefs))
@@ -1063,7 +1063,7 @@ fn model_modals_overlay(
                         let id_bg = id_rm.clone();
                         let id_done = id_rm.clone();
                         let name_done = name.clone();
-                        spawn(async move {
+                        s.spawn_app(async move {
                             let res = nsh_core::element::blocking(move || {
                                 crate::packs::Manager::remove_extra_pack_files(&id_bg)
                             })
@@ -1234,7 +1234,7 @@ fn model_modals_overlay(
                             unpin_modal.set(None);
                             return;
                         }
-                        spawn(async move {
+                        s.spawn_app(async move {
                             let res = nsh_core::element::blocking(move || {
                                 residency::mode_changed(pack, next, release);
                             })
@@ -1273,7 +1273,7 @@ fn model_modals_overlay(
                             unpin_modal.set(None);
                             return;
                         }
-                        spawn(async move {
+                        s.spawn_app(async move {
                             let res = nsh_core::element::blocking(move || {
                                 residency::mode_changed_extra(&id_run, next, release);
                             })

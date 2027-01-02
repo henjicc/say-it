@@ -361,9 +361,14 @@ pub struct ImeRuntime {
     pub neural_error: Signal<String>,
     pub dedicated_model: Signal<Option<String>>,
     pub dedicated_model_error: Signal<String>,
+    owner: nsh_core::element::Owner,
 }
 
 impl ImeRuntime {
+    fn spawn_root<T: 'static>(self, future: impl std::future::Future<Output = T> + 'static) {
+        let _ = self.owner.run(|| spawn(future));
+    }
+
     pub fn new(preview: bool) -> Self {
         let blocked = ime_isolation_block_reason().is_some();
         Self {
@@ -386,6 +391,7 @@ impl ImeRuntime {
             neural_error: signal(String::new()),
             dedicated_model: signal(None),
             dedicated_model_error: signal(String::new()),
+            owner: nsh_core::element::Owner::current(),
         }
     }
 
@@ -475,7 +481,7 @@ impl ImeRuntime {
 
     fn apply_settings(self, next: ImeSettings) {
         let host_settings = build_host_settings(&next);
-        spawn(async move {
+        self.spawn_root(async move {
             let res = nsh_core::element::blocking(move || {
                 let host = ime_host();
                 if !host.is_running() {
@@ -507,7 +513,7 @@ impl ImeRuntime {
     }
 
     fn apply_snippets(self, items: Vec<ImeSnippet>) {
-        spawn(async move {
+        self.spawn_root(async move {
             let _ = nsh_core::element::blocking(move || {
                 if let Some(host) = IME_HOST.get()
                     && host.is_running()
@@ -544,7 +550,7 @@ impl ImeRuntime {
         epoch: u64,
         mut ev_rx: tokio::sync::mpsc::UnboundedReceiver<HostUiEvent>,
     ) {
-        spawn(async move {
+        self.spawn_root(async move {
             loop {
                 if self.host_gen.get() != epoch {
                     break;
@@ -651,7 +657,7 @@ impl ImeRuntime {
         let callbacks = build_host_callbacks(self.context_snapshot.get(), ev_tx);
         self.attach_host_event_listener(s, epoch, ev_rx);
 
-        spawn(async move {
+        self.spawn_root(async move {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let work = nsh_core::element::blocking(move || {
                 let _guard = HOST_LIFECYCLE_LOCK
@@ -780,7 +786,7 @@ impl ImeRuntime {
         let callbacks = build_host_callbacks(self.context_snapshot.get(), ev_tx);
         self.attach_host_event_listener(s, epoch, ev_rx);
 
-        spawn(async move {
+        self.spawn_root(async move {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let work = nsh_core::element::blocking(move || {
                 // 先执行下载与提权注册，失败时不破坏原有运行态；确认成功后替换进程内输入法宿主。
@@ -920,7 +926,7 @@ impl ImeRuntime {
         self.error.try_set(String::new());
         self.phase.try_set("unregistering".into());
         self.progress.try_set(None);
-        spawn(async move {
+        self.spawn_root(async move {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let work = nsh_core::element::blocking(move || {
                 // 先提权卸载，用户取消 UAC 或卸载失败时不提前杀死正在工作的输入法服务。

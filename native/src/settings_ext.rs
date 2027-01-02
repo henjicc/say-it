@@ -2378,7 +2378,7 @@ pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str
     let tag_owned = tag.to_owned();
     let meta_owned = meta.to_owned();
     if effective_data_dir().is_some() {
-        spawn(async move {
+        s.spawn_app(async move {
             let _ = nsh_core::element::blocking(move || {
                 let Ok(_write_guard) = try_enter_data_write() else {
                     return;
@@ -2859,7 +2859,7 @@ pub fn copy_diagnostic_summary(s: Studio, feedback: Option<Signal<String>>) {
         }
         return;
     }
-    spawn(async move {
+    s.spawn_app(async move {
         let ok = !matches!(
             nsh_core::element::set_clipboard_text(summary).await,
             nsh_core::element::ClipboardWrite::Failed
@@ -3118,7 +3118,7 @@ pub fn export_diagnostic_bundle_dialog(
         "summary": summary,
     });
     let meta_bytes = serde_json::to_vec_pretty(&meta).unwrap_or_default();
-    spawn(async move {
+    s.spawn_app(async move {
         let dialog = SaveDialog::new()
             .file_name("say-it-diagnostics.zip")
             .filter(FileFilter::new("ZIP 压缩包", ["zip"]));
@@ -3249,7 +3249,7 @@ pub fn check_updates_now(s: Studio, manual: bool) {
                 u.error.clear();
             }
         });
-        spawn(async move {
+        s.spawn_app(async move {
             let mut waited = 0u32;
             let mut timed_out = false;
             while !s.exiting.get() && s.update_gen.get() == my_gen {
@@ -3337,7 +3337,7 @@ pub fn check_updates_now(s: Studio, manual: bool) {
             u.error.clear();
         }
     });
-    spawn(async move {
+    s.spawn_app(async move {
         let res = nsh_core::element::blocking(move || {
             engine::cloud::updater_check(version, channel, dir)
         })
@@ -3502,7 +3502,7 @@ fn start_update_download(s: Studio) {
         u.installer_opened = false;
         u.error.clear();
     });
-    spawn(async move {
+    s.spawn_app(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel_run = cancel.clone();
         let work = nsh_core::element::blocking(move || {
@@ -3620,7 +3620,7 @@ fn install_downloaded_update(s: Studio) {
         u.installing = true;
         u.error.clear();
     });
-    spawn(async move {
+    s.spawn_app(async move {
         let product_id = wire.product_id.clone();
         let channel = wire.channel.clone();
         let filename = wire.filename.clone();
@@ -3815,7 +3815,7 @@ pub fn data_dir_dialog(
                                             return;
                                         }
                                         error.set(String::new());
-                                        spawn(async move {
+                                        s.spawn_app(async move {
                                             if let Ok(Some(paths)) =
                                                 pick_paths(OpenDialog::folders()).await
                                                 && let Some(picked) = paths.into_iter().next()
@@ -3949,7 +3949,7 @@ pub fn data_dir_dialog(
                         let target = normalize_user_input_path(&raw);
                         let default_root = st.default_root;
                         let active_root = st.active_root;
-                        spawn(async move {
+                        s.spawn_app(async move {
                             s.pause_and_drain_mcp().await;
                             #[cfg(windows)]
                             let had_ime = s.ime.is_running();
@@ -4090,7 +4090,7 @@ pub fn data_root_section(s: Studio) -> View {
         is_error.try_set(false);
         let default_root = st.default_root.clone();
         let active_root = st.active_root.clone();
-        spawn(async move {
+        s.spawn_app(async move {
             s.pause_and_drain_mcp().await;
             #[cfg(windows)]
             let had_ime = s.ime.is_running();
@@ -4196,7 +4196,7 @@ pub fn data_root_section(s: Studio) -> View {
                                         return;
                                     }
                                     let run_pick = run_migrate_pick.clone();
-                                    spawn(async move {
+                                    s.spawn_app(async move {
                                         if let Ok(Some(paths)) =
                                             pick_paths(OpenDialog::folders()).await
                                             && let Some(picked) = paths.into_iter().next()
@@ -4455,7 +4455,7 @@ pub fn mcp_section(s: Studio) -> View {
                                 });
                             (records, history_enabled, save_history, persona)
                         });
-                        spawn(async move {
+                        s.spawn_app(async move {
                             let res = nsh_core::element::blocking(move || {
                                 let _write_guard = try_enter_data_write()?;
                                 let dir = cached_effective_data_dir()
@@ -4535,7 +4535,7 @@ pub fn mcp_section(s: Studio) -> View {
                                     if json.is_empty() {
                                         return;
                                     }
-                                    spawn(async move {
+                                    s.spawn_app(async move {
                                         match set_clipboard_text(json).await {
                                             ClipboardWrite::Failed => {
                                                 s.message.set("无法复制到系统剪贴板".into())
@@ -4562,7 +4562,7 @@ pub fn mcp_section(s: Studio) -> View {
                                 "一键分析提示词",
                                 action("复制提示词", move || {
                                     let localized = crate::i18n::t(crate::mcp::ANALYSIS_PROMPT).into_owned();
-                                    spawn(async move {
+                                    s.spawn_app(async move {
                                         match set_clipboard_text(localized).await {
                                             ClipboardWrite::Failed => {
                                                 s.message.set("无法复制到系统剪贴板".into())
@@ -4683,7 +4683,7 @@ pub fn update_section(s: Studio) -> View {
                         })
                         .when(!UPDATER_INSTALL_SUPPORTED, |v| {
                             v.child(secondary("发布页", move || {
-                                spawn(async move {
+                                s.spawn_app(async move {
                                     if !nsh_core::element::open_url(RELEASES_PAGE).await {
                                         s.message.set("无法打开发布页面".into());
                                     }
@@ -5319,7 +5319,7 @@ pub fn update_dialog(s: Studio) -> View {
                     |v, folder| {
                         v.child(secondary("打开目录", move || {
                             let target = folder.clone();
-                            spawn(async move {
+                            s.spawn_app(async move {
                                 let _ = nsh_core::element::open_path(target).await;
                             });
                         }))
@@ -5327,7 +5327,7 @@ pub fn update_dialog(s: Studio) -> View {
                 )
                 .child(secondary("网页下载", move || {
                     let link = url.clone();
-                    spawn(async move {
+                    s.spawn_app(async move {
                         if !nsh_core::element::open_url(&link).await {
                             s.message.set("无法打开发布页面".into());
                         }
@@ -6169,7 +6169,7 @@ pub fn diagnostics_panel(s: Studio) -> View {
                             }
                             dir
                         };
-                        spawn(async move {
+                        s.spawn_app(async move {
                             if let Err(e) = nsh_core::element::open_path(dir).await {
                                 s.message.set(format!("无法打开日志目录：{e}"));
                             }
@@ -6992,7 +6992,7 @@ pub fn reset_data_dialog(s: Studio) -> View {
                             crate::lexicon_panel::invalidate_binding(s, true);
                             s.resetting.set(true);
                             err_msg.set(String::new());
-                            spawn(async move {
+                            s.spawn_app(async move {
                                 // 重置前必须关闭插件登录窗口与输入法服务，并排空 MCP 异步写队列，避免旧数据回写磁盘或复活回内存。
                                 s.pause_and_drain_mcp().await;
                                 s.plugins.close_login_and_wait(None).await;

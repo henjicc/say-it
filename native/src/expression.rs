@@ -182,12 +182,13 @@ impl Profile {
                         std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
                     let output = match service {
                         Some(svc) => engine::local_runtime()?.block_on(
-                            services::complete_for_dictation(
+                            services::complete_with_thinking(
                                 &svc,
                                 dir,
                                 SUMMARY_INSTRUCTION,
                                 &prompt,
                                 &prefs,
+                                Some(services::Thinking::High),
                                 &never,
                             ),
                         )?,
@@ -351,18 +352,13 @@ pub(super) fn panel(s: Studio) -> View {
         let samples = evidence.get();
         let is_local_custom = cloud_model.as_ref().is_some_and(service_is_local_endpoint);
         let notice = match &cloud_model {
-            Some(model) if is_local_custom => format!(
-                "将使用 {} 基于最近 {} 条修改证据总结你的表达偏好草稿（本地接口、不产生费用），生成后需你确认才会生效。",
-                model.title(),
-                samples.pairs.len()
-            ),
             Some(model) => format!(
-                "将使用 {} 基于最近 {} 条修改证据总结你的表达偏好草稿（可能产生少量费用），生成后需你确认才会生效。",
+                "将使用 {} 基于最近 {} 条修改证据总结你的表达偏好草稿，生成后需你确认才会生效。",
                 model.title(),
                 samples.pairs.len()
             ),
             None => format!(
-                "将使用本机整理模型基于最近 {} 条修改证据总结你的表达偏好草稿（不联网、不产生费用），生成后需你确认才会生效。",
+                "将使用本机整理模型基于最近 {} 条修改证据总结你的表达偏好草稿，生成后需你确认才会生效。",
                 samples.pairs.len()
             ),
         };

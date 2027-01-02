@@ -313,7 +313,7 @@ fn schedule_push_internal(s: Studio, edited: bool) {
         s.lexicon.phase.set(SyncPhase::Pending);
         s.lexicon.message.set("待同步".into());
     }
-    spawn(async move {
+    s.spawn_app(async move {
         timer(std::time::Duration::from_millis(1200)).await;
         let Some((cur_binding, _, _, sync_avail)) = try_sync_snapshot(s) else {
             return;
@@ -390,7 +390,7 @@ fn push_now(s: Studio) {
     });
     let empty = hotwords.is_empty();
     let dir = crate::services::directory();
-    spawn(async move {
+    s.spawn_app(async move {
         let outcomes = nsh_core::element::blocking(move || {
             let mut results = Vec::new();
             for target in targets {
@@ -559,7 +559,7 @@ fn pull_now(s: Studio) {
     let target_id = target.id.clone();
     let target_name = target.display_name.clone();
     let is_builtin_bailian = target.ext.is_none() && target.id == "bailian";
-    spawn(async move {
+    s.spawn_app(async move {
         let outcome = nsh_core::element::blocking(move || {
             if let Some(ext) = &target.ext {
                 crate::engine::cloud::customization_sync_plugin(
@@ -700,7 +700,7 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
         .prefs
         .with_untracked(|p| (p.bailian_vocab_ids.clone(), p.clone(), sync_providers_for(p)));
     let dir = crate::services::directory();
-    spawn(async move {
+    s.spawn_app(async move {
         let outcomes = nsh_core::element::blocking(move || {
             let mut results = Vec::new();
             for target in targets {

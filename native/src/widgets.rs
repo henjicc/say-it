@@ -14,6 +14,7 @@ pub struct Theme {
     pub subtle: u32,
     pub faint: u32,
     pub surface: u32,
+    pub subpanel: u32,
     pub hover: u32,
     pub row_hover: u32,
     pub fg: u32,
@@ -126,7 +127,7 @@ impl Theme {
         glass: bool,
     ) -> Self {
         let a = colors.accent;
-        let base = if dark { 0x121212 } else { 0xf8f9fb };
+        let base = if dark { 0x111113 } else { 0xfafafb };
         let bg = if colors.soft {
             mix(a, base, 0.98)
         } else {
@@ -135,8 +136,13 @@ impl Theme {
                 .filter(|&c| same_tone(c, dark))
                 .unwrap_or(base)
         };
-        let surface = if dark { mix(bg, WHITE, 0.038) } else { WHITE };
-        let overlay = if dark { mix(bg, WHITE, 0.056) } else { WHITE };
+        let surface = if dark { mix(bg, WHITE, 0.042) } else { WHITE };
+        let overlay = if dark { mix(bg, WHITE, 0.058) } else { WHITE };
+        let subpanel = if dark {
+            mix(bg, WHITE, 0.082)
+        } else {
+            mix(bg, 0x0f172a, 0.032)
+        };
         let toward = if dark { WHITE } else { 0 };
         let mut accent = a;
         for tint in [0., 0.18] {
@@ -150,27 +156,28 @@ impl Theme {
             control: Control::new(a),
             bg,
             surface,
+            subpanel,
             overlay,
             accent,
             soft,
-            stage: mix(bg, 0, if dark { 0.16 } else { 0.022 }),
-            strong: mix(bg, edge, if dark { 0.12 } else { 0.085 }),
-            hover: mix(bg, edge, if dark { 0.078 } else { 0.045 }),
-            row_hover: mix(bg, edge, if dark { 0.038 } else { 0.036 }),
-            line: mix(bg, edge, if dark { 0.085 } else { 0.09 }),
-            edge: mix(bg, edge, if dark { 0.16 } else { 0.17 }),
-            soft_border: blend(soft, accent, if dark { 34 } else { 28 }),
-            fg: if dark { 0xf0f0f0 } else { 0x0f172a },
-            muted: if dark { 0xb8b8b8 } else { 0x3b495e },
+            stage: mix(bg, if dark { 0 } else { 0x0f172a }, if dark { 0.20 } else { 0.032 }),
+            strong: mix(bg, edge, if dark { 0.12 } else { 0.08 }),
+            hover: mix(bg, edge, if dark { 0.072 } else { 0.042 }),
+            row_hover: mix(bg, edge, if dark { 0.036 } else { 0.032 }),
+            line: mix(bg, edge, if dark { 0.068 } else { 0.068 }),
+            edge: mix(bg, edge, if dark { 0.12 } else { 0.115 }),
+            soft_border: blend(soft, accent, if dark { 30 } else { 24 }),
+            fg: if dark { 0xf2f3f5 } else { 0x111827 },
+            muted: if dark { 0xb4b7be } else { 0x475569 },
             subtle: ensure(
-                if dark { 0x8c8c8c } else { 0x526175 },
-                if dark { overlay } else { bg },
+                if dark { 0x868a94 } else { 0x5c6779 },
+                if dark { subpanel } else { bg },
                 toward,
             ),
-            faint: if dark { 0x5e5e5e } else { 0x8b98ab },
-            track: if dark { 0x383838 } else { 0xc2cbd6 },
-            well: if dark { 0x1a1a1a } else { 0xebeff5 },
-            selected: if dark { 0x272727 } else { WHITE },
+            faint: if dark { 0x5a5d66 } else { 0x8c96a6 },
+            track: if dark { 0x35373e } else { 0xcbd2dc },
+            well: if dark { 0x1a1b1e } else { 0xebeff5 },
+            selected: if dark { 0x26282e } else { WHITE },
             success: if dark { 0x34d399 } else { 0x059669 },
             warn: if dark { 0xfbbf24 } else { 0xd97706 },
             err: if dark { 0xf87171 } else { 0xdc2626 },
@@ -189,6 +196,13 @@ impl Theme {
             rgba((self.overlay << 8) | 0x3d)
         } else {
             rgb(self.surface)
+        }
+    }
+    pub fn subpanel_bg(self) -> nsh_core::Rgba {
+        if self.glass {
+            rgba((self.overlay << 8) | 0x52)
+        } else {
+            rgb(self.subpanel)
         }
     }
     pub fn overlay_bg(self) -> nsh_core::Rgba {
@@ -255,7 +269,7 @@ mod palette_tests {
             },
             true,
         );
-        assert_eq!(dark_opposite.bg, 0x121212);
+        assert_eq!(dark_opposite.bg, 0x111113);
     }
     #[test]
     fn custom_colors_keep_controls_and_accent_text_readable() {
@@ -754,12 +768,11 @@ pub fn confirm_modal_overlay(
         .justify_end()
         .items_center()
         .gap(px(8.))
-        .px(px(20.))
-        .py(px(12.))
-        .border_t_1()
-        .border_color(rgb(t.line))
+        .px(px(24.))
+        .pt(px(4.))
+        .pb(px(20.))
         .child(confirm_btn)
-        .child(cancel_primary_button("取消", true, on_cancel).h(px(26.)));
+        .child(cancel_primary_button("取消", true, on_cancel).h(px(28.)));
     let start = if reduce_motion() { 1. } else { 0. };
     let scrim = animated_value(start);
     let phase = animated_value(start);
@@ -796,7 +809,7 @@ pub fn confirm_modal_overlay(
             view()
                 .w_full()
                 .max_w(px(430.))
-                .rounded(px(10.))
+                .rounded(px(12.))
                 .border_1()
                 .border_color(rgb(t.edge))
                 .bg(t.overlay_bg())
@@ -809,18 +822,17 @@ pub fn confirm_modal_overlay(
                 .bind_translate_y(&offset)
                 .child(
                     view()
-                        .px(px(20.))
-                        .py(px(14.))
-                        .border_b_1()
-                        .border_color(rgb(t.line))
+                        .px(px(24.))
+                        .pt(px(20.))
+                        .pb(px(8.))
                         .child(line(title, 15., t.fg).font_weight(FontWeight::SEMIBOLD)),
                 )
                 .child(
                     view()
-                        .px(px(20.))
-                        .py(px(16.))
+                        .px(px(24.))
+                        .pb(px(16.))
                         .child(
-                            line(desc, 13., t.subtle)
+                            line(desc, 13., t.muted)
                                 .line_height(LineHeight::Multiple(1.6)),
                         ),
                 )
@@ -955,14 +967,22 @@ pub fn row_tooltip(label: &str, tooltip: impl IntoTooltip, control: impl IntoEle
 pub fn value(label: &str, chevron: &str, f: impl Fn() + 'static) -> View {
     let t = theme();
     action(label, f)
+        .justify_start()
         .px(px(6.))
         .mr(px(-6.))
         .gap(px(6.))
+        .min_w(px(0.))
         .max_w(relative(0.68))
+        .overflow_hidden()
         .tooltip(tip(label))
         .hover(move |v| v.bg(t.surface_bg()))
-        .child(line(label, 13., t.muted).min_w(px(0.)).truncate())
-        .child(glyph(chevron, t.muted, 14.))
+        .child(
+            line(label, 13., t.muted)
+                .flex_shrink(1.)
+                .min_w(px(0.))
+                .truncate(),
+        )
+        .child(view().flex_none().child(glyph(chevron, t.muted, 14.)))
 }
 pub fn checkbox(
     label: &str,
@@ -1575,6 +1595,41 @@ pub fn editor(
                 .outline(px(2.))
                 .outline_color(rgb(t.soft))
         })
+}
+
+/// 字幕列表行内单层编辑框：无阴影、无悬停深色框与颜色过渡延迟，避免点击聚焦时出现黑蓝双闪。
+pub fn inline_editor(
+    label: &str,
+    placeholder: impl IntoReactive<String>,
+    height: f32,
+    read: impl Fn() -> String + 'static,
+    write: impl Fn(&str) + 'static,
+) -> Input {
+    let t = theme();
+    let placeholder = match placeholder.into_reactive() {
+        Reactive::Static(s) => Reactive::Static(crate::i18n::t(&s).into_owned()),
+        Reactive::Bound(f) => {
+            Reactive::Bound(std::rc::Rc::new(move || crate::i18n::t(&f()).into_owned()))
+        }
+    };
+    input()
+        .label(crate::i18n::t(label).into_owned())
+        .value(read)
+        .on_change(move |value: &str| write(value))
+        .multiline(false)
+        .placeholder(placeholder)
+        .font_family(FONT)
+        .text_size(px(14.))
+        .line_height(LineHeight::Multiple(1.45))
+        .text_color(rgb(t.fg))
+        .h(px(height))
+        .bg(rgba(0))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgba(0))
+        .px(px(6.))
+        .py(px(3.))
+        .focus(move |v| v.bg(t.surface_bg()).border_color(rgb(t.accent)))
 }
 pub fn icon(page: Page, color: u32, size: f32) -> impl IntoElement {
     glyph(icon_path(page), color, size)

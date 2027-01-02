@@ -48,7 +48,12 @@ import {
   VOLCENGINE_MT_PRESET,
 } from '@henjicc/ai-sdk/capabilities/translation/volcengine'
 import { findModelIcon, findProviderIcon, renderBrandIconSvg } from '@henjicc/ai-sdk/icons'
-import { LLM_PROVIDER_PRESETS } from '@henjicc/ai-sdk/llm'
+import {
+  DEEPSEEK_OFFICIAL_FLASH_ALIASES,
+  LLM_MODEL_CATALOG_ENTRIES,
+  LLM_PROVIDER_PRESETS,
+  normalizeCatalogModelId,
+} from '@henjicc/ai-sdk/llm'
 import { estimateAudioDurationCost } from '@henjicc/ai-sdk/pricing'
 import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
@@ -249,3 +254,32 @@ writeFileSync(
   path.join(outDir, 'file-recognition-limits.json'),
   JSON.stringify(fileLimitsByModel)
 )
+
+// 4. 大模型上下文窗口与最大输出 Token 上限（来自 @henjicc/ai-sdk/llm 目录单一事实源）
+const llmLimits = {}
+const registerLlmLimit = (rawId, contextWindow, maxOutputTokens) => {
+  if (!rawId) return
+  if (typeof contextWindow !== 'number' && typeof maxOutputTokens !== 'number') return
+  const key = normalizeCatalogModelId(rawId)
+  if (!key) return
+  llmLimits[key] = {
+    contextWindow: typeof contextWindow === 'number' ? contextWindow : null,
+    maxOutputTokens: typeof maxOutputTokens === 'number' ? maxOutputTokens : null,
+  }
+}
+for (const entry of [...LLM_MODEL_CATALOG_ENTRIES, ...DEEPSEEK_OFFICIAL_FLASH_ALIASES]) {
+  registerLlmLimit(entry.id, entry.contextWindow, entry.maxOutputTokens)
+  for (const alias of entry.aliases || []) {
+    registerLlmLimit(alias, entry.contextWindow, entry.maxOutputTokens)
+  }
+  if (entry.snapshots) {
+    for (const [snapId, snap] of Object.entries(entry.snapshots)) {
+      registerLlmLimit(
+        snapId,
+        snap.contextWindow ?? entry.contextWindow,
+        snap.maxOutputTokens ?? entry.maxOutputTokens,
+      )
+    }
+  }
+}
+writeFileSync(path.join(outDir, 'llm-limits.json'), JSON.stringify(llmLimits))
