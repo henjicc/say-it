@@ -7199,8 +7199,85 @@ fn formal_state_had_assistant_screen_vision(state: &Value) -> bool {
         == Some(true)
 }
 
-/// 仅在首次 WebView→Native 迁移且旧版明确开启了提问看屏截图时，将授权精确迁给迁移后当前选用的那个视觉问答模型；
-/// 旧版未开启、纯本地模式或选用模型无视觉能力时绝不授予授权。
+/// 解析旧版 2.2.12 智能助手问答实际选用的在线/ACP 供应商 ID 与模型名：
+/// - 单独指定时按 `assistantPrefs.ask`（`llmModel` 留空时回退该 profile 的 `config.model`）；
+/// - 跟随默认（缺省、空串或 `"default"`）时按旧版默认大模型 `providers.defaults.llm`；
+/// - 指向插件、本地模型、已停用/已删除供应商或缺失模型名时返回 `None`，绝不把看屏授权错授给其他模型。
+fn formal_ask_expected_service(state: &Value) -> Option<(String, String)> {
+    let ask = value_at(state, &["app_settings", "assistantPrefs", "ask"])
+        .or_else(|| value_at(state, &["assistant", "ask"]));
+    let ask_pid = ask
+        .and_then(|v| v.get("llmProviderId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let ask_model = ask
+        .and_then(|v| v.get("llmModel"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+
+    let profile = if ask_pid.is_empty() || ask_pid == "default" {
+        default_profile(state, "llm")?
+    } else {
+        formal_providers(state)?
+            .get("profiles")?
+            .as_array()?
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_str).map(str::trim) == Some(ask_pid))?
+    };
+
+    if profile.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let profile_id = profile
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let kind = profile
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !(kind.starts_with("llm:") || kind.starts_with("sdk:") || kind.starts_with("acp:")) {
+        return None;
+    }
+
+    let config = &profile["config"];
+    let model = (!ask_model.is_empty())
+        .then_some(ask_model)
+        .or_else(|| {
+            config
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            kind.starts_with("acp:")
+                .then(|| {
+                    config
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter().find_map(|item| {
+                                item.get("name")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| item.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
+                        })
+                })
+                .flatten()
+        })?;
+
+    Some((profile_id.to_owned(), model.to_owned()))
+}
+
+/// 仅在首次 WebView→Native 迁移、旧版明确开启看屏，且当前实际解析出的问答服务与旧版问答选用的
+/// 供应商与模型精确一致时，才授予看屏授权；对不上、缺模型、指向插件或已删除供应商时一律不授予。
 fn grant_migrated_assistant_vision(
     imported: &mut Preferences,
     state: &Value,
@@ -7213,9 +7290,18 @@ fn grant_migrated_assistant_vision(
     {
         return false;
     }
+    let Some((expected_pid, expected_model)) = formal_ask_expected_service(state) else {
+        return false;
+    };
     let Some(ask_svc) = imported.service(crate::engine::Task::Ask).cloned() else {
         return false;
     };
+    if ask_svc.endpoint.starts_with("plugin:")
+        || ask_svc.provider_id.as_deref() != Some(expected_pid.as_str())
+        || ask_svc.model.trim() != expected_model.as_str()
+    {
+        return false;
+    }
     if !imported.ask_capabilities_for(&ask_svc).vision {
         return false;
     }
@@ -11379,15 +11465,24 @@ mod tests {
         use crate::engine::Task;
 
         let svc_v1 = Service {
-            id: "svc-gpt4o".into(),
+            id: "provider:llm-openai:gpt-4o".into(),
+            provider_id: Some("llm-openai".into()),
             endpoint: "https://api.openai.com/v1/chat/completions".into(),
             model: "gpt-4o".into(),
             ..Default::default()
         };
         let svc_v2 = Service {
-            id: "svc-claude".into(),
+            id: "provider:llm-anthropic:claude-sonnet-4".into(),
+            provider_id: Some("llm-anthropic".into()),
             endpoint: "https://api.anthropic.com/v1/messages".into(),
             model: "claude-sonnet-4".into(),
+            ..Default::default()
+        };
+        let svc_custom = Service {
+            id: "provider:llm-custom-vis:gpt-4o-mini".into(),
+            provider_id: Some("llm-custom-vis".into()),
+            endpoint: "https://custom.example.invalid/v1/chat/completions".into(),
+            model: "gpt-4o-mini".into(),
             ..Default::default()
         };
 
@@ -11403,28 +11498,143 @@ mod tests {
             p
         };
 
-        // 1. 旧版明确开启看屏：只授权迁移时选用的 gpt-4o，不授权其他视觉模型，重启收敛仍开启
-        let enabled_state = serde_json::json!({
-            "app_settings": { "assistantPrefs": { "screenVisionEnabled": true } }
+        // 1. 单独指定（内置视觉模型）与跟随默认两种正常情况：仅授权实际选用的视觉模型，看屏保持开启
+        let explicit_state = serde_json::json!({
+            "providers": {
+                "defaults": { "llm": "llm-anthropic" },
+                "profiles": [
+                    {
+                        "id": "llm-openai",
+                        "kind": "llm:openai",
+                        "enabled": true,
+                        "config": { "model": "gpt-4o" }
+                    },
+                    {
+                        "id": "llm-anthropic",
+                        "kind": "llm:anthropic",
+                        "enabled": true,
+                        "config": { "model": "claude-sonnet-4" }
+                    }
+                ]
+            },
+            "app_settings": {
+                "assistantPrefs": {
+                    "screenVisionEnabled": true,
+                    "ask": { "llmProviderId": "llm-openai", "llmModel": "gpt-4o" }
+                }
+            }
         });
         let mut p1 = make_imported();
-        assert!(grant_migrated_assistant_vision(&mut p1, &enabled_state, true));
+        assert!(grant_migrated_assistant_vision(&mut p1, &explicit_state, true));
         p1.sync_vision_enabled_state();
         assert!(p1.assistant.screen_vision_enabled);
         assert!(p1.active_ask_vision_authorized());
         assert!(p1.has_vision_consent_for(&svc_v1));
         assert!(!p1.has_vision_consent_for(&svc_v2));
 
+        let follow_default_state = serde_json::json!({
+            "providers": {
+                "defaults": { "llm": "llm-openai" },
+                "profiles": [
+                    {
+                        "id": "llm-openai",
+                        "kind": "llm:openai",
+                        "enabled": true,
+                        "config": { "model": "gpt-4o" }
+                    }
+                ]
+            },
+            "app_settings": {
+                "assistantPrefs": {
+                    "screenVisionEnabled": true,
+                    "ask": { "llmProviderId": "default", "llmModel": "" }
+                }
+            }
+        });
+        let mut p_follow = Preferences {
+            execution: ExecutionMode::Custom,
+            services: vec![svc_v1.clone(), svc_v2.clone()],
+            ..Default::default()
+        };
+        p_follow
+            .selection
+            .routes
+            .insert(crate::services::DEFAULT_MODEL.into(), svc_v1.id.clone());
+        p_follow
+            .selection
+            .routes
+            .insert(Task::Ask.usage().into(), crate::services::FOLLOW.into());
+        assert!(grant_migrated_assistant_vision(&mut p_follow, &follow_default_state, true));
+        p_follow.sync_vision_enabled_state();
+        assert!(p_follow.assistant.screen_vision_enabled);
+        assert!(p_follow.has_vision_consent_for(&svc_v1));
+        assert!(!p_follow.has_vision_consent_for(&svc_v2));
+
+        // 1b. 单独指定自定义供应商（llmModel 留空回退 profile.config.model）也正常授予
+        let custom_state = serde_json::json!({
+            "providers": {
+                "defaults": { "llm": "llm-anthropic" },
+                "profiles": [
+                    {
+                        "id": "llm-custom-vis",
+                        "kind": "llm:custom",
+                        "enabled": true,
+                        "config": {
+                            "endpoint": "https://custom.example.invalid/v1",
+                            "model": "gpt-4o-mini"
+                        }
+                    }
+                ]
+            },
+            "app_settings": {
+                "assistantPrefs": {
+                    "screenVisionEnabled": true,
+                    "ask": { "llmProviderId": "llm-custom-vis", "llmModel": "" }
+                }
+            }
+        });
+        let mut p_custom = Preferences {
+            execution: ExecutionMode::Custom,
+            services: vec![svc_custom.clone(), svc_v2.clone()],
+            ..Default::default()
+        };
+        p_custom
+            .selection
+            .routes
+            .insert(Task::Ask.usage().into(), svc_custom.id.clone());
+        assert!(grant_migrated_assistant_vision(&mut p_custom, &custom_state, true));
+        p_custom.sync_vision_enabled_state();
+        assert!(p_custom.assistant.screen_vision_enabled);
+        assert!(p_custom.has_vision_consent_for(&svc_custom));
+        assert!(!p_custom.has_vision_consent_for(&svc_v2));
+
         // 2. 非首次 WebView->Native 迁移不补授权限
         let mut p_repeat = make_imported();
-        assert!(!grant_migrated_assistant_vision(&mut p_repeat, &enabled_state, false));
+        assert!(!grant_migrated_assistant_vision(&mut p_repeat, &explicit_state, false));
         p_repeat.sync_vision_enabled_state();
         assert!(!p_repeat.assistant.screen_vision_enabled);
 
-        // 3. 旧版关闭看屏或未配置该字段：绝不授权，收敛后保持关闭
+        // 3. 旧版关闭看屏、未配置、指向已删除供应商或缺失模型名：一律不授权，收敛后保持关闭
         for state in [
-            serde_json::json!({ "app_settings": { "assistantPrefs": { "screenVisionEnabled": false } } }),
-            serde_json::json!({ "app_settings": { "assistantPrefs": {} } }),
+            serde_json::json!({
+                "providers": explicit_state["providers"],
+                "app_settings": { "assistantPrefs": { "screenVisionEnabled": false, "ask": { "llmProviderId": "llm-openai", "llmModel": "gpt-4o" } } }
+            }),
+            serde_json::json!({
+                "providers": explicit_state["providers"],
+                "app_settings": { "assistantPrefs": {} }
+            }),
+            serde_json::json!({
+                "providers": explicit_state["providers"],
+                "app_settings": { "assistantPrefs": { "screenVisionEnabled": true, "ask": { "llmProviderId": "deleted-provider", "llmModel": "gpt-4o" } } }
+            }),
+            serde_json::json!({
+                "providers": {
+                    "defaults": { "llm": "llm-openai" },
+                    "profiles": [{ "id": "llm-openai", "kind": "llm:openai", "enabled": true, "config": {} }]
+                },
+                "app_settings": { "assistantPrefs": { "screenVisionEnabled": true, "ask": { "llmProviderId": "llm-openai", "llmModel": "" } } }
+            }),
         ] {
             let mut p = make_imported();
             assert!(!grant_migrated_assistant_vision(&mut p, &state, true));
@@ -11432,5 +11642,72 @@ mod tests {
             assert!(!p.assistant.screen_vision_enabled);
             assert!(!p.active_ask_vision_authorized());
         }
+    }
+
+    #[test]
+    fn migrated_plugin_ask_does_not_grant_vision_to_default_builtin_model() {
+        use crate::application::{ExecutionMode, Service};
+        use crate::services::DEFAULT_MODEL;
+
+        let default_gpt4o = Service {
+            id: "provider:llm-openai:gpt-4o".into(),
+            provider_id: Some("llm-openai".into()),
+            endpoint: "https://api.openai.com/v1/chat/completions".into(),
+            model: "gpt-4o".into(),
+            ..Default::default()
+        };
+        let state = serde_json::json!({
+            "providers": {
+                "defaults": { "llm": "llm-openai" },
+                "profiles": [
+                    {
+                        "id": "llm-openai",
+                        "kind": "llm:openai",
+                        "enabled": true,
+                        "config": { "model": "gpt-4o" }
+                    },
+                    {
+                        "id": "vision-plugin-profile",
+                        "kind": "plugin:demo.vision",
+                        "enabled": true,
+                        "config": { "model": "demo-vl-1" }
+                    }
+                ]
+            },
+            "app_settings": {
+                "assistantPrefs": {
+                    "screenVisionEnabled": true,
+                    "ask": {
+                        "llmProviderId": "vision-plugin-profile",
+                        "llmModel": "demo-vl-1"
+                    }
+                }
+            }
+        });
+
+        // 即使在 Cloud 模式下 service(Task::Ask) 回退到内置视觉默认模型 gpt-4o，也绝不授予授权，看屏关闭。
+        let mut imported = Preferences {
+            execution: ExecutionMode::Cloud,
+            services: vec![default_gpt4o.clone()],
+            ..Default::default()
+        };
+        imported
+            .selection
+            .routes
+            .insert(DEFAULT_MODEL.into(), default_gpt4o.id.clone());
+        imported.assistant.screen_vision_enabled = true;
+
+        assert!(!grant_migrated_assistant_vision(&mut imported, &state, true));
+        imported.sync_vision_enabled_state();
+        assert!(!imported.assistant.screen_vision_enabled);
+        assert!(imported.assistant.vision_consented_scopes.is_empty());
+        assert!(!imported.has_vision_consent_for(&default_gpt4o));
+
+        // 问答插件路由仍正常暂存到 PendingPluginRoutes。
+        let pending = collect_pending_plugin_routes(&state, &imported, true);
+        assert_eq!(
+            pending.task_llms.get("智能助手"),
+            Some(&("demo.vision".to_owned(), "demo-vl-1".to_owned()))
+        );
     }
 }
