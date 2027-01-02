@@ -127,16 +127,17 @@ pub(crate) fn parse_numbered_translations(raw: &str, expected: usize) -> Option<
         if trimmed.is_empty() {
             continue;
         }
-        if let Some((num_part, rest)) = trimmed.split_once('|').or_else(|| trimmed.split_once('｜'))
-            && let Ok(idx) = num_part.trim().parse::<usize>()
-            && idx >= 1
-            && idx <= expected
+        if let Some((idx, text)) = trimmed
+            .split_once('|')
+            .or_else(|| trimmed.split_once('｜'))
+            .and_then(|(num_part, rest)| {
+                let idx = num_part.trim().parse::<usize>().ok()?;
+                let text = rest.trim();
+                ((1..=expected).contains(&idx) && !text.is_empty()).then_some((idx, text))
+            })
         {
-            let text = rest.trim();
-            if !text.is_empty() {
-                slots[idx - 1] = Some(text.to_owned());
-                continue;
-            }
+            slots[idx - 1] = Some(text.to_owned());
+            continue;
         }
         let cleaned = strip_list_prefix(trimmed);
         if !cleaned.is_empty() {
