@@ -842,6 +842,9 @@ pub(crate) fn resolve_assistant_capabilities(
             || lower_model.contains("qwen4-35b-a3b")
             || lower_model.contains("minimax-m4")
             || lower_model.contains("minimax-m3.1-flash")
+            // V4.1 Flash 在各供应商均支持图片，V4 Flash 与 V4 Pro 只支持文字，不能按 flash 匹配。
+            || lower_model.contains("deepseek-v4.1-flash")
+            || lower_model.contains("deepseek-v4-1-flash")
             || lower_model.contains("omni")
             || lower_model.contains("vl")
     };
@@ -5603,6 +5606,19 @@ mod tests {
             plugin_assistant_capabilities(&capability),
             PluginAssistantCapabilities::default()
         );
+    }
+
+    #[test]
+    fn deepseek_v41_flash_supports_vision_outside_deepseek_provider() {
+        let state = RuntimeState::default();
+        let vision = |provider: &str, model: &str| {
+            let caps = resolve_assistant_capabilities(&state, Some(provider), Some(model));
+            assert_eq!(caps.provider_id, provider);
+            caps.vision
+        };
+        assert!(vision("bailian", "deepseek-v4.1-flash"));
+        assert!(vision("volcengine", "deepseek-v4-1-flash-261017"));
+        assert!(!vision("volcengine", "deepseek-v4-flash-ga-260731"));
     }
 
     #[test]
