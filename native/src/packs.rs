@@ -1755,6 +1755,7 @@ pub struct Manager {
     pub online_updates: Signal<BTreeMap<String, OnlineModelUpdate>>,
     pub online_loading: Signal<bool>,
     pub online_error: Signal<Option<String>>,
+    online_catalog_loaded: Stored<bool>,
     pub extra_installed: Signal<BTreeMap<String, String>>,
     extra_manifests: Signal<BTreeMap<String, OnlineModelUpdate>>,
     pub extra_progress: Signal<BTreeMap<String, (u64, u64)>>,
@@ -1789,6 +1790,7 @@ impl Manager {
             online_updates: signal(BTreeMap::new()),
             online_loading: signal(false),
             online_error: signal(None),
+            online_catalog_loaded: stored(false),
             extra_installed: signal(BTreeMap::new()),
             extra_manifests: signal(BTreeMap::new()),
             extra_progress: signal(BTreeMap::new()),
@@ -1809,7 +1811,9 @@ impl Manager {
             let _ = crate::settings_ext::effective_data_dir();
             manager.extra_installed.set(scan_extra_installed());
             manager.extra_manifests.set(scan_extra_manifests());
-            manager.refresh_online_catalog();
+            if prefs.with_untracked(|p| p.updater.auto_check) {
+                manager.refresh_online_catalog();
+            }
         }
         manager
     }
@@ -2031,10 +2035,30 @@ impl Manager {
         });
         known + extra
     }
-    pub fn refresh_online_catalog(self) {
-        if self.online_loading.try_get() == Some(true) {
+    pub fn watch(self, s: crate::state::Studio) {
+        if s.preview {
             return;
         }
+        let on_models = computed(move || s.page.get() == crate::application::Page::Models);
+        effect(move || {
+            if on_models.get() {
+                self.ensure_online_catalog_loaded();
+            }
+        });
+    }
+
+    pub fn ensure_online_catalog_loaded(self) {
+        if !self.persist || self.online_catalog_loaded.get() {
+            return;
+        }
+        self.refresh_online_catalog();
+    }
+
+    pub fn refresh_online_catalog(self) {
+        if self.online_loading.get_untracked() {
+            return;
+        }
+        self.online_catalog_loaded.replace(true);
         let _ = self.online_loading.try_set(true);
         let _ = self.online_error.try_set(None);
         self.spawn_root(async move {

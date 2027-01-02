@@ -1895,6 +1895,7 @@ impl Studio {
             owner: nsh_core::element::Owner::current(),
         };
         s.lab.watch(s);
+        s.downloads.watch(s);
         s.plugins.watch(s);
         s.tools.watch(s);
         let translate_key = computed(move || {
