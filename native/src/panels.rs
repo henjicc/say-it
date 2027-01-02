@@ -11,6 +11,132 @@ pub const MEETING_AUDIO: &str = "麦克风 + 系统音频";
 const MEETING_HINT: &str =
     "同时录下麦克风和电脑播放的声音，建议戴耳机避免回声。停止录制后自动保存 WAV 并转写。";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimpleSettingsTab {
+    General,
+    Appearance,
+    Models,
+    Sound,
+    Update,
+    About,
+}
+
+pub(crate) struct SimpleSettingsCategory {
+    pub tab: SimpleSettingsTab,
+    pub label: &'static str,
+    pub icon: &'static str,
+    pub page: Page,
+    pub section_tab: usize,
+}
+
+pub(crate) const SIMPLE_SETTINGS_GENERAL: usize = 0;
+pub(crate) const SIMPLE_SETTINGS_APPEARANCE: usize = 1;
+pub(crate) const SIMPLE_SETTINGS_MODELS: usize = 2;
+pub(crate) const SIMPLE_SETTINGS_SOUND: usize = 3;
+pub(crate) const SIMPLE_SETTINGS_UPDATE: usize = 4;
+pub(crate) const SIMPLE_SETTINGS_ABOUT: usize = 5;
+
+const APPEARANCE_ICON: &str =
+    "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5z M3 9h18";
+const UPDATE_ICON: &str = "M21 12a9 9 0 1 1-2.64-6.36 M21 3v6h-6";
+
+/// 简易模式设置页六类唯一事实源：窄窗口顶部标签与宽窗口左侧目录共用此名称、顺序与目标映射。
+pub(crate) const SIMPLE_SETTINGS: [SimpleSettingsCategory; 6] = [
+    SimpleSettingsCategory {
+        tab: SimpleSettingsTab::General,
+        label: "通用",
+        icon: GRID,
+        page: Page::Settings,
+        section_tab: SIMPLE_SETTINGS_GENERAL,
+    },
+    SimpleSettingsCategory {
+        tab: SimpleSettingsTab::Appearance,
+        label: "外观",
+        icon: APPEARANCE_ICON,
+        page: Page::Settings,
+        section_tab: SIMPLE_SETTINGS_APPEARANCE,
+    },
+    SimpleSettingsCategory {
+        tab: SimpleSettingsTab::Models,
+        label: "模型",
+        icon: icon_path(Page::Models),
+        page: Page::Models,
+        section_tab: 0,
+    },
+    SimpleSettingsCategory {
+        tab: SimpleSettingsTab::Sound,
+        label: "声音",
+        icon: VOLUME,
+        page: Page::Settings,
+        section_tab: SIMPLE_SETTINGS_SOUND,
+    },
+    SimpleSettingsCategory {
+        tab: SimpleSettingsTab::Update,
+        label: "更新",
+        icon: UPDATE_ICON,
+        page: Page::Settings,
+        section_tab: SIMPLE_SETTINGS_UPDATE,
+    },
+    SimpleSettingsCategory {
+        tab: SimpleSettingsTab::About,
+        label: "关于",
+        icon: INFO,
+        page: Page::Settings,
+        section_tab: SIMPLE_SETTINGS_ABOUT,
+    },
+];
+
+pub(crate) const SIMPLE_SETTINGS_LABELS: [&str; 6] = [
+    SIMPLE_SETTINGS[0].label,
+    SIMPLE_SETTINGS[1].label,
+    SIMPLE_SETTINGS[2].label,
+    SIMPLE_SETTINGS[3].label,
+    SIMPLE_SETTINGS[4].label,
+    SIMPLE_SETTINGS[5].label,
+];
+
+impl SimpleSettingsTab {
+    pub(crate) fn index(self) -> usize {
+        SIMPLE_SETTINGS
+            .iter()
+            .position(|c| c.tab == self)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn item(self) -> &'static SimpleSettingsCategory {
+        &SIMPLE_SETTINGS[self.index()]
+    }
+
+    pub(crate) fn from_index(index: usize) -> Self {
+        SIMPLE_SETTINGS.get(index).map_or(Self::General, |c| c.tab)
+    }
+
+    pub(crate) fn from_state(page: Page, tab: usize) -> Option<Self> {
+        match page {
+            Page::Models => Some(Self::Models),
+            Page::Settings => Some(match tab {
+                SIMPLE_SETTINGS_APPEARANCE => Self::Appearance,
+                SIMPLE_SETTINGS_SOUND => Self::Sound,
+                SIMPLE_SETTINGS_UPDATE => Self::Update,
+                SIMPLE_SETTINGS_ABOUT => Self::About,
+                _ => Self::General,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_valid_settings_tab(tab: usize) -> bool {
+        matches!(
+            tab,
+            SIMPLE_SETTINGS_GENERAL
+                | SIMPLE_SETTINGS_APPEARANCE
+                | SIMPLE_SETTINGS_SOUND
+                | SIMPLE_SETTINGS_UPDATE
+                | SIMPLE_SETTINGS_ABOUT
+        )
+    }
+}
+
 pub fn tabs(page: Page) -> &'static [&'static str] {
     match page {
         Page::Dictation => &["按键听写", "智能润色", "悬浮球"],
@@ -38,7 +164,7 @@ pub fn tabs(page: Page) -> &'static [&'static str] {
             #[cfg(debug_assertions)]
             "本地模型对比",
         ],
-        Page::Settings => &["通用与外观", "麦克风与提示音", "引导与关于"],
+        Page::Settings => &SIMPLE_SETTINGS_LABELS,
     }
 }
 
@@ -2509,18 +2635,16 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::Lexicon, _) => crate::lexicon_panel::compact_view(s),
         (Page::History, _) => crate::history::page(s),
         (Page::Developer, _) => crate::developer::page(s, tab),
-        (Page::Settings, 0) => body
-            .when(pro, |v| {
-                v.child(crate::startup::panel(s, true))
-                    .child(crate::settings_ext::data_root_section(s))
-            })
+        (Page::Settings, 0) if pro => body
+            .child(crate::startup::panel(s, true))
+            .child(crate::settings_ext::data_root_section(s, true))
             .child(
                 view()
                     .mt(px(20.))
                     .flex_row()
                     .justify_between()
                     .items_center()
-                    .child(line(if pro { "外观" } else { "界面" }, 12., t.muted))
+                    .child(line("外观", 12., t.muted))
                     .child(button("恢复默认", false, move || {
                         s.prefs.update(|p| {
                             p.colors = Default::default();
@@ -2531,156 +2655,145 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
             .child(mode_switch(s))
             .child(dropdown(s, Picker::UiLocale))
             .child(row_hint(
-                if pro { "整体色调" } else { "外观色调" },
+                "整体色调",
                 "跟随系统自动切换，或固定使用浅色/深色界面。",
-                select_control(
-                    s,
-                    if pro {
-                        &["跟随系统", "亮色调", "暗色调"]
-                    } else {
-                        &["跟随系统", "浅色", "深色"]
-                    },
-                    |p| &mut p.theme,
-                ),
+                select_control(s, &["跟随系统", "亮色调", "暗色调"], |p| &mut p.theme),
             ))
-            .when(!pro, |v| {
-                v.child(row(
-                    "主题色",
-                    view()
-                        .flex_row()
-                        .gap(px(8.))
-                        .children(ACCENTS.into_iter().enumerate().map(move |(i, c)| {
-                            let name = ["品牌蓝", "紫罗兰", "翡翠绿", "暖橙", "玫瑰红"][i];
-                            action(name, move || s.prefs.update(|p| p.colors.accent = c))
-                                .accessibility_state(move || {
-                                    let mut st = AccessibilityState::default();
-                                    st.pressed = Some(if s.prefs.with(|p| p.colors.accent == c) {
-                                        Checked::True
-                                    } else {
-                                        Checked::False
-                                    });
-                                    st
-                                })
-                                .rounded_full()
-                                .w(px(18.))
-                                .h(px(18.))
-                                .px(px(0.))
-                                .bg(rgb(c))
-                                .hover(move |v| v.bg(rgb(c)).scale(1.1))
-                                .tooltip(tip(name))
-                                .outline(px(2.))
-                                .outline_offset(px(2.))
-                                .outline_color(move || -> AdaptiveColor {
-                                    if s.prefs.with(|p| p.colors.accent == c) {
-                                        rgb(t.fg).into()
-                                    } else {
-                                        rgba(0).into()
-                                    }
-                                })
-                        }))
-                        .items_center()
-                        .child(
-                            color_picker(s, "自定义主题色", ColorSetting::Accent, true).ml(px(4.)),
-                        ),
-                ))
-            })
-            .when(pro, |v| {
-                v.child(row_hint(
-                    "强调色",
-                    "按钮、选中项、焦点与滑块颜色",
-                    color_picker(s, "强调色", ColorSetting::Accent, false),
-                ))
-                .child(row_hint(
-                    "背景色",
-                    "使用柔和背景，或自选背景颜色。",
-                    fitted_segments(
-                        &["柔和背景", "自定义"],
-                        move || s.prefs.with(|p| (!p.colors.soft) as usize),
-                        move |i| s.prefs.update(|p| p.colors.soft = i == 0),
-                    )
-                    .max_w(relative(0.74)),
-                ))
-                .child(when(
-                    move || !s.prefs.with(|p| p.colors.soft),
-                    move || {
-                        row_hint(
-                            "背景基色",
-                            "用于主窗口、侧栏与悬浮窗口的基础背景",
-                            color_picker(s, "背景基色", ColorSetting::Background, false),
-                        )
-                    },
-                ))
-                .child(
-                    view()
-                        .label(crate::i18n::t("外观预览").into_owned())
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(12.))
-                        .items_center()
-                        .py(px(12.))
-                        .child(button("主要操作", true, || {}).h(px(26.)))
-                        .child(secondary("次要操作", || {}).h(px(26.)))
-                        .child(
-                            view()
-                                .rounded_full()
-                                .h(px(6.))
-                                .w(px(96.))
-                                .bg(t.strong_bg())
-                                .child(
-                                    view()
-                                        .rounded_full()
-                                        .h_full()
-                                        .w(relative(0.667))
-                                        .bg(move || -> AdaptiveColor {
-                                            rgb(s.prefs.with(|p| p.colors.accent)).into()
-                                        }),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .rounded(px(6.))
-                                .bg(rgb(accent()))
-                                .px(px(10.))
-                                .py(px(4.))
-                                .child(line("当前选中状态", 12., on_accent())),
-                        ),
+            .child(row_hint(
+                "强调色",
+                "按钮、选中项、焦点与滑块颜色",
+                color_picker(s, "强调色", ColorSetting::Accent, false),
+            ))
+            .child(row_hint(
+                "背景色",
+                "使用柔和背景，或自选背景颜色。",
+                fitted_segments(
+                    &["柔和背景", "自定义"],
+                    move || s.prefs.with(|p| (!p.colors.soft) as usize),
+                    move |i| s.prefs.update(|p| p.colors.soft = i == 0),
                 )
-            })
-            .when(pro, |v| {
-                v.child(crate::settings_ext::glass_section(s))
-                    .child(crate::settings_ext::update_section(s))
-                    .child(crate::about::guide(s, true))
-            })
-            .when(!pro, |v| {
-                v.child(crate::startup::panel(s, false))
-                    .child(crate::settings_ext::data_root_section(s))
-                    .child(crate::settings_ext::mcp_section(s))
-            })
-            .when(s.layout.get_untracked() == Layout::Single, |v| {
-                v.child(row(
-                    "模型与服务",
-                    value("管理", NEXT, move || s.go(Page::Models)),
-                ))
-            }),
-        (Page::Settings, 1) => body
-            .child(crate::cues::panel(s, pro))
-            .when(pro, |v| v.child(crate::lab::panel(s))),
+                .max_w(relative(0.74)),
+            ))
+            .child(when(
+                move || !s.prefs.with(|p| p.colors.soft),
+                move || {
+                    row_hint(
+                        "背景基色",
+                        "用于主窗口、侧栏与悬浮窗口的基础背景",
+                        color_picker(s, "背景基色", ColorSetting::Background, false),
+                    )
+                },
+            ))
+            .child(
+                view()
+                    .label(crate::i18n::t("外观预览").into_owned())
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(12.))
+                    .items_center()
+                    .py(px(12.))
+                    .child(button("主要操作", true, || {}).h(px(26.)))
+                    .child(secondary("次要操作", || {}).h(px(26.)))
+                    .child(
+                        view()
+                            .rounded_full()
+                            .h(px(6.))
+                            .w(px(96.))
+                            .bg(t.strong_bg())
+                            .child(
+                                view()
+                                    .rounded_full()
+                                    .h_full()
+                                    .w(relative(0.667))
+                                    .bg(move || -> AdaptiveColor {
+                                        rgb(s.prefs.with(|p| p.colors.accent)).into()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .rounded(px(6.))
+                            .bg(rgb(accent()))
+                            .px(px(10.))
+                            .py(px(4.))
+                            .child(line("当前选中状态", 12., on_accent())),
+                    ),
+            )
+            .child(crate::settings_ext::glass_section(s))
+            .child(crate::settings_ext::update_section(s, true))
+            .child(crate::about::guide(s)),
+        (Page::Settings, 1) if pro => body
+            .child(crate::cues::panel(s, true))
+            .child(crate::lab::panel(s)),
         (Page::Settings, 3) if pro => body.child(crate::shortcuts::overview(s)),
-        (Page::Settings, 3) => body
-            .child(group("语音输入"))
-            .child(crate::shortcuts::rows(s))
-            .child(group("实时字幕"))
-            .child(crate::shortcuts::caption_row(s))
-            .child(group("智能助手"))
-            .children(
-                (0..3)
-                    .map(move |i| crate::shortcuts::assistant_row(s, i, tabs(Page::Assistant)[i])),
-            ),
-        (Page::Settings, 4) => body.child(crate::history::settings(s, true)),
+        (Page::Settings, 4) if pro => body.child(crate::history::settings(s, true)),
         (Page::Settings, _) if pro => crate::settings_ext::diagnostics_panel(s),
-        (Page::Settings, _) => crate::about::guide(s, false)
-            .child(crate::settings_ext::update_section(s))
-            .child(crate::about::about_info_section(s)),
+        (Page::Settings, id) => {
+            simple_settings_content(
+                s,
+                SimpleSettingsTab::from_state(Page::Settings, id)
+                    .unwrap_or(SimpleSettingsTab::General),
+            )
+        }
+    }
+}
+
+fn simple_settings_content(s: Studio, tab: SimpleSettingsTab) -> View {
+    let t = theme();
+    let body = view().flex_col();
+    match tab {
+        SimpleSettingsTab::General | SimpleSettingsTab::Models => body
+            .child(dropdown(s, Picker::UiLocale))
+            .child(crate::startup::panel(s, false))
+            .child(crate::settings_ext::data_root_section(s, false))
+            .child(crate::settings_ext::mcp_section(s)),
+        SimpleSettingsTab::Appearance => body
+            .child(mode_switch(s))
+            .child(row_hint(
+                "外观色调",
+                "跟随系统自动切换，或固定使用浅色/深色界面。",
+                select_control(s, &["跟随系统", "浅色", "深色"], |p| &mut p.theme),
+            ))
+            .child(row(
+                "主题色",
+                view()
+                    .flex_row()
+                    .gap(px(8.))
+                    .children(ACCENTS.into_iter().enumerate().map(move |(i, c)| {
+                        let name = ["品牌蓝", "紫罗兰", "翡翠绿", "暖橙", "玫瑰红"][i];
+                        action(name, move || s.prefs.update(|p| p.colors.accent = c))
+                            .accessibility_state(move || {
+                                let mut st = AccessibilityState::default();
+                                st.pressed = Some(if s.prefs.with(|p| p.colors.accent == c) {
+                                    Checked::True
+                                } else {
+                                    Checked::False
+                                });
+                                st
+                            })
+                            .rounded_full()
+                            .w(px(18.))
+                            .h(px(18.))
+                            .px(px(0.))
+                            .bg(rgb(c))
+                            .hover(move |v| v.bg(rgb(c)).scale(1.1))
+                            .tooltip(tip(name))
+                            .outline(px(2.))
+                            .outline_offset(px(2.))
+                            .outline_color(move || -> AdaptiveColor {
+                                if s.prefs.with(|p| p.colors.accent == c) {
+                                    rgb(t.fg).into()
+                                } else {
+                                    rgba(0).into()
+                                }
+                            })
+                    }))
+                    .items_center()
+                    .child(color_picker(s, "自定义主题色", ColorSetting::Accent, true).ml(px(4.))),
+            )),
+        SimpleSettingsTab::Sound => body.child(crate::cues::panel(s, false)),
+        SimpleSettingsTab::Update => body.child(crate::settings_ext::update_section(s, false)),
+        SimpleSettingsTab::About => crate::about::simple_about_panel(s),
     }
 }
 

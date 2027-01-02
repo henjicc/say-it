@@ -1247,6 +1247,7 @@ fn segment_strip(
     let refs = std::rc::Rc::new((0..count).map(|_| element_ref()).collect::<Vec<_>>());
     let tabs = !paths.is_empty();
     let modes = mode_hints.is_some();
+    let dense = !tabs && !modes && count >= 5;
     let ms = duration(if tabs || modes { 200. } else { FAST });
     view()
         .bg(rgb(t.well))
@@ -1381,7 +1382,7 @@ fn segment_strip(
                         .when(!tabs && !modes, |v| v.flex_grow(1.).flex_shrink(1.))
                         .min_w(px(0.))
                         .h_full()
-                        .px(px(5.))
+                        .px(px(if dense { 4. } else { 5. }))
                         .rounded(px(5.))
                         .relative()
                         .duration(ms)
@@ -1430,7 +1431,7 @@ fn segment_strip(
                             }))
                         })
                         .child(
-                            line(*name, if tabs || modes { 12. } else { 12.5 }, t.fg)
+                            line(*name, if tabs || modes || dense { 12. } else { 12.5 }, t.fg)
                                 .flex_shrink(1.)
                                 .min_w(px(0.))
                                 .truncate()
@@ -1634,7 +1635,7 @@ pub fn inline_editor(
 pub fn icon(page: Page, color: u32, size: f32) -> impl IntoElement {
     glyph(icon_path(page), color, size)
 }
-pub fn icon_path(page: Page) -> &'static str {
+pub const fn icon_path(page: Page) -> &'static str {
     match page {
         Page::Dictation => "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z M5 10v2a7 7 0 0 0 14 0v-2 M12 19v3",
         Page::Captions => {

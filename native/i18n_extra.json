@@ -6482,5 +6482,9 @@
   "无法确认当前输入框安全状态，已取消选区编辑": [
     "無法確認目前輸入框安全狀態，已取消選區編輯",
     "Unable to verify whether the current input field is protected; selection edit was cancelled."
+  ],
+  "声音": [
+    "聲音",
+    "Sound"
   ]
 }

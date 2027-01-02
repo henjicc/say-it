@@ -174,7 +174,30 @@ fn preview(s: Studio, id: String, slot: usize, error: Signal<String>) {
         }
     });
 }
-async fn custom(slot: usize) -> Result<bool, String> {
+fn preview_to_toast(s: Studio, id: String, slot: usize) {
+    if id != "none" {
+        warm();
+    }
+    let dir = directory();
+    s.spawn_app(async move {
+        match nsh_core::element::blocking(move || play(dir.as_deref(), &id, slot))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|v| v)
+        {
+            Ok(Some(started)) => {
+                if started.await.is_err() {
+                    let _ = s.message.try_set("无法打开音频输出设备".into());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = s.message.try_set(e);
+            }
+        }
+    });
+}
+async fn import_custom_files(slots: &[usize]) -> Result<bool, String> {
     use nsh_core::file_dialog::{FileFilter, OpenDialog};
     let dialog = OpenDialog::files().filter(FileFilter::new(
         "音频文件",
@@ -184,6 +207,7 @@ async fn custom(slot: usize) -> Result<bool, String> {
         return Ok(false);
     };
     let _ = directory().ok_or("无法打开提示音目录")?;
+    let targets: Vec<usize> = slots.to_vec();
     nsh_core::element::blocking(move || {
         let _write_guard = crate::settings_ext::try_enter_data_write()?;
         let dir = crate::settings_ext::cached_effective_data_dir()
@@ -191,11 +215,68 @@ async fn custom(slot: usize) -> Result<bool, String> {
             .ok_or("无法打开提示音目录")?;
         let data = engine::import_sound(&file)?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        services::write_private_file_atomically(&dir.join(FILES[slot]), &data)
+        for slot in targets {
+            services::write_private_file_atomically(&dir.join(FILES[slot]), &data)?;
+        }
+        Ok::<(), String>(())
     })
     .await
     .map_err(|e| e.to_string())??;
     Ok(true)
+}
+async fn custom(slot: usize) -> Result<bool, String> {
+    import_custom_files(&[slot]).await
+}
+pub(crate) fn tone_options() -> Vec<String> {
+    TONES.iter().map(|(name, _)| (*name).to_owned()).collect()
+}
+pub(crate) fn tone_current(p: &application::Preferences) -> String {
+    let start = TONES
+        .iter()
+        .find(|v| v.1[0] == p.cues.tones[0])
+        .map_or(TONES[0].0, |v| v.0);
+    let end = TONES
+        .iter()
+        .find(|v| v.1[1] == p.cues.tones[1])
+        .map_or(TONES[0].0, |v| v.0);
+    if start == end {
+        start.to_owned()
+    } else {
+        format!("{start} / {end}")
+    }
+}
+pub(crate) fn apply_simple_tone(s: Studio, index: usize) {
+    let Some((_, ids)) = TONES.get(index).copied() else {
+        return;
+    };
+    if ids[0] == "custom" {
+        if s.preview {
+            return;
+        }
+        if !s.can_save.get_untracked() {
+            s.message.set("偏好不可保存，未更改提示音".into());
+            return;
+        }
+        s.spawn_app(async move {
+            match import_custom_files(&[0, 1]).await {
+                Ok(true) => {
+                    s.prefs
+                        .update(|p| p.cues.tones = ["custom".into(), "custom".into()]);
+                    preview_to_toast(s, "custom".into(), 0);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    let _ = s.message.try_set(e);
+                }
+            }
+        });
+        return;
+    }
+    s.prefs
+        .update(|p| p.cues.tones = [ids[0].to_owned(), ids[1].to_owned()]);
+    if !s.preview && ids[0] != "none" {
+        preview_to_toast(s, ids[0].to_owned(), 0);
+    }
 }
 
 pub fn meter(s: Studio) -> View {
@@ -229,7 +310,14 @@ fn input_meter(s: Studio, threshold: Option<Signal<f32>>) -> View {
     } else {
         let active = computed(move || {
             let shown = if threshold.is_some() {
-                s.page.get() == Page::Settings && s.tab.get() == 1 && s.modal.get().is_none()
+                let sound_tab = if s.layout.get() == Layout::Pro {
+                    1
+                } else {
+                    crate::panels::SIMPLE_SETTINGS_SOUND
+                };
+                s.page.get() == Page::Settings
+                    && s.tab.get() == sound_tab
+                    && s.modal.get().is_none()
             } else {
                 s.modal.get() == Some(crate::onboarding::DIALOG)
             };
@@ -524,7 +612,7 @@ pub fn panel(s: Studio, pro: bool) -> View {
         });
     }
     view().flex_col()
-        .child(group(if pro {"麦克风"} else {"输入设备"}).pt(px(if pro {4.} else {26.})).pb(px(10.)))
+        .when(pro, |v| v.child(group("麦克风").pt(px(4.)).pb(px(10.))))
         .child(dropdown(s,Picker::Microphone))
         .child(input_meter(s, Some(rms)))
         .child(dropdown(s,Picker::MicHold).tooltip(tip("语音输入结束后保持麦克风待命并保留短暂预录缓冲，避免下次按下快捷键开头吞字。")))
@@ -554,6 +642,30 @@ pub fn sound(s: Studio, pro: bool) -> View {
             if !pro && !enabled.get() {
                 return view();
             }
+            if !pro {
+                return row(
+                    "当前音色",
+                    view()
+                        .flex_row()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            button("试听", false, move || {
+                                if s.preview {
+                                    return;
+                                }
+                                let id = s.prefs.with_untracked(|p| p.cues.tones[0].clone());
+                                if id == "none" {
+                                    s.message.set("当前开始提示音已设为无".into());
+                                    return;
+                                }
+                                preview_to_toast(s, id, 0);
+                            })
+                            .h(px(26.)),
+                        )
+                        .child(dropdown(s, Picker::CueTone).mr(px(-8.))),
+                );
+            }
             let buttons = view()
                 .flex_row()
                 .gap(px(8.))
@@ -568,42 +680,11 @@ pub fn sound(s: Studio, pro: bool) -> View {
                         .min_w(px(0.))
                         .truncate()
                 }))
-                .when(!pro, |v| {
-                    v.child(
-                        button("试听", false, move || {
-                            if s.preview {
-                                return;
-                            }
-                            let id = s.prefs.with_untracked(|p| p.cues.tones[0].clone());
-                            if id == "none" {
-                                s.message.set("当前开始提示音已设为无".into());
-                                return;
-                            }
-                            let dir = directory();
-                            if let Err(err) = play(dir.as_deref(), &id, 0) {
-                                s.message.set(err);
-                            }
-                        })
-                        .h(px(26.)),
-                    )
-                })
                 .child(
-                    secondary(
-                        if pro { "选择…" } else { "更换音色…" },
-                        move || {
-                            s.modal
-                                .set(Some((Page::Settings, if pro { 2 } else { 3 })))
-                        },
-                    )
-                    .h(px(26.)),
+                    secondary("选择…", move || s.modal.set(Some((Page::Settings, 2))))
+                        .h(px(26.)),
                 );
-            if !pro && s.width.get() < 470. {
-                view().child(line("当前音色", 13.5, t.fg)).child(buttons)
-            } else if pro {
-                row("提示音", buttons).tooltip(tip("开始和结束听写时播放轻提示音。"))
-            } else {
-                row("当前音色", buttons)
-            }
+            row("提示音", buttons).tooltip(tip("开始和结束听写时播放轻提示音。"))
         }))
         .when(pro, |v| {
             v.child(

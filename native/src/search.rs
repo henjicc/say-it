@@ -567,9 +567,15 @@ fn matches(query: &str) -> Vec<Hit> {
 fn effective_tab(item: Hit, pro: bool) -> usize {
     if !pro && item.page == Settings {
         match item.label {
-            "外部 AI 连接（MCP）" => 0,
-            "软件更新" => 2,
-            _ => item.tab,
+            "界面模式" | "整体色调" | "强调色" | "背景色" | "系统毛玻璃" => {
+                panels::SIMPLE_SETTINGS_APPEARANCE
+            }
+            "软件更新" => panels::SIMPLE_SETTINGS_UPDATE,
+            "环境状态" | "诊断摘要" | "导出诊断包" | "重置数据" => {
+                panels::SIMPLE_SETTINGS_ABOUT
+            }
+            _ if item.tab == 1 => panels::SIMPLE_SETTINGS_SOUND,
+            _ => panels::SIMPLE_SETTINGS_GENERAL,
         }
     } else {
         item.tab
@@ -939,6 +945,49 @@ mod tests {
         assert_eq!(matches("模型对比")[0].tab, 3);
         assert_eq!(matches("Fun-ASR")[0].tab, 1);
         assert!(matches("   ").is_empty());
+        let find_hit = |label: &str| {
+            ITEMS
+                .iter()
+                .copied()
+                .find(|item| item.page == Settings && item.label == label)
+                .unwrap_or_else(|| panic!("missing search item: {label}"))
+        };
+        assert_eq!(
+            effective_tab(find_hit("界面语言"), false),
+            panels::SIMPLE_SETTINGS_GENERAL
+        );
+        assert_eq!(
+            effective_tab(find_hit("外部 AI 连接（MCP）"), false),
+            panels::SIMPLE_SETTINGS_GENERAL
+        );
+        assert_eq!(
+            effective_tab(find_hit("界面模式"), false),
+            panels::SIMPLE_SETTINGS_APPEARANCE
+        );
+        assert_eq!(
+            effective_tab(find_hit("强调色"), false),
+            panels::SIMPLE_SETTINGS_APPEARANCE
+        );
+        assert_eq!(
+            effective_tab(find_hit("提示音"), false),
+            panels::SIMPLE_SETTINGS_SOUND
+        );
+        assert_eq!(
+            effective_tab(find_hit("软件更新"), false),
+            panels::SIMPLE_SETTINGS_UPDATE
+        );
+        assert_eq!(
+            effective_tab(find_hit("环境状态"), false),
+            panels::SIMPLE_SETTINGS_ABOUT
+        );
+        assert_eq!(
+            effective_tab(find_hit("诊断摘要"), false),
+            panels::SIMPLE_SETTINGS_ABOUT
+        );
+        // 专业模式保持原编号不变
+        assert_eq!(effective_tab(find_hit("提示音"), true), 1);
+        assert_eq!(effective_tab(find_hit("诊断摘要"), true), 2);
+        assert_eq!(effective_tab(find_hit("软件更新"), true), 0);
         #[cfg(target_os = "macos")]
         {
             assert_eq!(matches("Apple Speech")[0].page, Models);

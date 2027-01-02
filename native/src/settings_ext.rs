@@ -4526,7 +4526,7 @@ pub fn data_dir_dialog(
         )
 }
 
-pub fn data_root_section(s: Studio) -> View {
+pub fn data_root_section(s: Studio, show_heading: bool) -> View {
     let t = theme();
     let preview_root = PathBuf::from(format!(
         r"C:\Users\example\AppData\Local\{}",
@@ -4690,7 +4690,9 @@ pub fn data_root_section(s: Studio) -> View {
     let run_migrate_restore = run_migrate;
 
     view()
-        .child(group("数据目录").pt(px(22.)).pb(px(6.)))
+        .when(show_heading, |v| {
+            v.child(group("数据目录").pt(px(22.)).pb(px(6.)))
+        })
         .child(
             view()
                 .child(
@@ -5126,14 +5128,16 @@ fn apply_channel_change(
     true
 }
 
-pub fn update_section(s: Studio) -> View {
+pub fn update_section(s: Studio, show_heading: bool) -> View {
     let t = theme();
     let version = app_version();
     let base_ver = parity_base_version();
     let check_now = move || check_updates_now(s, true);
 
     view()
-        .child(group("软件更新").pt(px(22.)).pb(px(6.)))
+        .when(show_heading, |v| {
+            v.child(group("软件更新").pt(px(22.)).pb(px(6.)))
+        })
         .child(dynamic(move || {
             let snap = s.update_check.get();
             let installed = s.installed.get();
@@ -5369,6 +5373,7 @@ pub fn update_section(s: Studio) -> View {
             )
             .tooltip(tip("启动后自动检查本地模型、官方插件及可用更新。")),
         )
+        .child(crate::about::rollback_legacy_row(s))
 }
 
 pub fn current_update_signature(s: Studio) -> String {

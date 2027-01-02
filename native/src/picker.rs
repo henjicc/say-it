@@ -274,6 +274,7 @@ pub enum Picker {
     FilterMask,
     ScreenText,
     Microphone,
+    CueTone,
     CueHold,
     MicHold,
     CaptionSource,
@@ -405,6 +406,7 @@ impl Picker {
             Self::PolishTiming => "处理时机",
             Self::PolishTemplate => "润色模板",
             Self::FilterMask => "默认遮挡方式",
+            Self::CueTone => "当前音色",
             Self::CueHold => "保持时长",
             Self::MicHold => "麦克风保活",
             Self::CaptionSource => "声音来源",
@@ -456,6 +458,7 @@ impl Picker {
         }
         match self {
             Self::Interpret(field) => field.current(s),
+            Self::CueTone => s.prefs.with(crate::cues::tone_current),
             Self::CueHold => s
                 .prefs
                 .with(|p| crate::cues::hold_label(p.cues.minutes).into()),
@@ -666,6 +669,7 @@ impl Picker {
     fn options(self, s: Studio) -> Result<Vec<String>, String> {
         match self {
             Self::Interpret(field) => Ok(field.options(s)),
+            Self::CueTone => Ok(crate::cues::tone_options()),
             Self::CueHold => Ok(crate::cues::HOLD
                 .map(|(_, label)| label.to_owned())
                 .to_vec()),
@@ -1050,6 +1054,7 @@ impl Picker {
                     Err(e) => s.message.set(e),
                 }
             }),
+            Self::CueTone => crate::cues::apply_simple_tone(s, index),
             Self::CueHold => s
                 .prefs
                 .update(|p| p.cues.minutes = crate::cues::HOLD[index].0),
@@ -2351,7 +2356,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let screen_text = kind == Picker::ScreenText;
     let inline = matches!(
         kind,
-        Picker::Template(_) | Picker::PolishTemplate | Picker::ClickCount
+        Picker::Template(_) | Picker::PolishTemplate | Picker::ClickCount | Picker::CueTone
     );
     let compare = matches!(kind, Picker::Compare(_));
     let standalone = compare
