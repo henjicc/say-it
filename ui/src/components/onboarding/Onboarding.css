@@ -1,5 +1,7 @@
 /* 全窗口引导专属样式：纯色底 + 单色精工卡片 + 轻平移切页 + 精工键帽（与全局亮/暗主题令牌联动） */
 .ob-shell {
+  /* 重新运行引导时设置页仍在下方，外壳和切页层都需要不透明的主题底色。 */
+  --color-bg: var(--theme-bg);
   background-color: var(--color-bg);
   color: var(--color-fg);
 }
