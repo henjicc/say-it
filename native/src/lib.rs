@@ -3,6 +3,8 @@ use nsh_core::prelude::*;
 pub mod identity;
 pub const ID: &str = identity::PRODUCT_ID;
 pub mod application;
+#[path = "../../src-tauri/src/atomic_file.rs"]
+pub(crate) mod atomic_file;
 #[cfg(any(windows, target_os = "macos"))]
 mod comparison;
 #[cfg(any(windows, target_os = "macos"))]

@@ -532,37 +532,6 @@ fn reject_if_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
-fn replace_file_atomic(tmp_path: &Path, dest_path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-        use windows::core::PCWSTR;
-        let src: Vec<u16> = tmp_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst: Vec<u16> = dest_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            MoveFileExW(
-                PCWSTR(src.as_ptr()),
-                PCWSTR(dst.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING,
-            )
-            .map_err(|_| io::Error::last_os_error())
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(tmp_path, dest_path)
-    }
-}
-
 fn is_valid_sqlite_backup_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -635,7 +604,7 @@ fn backup_before_formal_migration(path: &Path, conn: &Connection) -> Result<(), 
     reject_if_symlink(path).map_err(OpenDbError::Other)?;
     reject_if_symlink(&wal_path_for(path)).map_err(OpenDbError::Other)?;
     let backup_path = parent.join(PRE_UPGRADE_BACKUP_FILE);
-    let replace_invalid_existing = match std::fs::symlink_metadata(&backup_path) {
+    match std::fs::symlink_metadata(&backup_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(OpenDbError::Other(
                 "历史升级备份路径为符号链接，已拒绝迁移".into(),
@@ -650,13 +619,12 @@ fn backup_before_formal_migration(path: &Path, conn: &Connection) -> Result<(), 
             if is_valid_sqlite_backup_file(&backup_path) {
                 return Ok(());
             }
-            true
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => {
             return Err(OpenDbError::Other(format!("检查历史升级备份失败：{err}")));
         }
-    };
+    }
     if !path.is_file() {
         return Ok(());
     }
@@ -693,13 +661,8 @@ fn backup_before_formal_migration(path: &Path, conn: &Connection) -> Result<(), 
             .and_then(|f| f.sync_all())
             .map_err(|e| OpenDbError::Other(format!("刷盘历史库备份失败：{e}")))?;
         reject_if_symlink(&backup_path).map_err(OpenDbError::Other)?;
-        if replace_invalid_existing {
-            replace_file_atomic(&tmp, &backup_path)
-                .map_err(|e| OpenDbError::Other(format!("落盘历史库备份失败：{e}")))?;
-        } else {
-            std::fs::rename(&tmp, &backup_path)
-                .map_err(|e| OpenDbError::Other(format!("落盘历史库备份失败：{e}")))?;
-        }
+        crate::atomic_file::replace_file_io(&tmp, &backup_path)
+            .map_err(|e| OpenDbError::Other(format!("落盘历史库备份失败：{e}")))?;
         Ok(())
     })();
     if res.is_err() {

@@ -2,6 +2,7 @@
 
 mod active_app_context;
 mod application;
+pub(crate) mod atomic_file;
 mod asr_input;
 pub(crate) mod async_rt;
 mod audio_dsp;

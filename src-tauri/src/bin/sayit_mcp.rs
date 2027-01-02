@@ -1477,6 +1477,9 @@ fn resolve_runtime_dir(opts: CliOptions) -> Result<(PathBuf, bool), String> {
     Ok((resolve_data_dir(opts.data_dir)?, false))
 }
 
+#[path = "../atomic_file.rs"]
+mod atomic_file;
+
 #[path = "../active_app_context/redact.rs"]
 mod shared_redact;
 

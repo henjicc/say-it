@@ -603,40 +603,6 @@ fn direct_override_storage_path() -> Option<std::path::PathBuf> {
     }
 }
 
-fn replace_storage_file_atomic(
-    tmp_path: &std::path::Path,
-    dest_path: &std::path::Path,
-) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-        use windows::core::PCWSTR;
-        let src: Vec<u16> = tmp_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst: Vec<u16> = dest_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            MoveFileExW(
-                PCWSTR(src.as_ptr()),
-                PCWSTR(dst.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING,
-            )
-            .map_err(|_| std::io::Error::last_os_error())
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(tmp_path, dest_path)
-    }
-}
-
 fn reject_storage_symlink(path: &std::path::Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -702,7 +668,7 @@ fn write_storage_map_atomic(
             .map_err(|e| format!("刷盘临时设置文件失败：{e}"))?;
         drop(file);
         reject_storage_symlink(path)?;
-        replace_storage_file_atomic(&tmp, path).map_err(|e| format!("偏好保存失败：{e}"))?;
+        crate::atomic_file::replace_file_io(&tmp, path).map_err(|e| format!("偏好保存失败：{e}"))?;
         Ok(())
     })();
     if write_res.is_err() {

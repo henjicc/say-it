@@ -91,6 +91,9 @@ pub(crate) use dlog;
 #[path = "../../../src/async_rt.rs"]
 pub(crate) mod async_rt;
 
+#[path = "../../../src/atomic_file.rs"]
+pub(crate) mod atomic_file;
+
 #[path = "../../../src/cancellation.rs"]
 pub(crate) mod cancellation;
 

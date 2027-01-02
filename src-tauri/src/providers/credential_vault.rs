@@ -471,22 +471,31 @@ fn backup_path(path: &Path) -> PathBuf {
 
 fn atomic_write_with_backup(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temporary = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
-    write_private_file(&temporary, bytes, true)?;
-    let backup = backup_path(path);
-    if path.exists() {
-        let backup_temporary = backup.with_extension(format!("bak.{}.tmp", uuid::Uuid::new_v4()));
-        let previous =
-            fs::read(path).map_err(|error| format!("读取本地凭据库备份源失败：{error}"))?;
-        write_private_file(&backup_temporary, &previous, true)?;
-        if let Err(error) = replace_file(&backup_temporary, &backup) {
-            let _ = fs::remove_file(&temporary);
-            let _ = fs::remove_file(&backup_temporary);
-            return Err(format!("提交本地凭据库备份失败：{error}"));
+    let mut backup_temporary = None;
+    let commit = (|| -> Result<(), String> {
+        write_private_file(&temporary, bytes, true)?;
+        let backup = backup_path(path);
+        if path.exists() {
+            let tmp_backup =
+                backup.with_extension(format!("bak.{}.tmp", uuid::Uuid::new_v4()));
+            backup_temporary = Some(tmp_backup.clone());
+            let previous =
+                fs::read(path).map_err(|error| format!("读取本地凭据库备份源失败：{error}"))?;
+            write_private_file(&tmp_backup, &previous, true)?;
+            replace_file(&tmp_backup, &backup)
+                .map_err(|error| format!("提交本地凭据库备份失败：{error}"))?;
+            backup_temporary = None;
         }
-    }
-    if let Err(error) = replace_file(&temporary, path) {
+        replace_file(&temporary, path)
+            .map_err(|error| format!("提交本地凭据库失败，原主文件保持不变：{error}"))?;
+        Ok(())
+    })();
+    if let Err(error) = commit {
+        if let Some(tmp_backup) = backup_temporary {
+            let _ = fs::remove_file(tmp_backup);
+        }
         let _ = fs::remove_file(&temporary);
-        return Err(format!("提交本地凭据库失败，原主文件保持不变：{error}"));
+        return Err(error);
     }
     set_private_file_permissions(path)?;
     Ok(())
@@ -532,34 +541,7 @@ fn replace_file(source: &Path, destination: &Path) -> Result<(), String> {
         return Err("测试注入的原子替换失败".into());
     }
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::core::PCWSTR;
-        use windows::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-        let source = source
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let destination = destination
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        unsafe {
-            MoveFileExW(
-                PCWSTR(source.as_ptr()),
-                PCWSTR(destination.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        }
-        .map_err(|error| format!("原子替换文件失败：{error}"))?;
-    }
-    #[cfg(not(windows))]
-    fs::rename(source, destination).map_err(|error| format!("原子替换文件失败：{error}"))?;
+    crate::atomic_file::replace_file_atomically(source, destination)?;
 
     sync_directory(destination.parent().ok_or("原子替换目标目录无效")?)
 }
@@ -914,6 +896,83 @@ mod tests {
                 & 0o777,
             0o600
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_transient_and_persistent_target_hold_behavior() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+
+        let (root, vault) = test_vault("win-target-hold");
+        vault.set("provider:test:key", "initial").unwrap();
+        let primary = root.join(VAULT_FILE);
+
+        // 1. 另一句柄以不允许删除的方式短暂占住目标文件后释放，替换最终成功。
+        let holder = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&primary)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(holder);
+        });
+        vault.set("provider:test:key", "updated").unwrap();
+        releaser.join().unwrap();
+        assert_eq!(
+            vault.get("provider:test:key").unwrap().as_deref(),
+            Some("updated")
+        );
+
+        // 2. 一直占住则按时返回错误，原内容不变，且临时文件已清理。
+        let original_bytes = fs::read(&primary).unwrap();
+        let persistent_holder = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&primary)
+            .unwrap();
+        let started = Instant::now();
+        let err = vault.set("provider:test:key", "blocked").unwrap_err();
+        let elapsed = started.elapsed();
+        drop(persistent_holder);
+
+        assert!(
+            err.contains("提交本地凭据库失败，原主文件保持不变"),
+            "预期保留提交失败前缀，实际错误：{err}"
+        );
+        assert!(
+            err.contains("0x80070005") || err.contains("拒绝访问"),
+            "预期透传拒绝访问原错误，实际错误：{err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(160) && elapsed < Duration::from_millis(1000),
+            "预期约 200ms 超时返回，实际耗时：{elapsed:?}"
+        );
+        assert_eq!(fs::read(&primary).unwrap(), original_bytes);
+        assert_eq!(
+            vault.get("provider:test:key").unwrap().as_deref(),
+            Some("updated")
+        );
+        let leftover_tmp: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "失败后不应遗留临时文件：{leftover_tmp:?}"
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }

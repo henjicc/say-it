@@ -305,37 +305,6 @@ fn history_audio_dir() -> Option<std::path::PathBuf> {
     history_dir().map(|d| d.join("history-audio"))
 }
 
-fn replace_wav_atomic(tmp_path: &std::path::Path, dest_path: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-        use windows::core::PCWSTR;
-        let src: Vec<u16> = tmp_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst: Vec<u16> = dest_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            MoveFileExW(
-                PCWSTR(src.as_ptr()),
-                PCWSTR(dst.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING,
-            )
-            .map_err(|_| std::io::Error::last_os_error())
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(tmp_path, dest_path)
-    }
-}
-
 fn save_history_wav_in_dir(dir: &std::path::Path, record_id: Uuid, pcm: &[i16]) -> Option<String> {
     if pcm.is_empty() {
         return None;
@@ -360,7 +329,7 @@ fn save_history_wav_in_dir(dir: &std::path::Path, record_id: Uuid, pcm: &[i16]) 
             writer.write_sample(sample).map_err(|e| e.to_string())?;
         }
         writer.finalize().map_err(|e| e.to_string())?;
-        replace_wav_atomic(&tmp_path, &path).map_err(|e| e.to_string())?;
+        crate::atomic_file::replace_file_io(&tmp_path, &path).map_err(|e| e.to_string())?;
         Ok(())
     })();
     if write_res.is_err() {

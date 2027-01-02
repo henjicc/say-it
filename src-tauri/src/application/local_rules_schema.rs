@@ -389,42 +389,12 @@ pub fn write_filter_config_atomically(
 }
 
 pub fn replace_file_atomically(source: &Path, destination: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::core::PCWSTR;
-        use windows::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-        let src_wide: Vec<u16> = source
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst_wide: Vec<u16> = destination
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            MoveFileExW(
-                PCWSTR(src_wide.as_ptr()),
-                PCWSTR(dst_wide.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        }
-        .map_err(|e| format!("原子替换文件失败：{e}"))?;
-        Ok(())
-    }
+    crate::atomic_file::replace_file_atomically(source, destination)?;
     #[cfg(not(windows))]
-    {
-        std::fs::rename(source, destination)
-            .map_err(|e| format!("原子替换文件失败：{e}"))?;
-        if let Some(parent) = destination.parent() {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+    if let Some(parent) = destination.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
         }
-        Ok(())
     }
+    Ok(())
 }
