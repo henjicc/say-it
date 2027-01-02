@@ -44,7 +44,7 @@ pub const AUTOSTART_APP_NAME: &str = if IS_BETA {
 pub const AUTOSTART_APP_NAME: &str = if IS_BETA {
     "SayIt-NSH-Beta"
 } else {
-    "SayIt"
+    "说吧!"
 };
 
 pub const OBS_PORT: u16 = if IS_BETA { 57322 } else { 57321 };
@@ -72,6 +72,65 @@ pub const SPOUT_PRESERVE_ACTIVE_SENDER: bool = IS_BETA;
 pub const UPDATER_DEFAULT_CHANNEL: &str = if IS_BETA { "nsh-beta" } else { "stable" };
 
 pub const UPDATER_INSTALL_SUPPORTED: bool = !IS_BETA;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LegacyRollbackAsset {
+    pub version: &'static str,
+    pub tag: &'static str,
+    pub release_url: &'static str,
+    pub filename: &'static str,
+    pub size_bytes: u64,
+    pub sha256: &'static str,
+    pub urls: &'static [&'static str],
+}
+
+pub const LEGACY_ROLLBACK_VERSION: &str = "2.2.12";
+pub const LEGACY_ROLLBACK_TAG: &str = "v2.2.12";
+pub const LEGACY_ROLLBACK_RELEASE_URL: &str =
+    "https://github.com/henjicc/say-it/releases/tag/v2.2.12";
+
+/// 最后一个旧版（v2.2.12）的 Windows 安装包元数据，校验值与大小取自 GitHub v2.2.12 发布页 SHA256SUMS.txt。
+pub const LEGACY_ROLLBACK_WINDOWS: LegacyRollbackAsset = LegacyRollbackAsset {
+    version: LEGACY_ROLLBACK_VERSION,
+    tag: LEGACY_ROLLBACK_TAG,
+    release_url: LEGACY_ROLLBACK_RELEASE_URL,
+    filename: "SayIt_2.2.12_x64-setup.exe",
+    size_bytes: 38_978_205,
+    sha256: "8c58bb3bce64ba9699801e3e90fe7029f0ea4c6d0e24dd2968ff3173bc35e314",
+    urls: &[
+        "https://cnb.cool/henjicc/say-it/-/releases/download/v2.2.12/SayIt_2.2.12_x64-setup.exe",
+        "https://github.com/henjicc/say-it/releases/download/v2.2.12/SayIt_2.2.12_x64-setup.exe",
+    ],
+};
+
+/// 最后一个旧版（v2.2.12）的 macOS 安装包元数据，校验值与大小取自 GitHub v2.2.12 发布页 SHA256SUMS.txt。
+pub const LEGACY_ROLLBACK_MACOS: LegacyRollbackAsset = LegacyRollbackAsset {
+    version: LEGACY_ROLLBACK_VERSION,
+    tag: LEGACY_ROLLBACK_TAG,
+    release_url: LEGACY_ROLLBACK_RELEASE_URL,
+    filename: "SayIt_2.2.12_arm64.dmg",
+    size_bytes: 38_092_126,
+    sha256: "6b33b7ebe19b57bd3f9b255ed2a0d29fa4e231ce8a6f943ba3e1cfc91076eb02",
+    urls: &[
+        "https://cnb.cool/henjicc/say-it/-/releases/download/v2.2.12/SayIt_2.2.12_arm64.dmg",
+        "https://github.com/henjicc/say-it/releases/download/v2.2.12/SayIt_2.2.12_arm64.dmg",
+    ],
+};
+
+pub fn legacy_rollback_asset() -> Option<&'static LegacyRollbackAsset> {
+    #[cfg(windows)]
+    {
+        Some(&LEGACY_ROLLBACK_WINDOWS)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(&LEGACY_ROLLBACK_MACOS)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
 
 pub const CUSTOM_ROOT_SUBDIR: &str = if IS_BETA {
     "SayItBetaData"
@@ -290,7 +349,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             assert_eq!(AUTOSTART_APP_NAME, "com.henjicc.sayit.autostart");
             #[cfg(not(target_os = "macos"))]
-            assert_eq!(AUTOSTART_APP_NAME, "SayIt");
+            assert_eq!(AUTOSTART_APP_NAME, "说吧!");
         }
         assert!(is_prerelease_version("3.0.0-beta.1"));
         assert!(is_prerelease_version("2.3.0-rc.1"));

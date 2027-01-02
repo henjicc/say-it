@@ -428,8 +428,38 @@ fn set_enabled(dir: &Path, enabled: bool) -> Result<McpStatus, String> {
     configure(dir, enabled, |_| Ok(()))
 }
 
+/// 正式版由 `sayit-mcp` 直读 `history.sqlite3` 与 `storage.json`，无需落盘明文听写历史快照；
+/// 仅测试版严格隔离模式依赖 `nsh-mcp-history.json`。
+const WRITE_HISTORY_SNAPSHOT: bool = crate::identity::IS_BETA;
+
 pub fn disable(dir: &Path) -> Result<McpStatus, String> {
     configure(dir, false, |_| Ok(()))
+}
+
+/// 回退启动旧版安装器成功后清理明文快照，保持 `mcp-config.json` 原开关不变。
+pub fn clear_snapshots_for_rollback(dir: &Path) -> Result<(), String> {
+    let _write_guard = crate::settings_ext::try_enter_data_write()?;
+    let _serial = SNAPSHOT_LOCK.lock().map_err(|_| "MCP 同步异常")?;
+    let canon = match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => validate_existing_beta_dir(dir)?,
+    };
+    clear_snapshots(&canon)
+}
+
+/// 清空历史后立即清理明文历史快照；若 MCP 未启用，同时清理残留的个性设定快照。
+/// 调用方已持有数据写门控，此处不再重入 `try_enter_data_write`。
+pub fn clear_snapshots_on_history_clear(dir: &Path) -> Result<(), String> {
+    let _serial = SNAPSHOT_LOCK.lock().map_err(|_| "MCP 同步异常")?;
+    let canon = match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => validate_existing_beta_dir(dir)?,
+    };
+    if read_enabled(&canon) {
+        remove_file_if_regular(&canon.join(NSH_MCP_HISTORY_FILE))
+    } else {
+        clear_snapshots(&canon)
+    }
 }
 
 fn configure(
@@ -557,7 +587,10 @@ pub fn sync_history_snapshot(
     let _write_guard = crate::settings_ext::try_enter_data_write()?;
     let _serial = SNAPSHOT_LOCK.lock().map_err(|_| "MCP 同步异常")?;
     let canon = validate_existing_beta_dir(dir)?;
-    if !read_enabled(&canon) {
+    if !WRITE_HISTORY_SNAPSHOT || !read_enabled(&canon) {
+        return remove_file_if_regular(&canon.join(NSH_MCP_HISTORY_FILE));
+    }
+    if history_enabled && save_history && !records.iter().any(|r| r.is_persisted_dictation()) {
         return remove_file_if_regular(&canon.join(NSH_MCP_HISTORY_FILE));
     }
     write_history(&canon, records, history_enabled, save_history)
@@ -629,7 +662,15 @@ pub fn enable_with_snapshots(
     data: &PersonaSnapshotData,
 ) -> Result<McpStatus, String> {
     configure(dir, true, |canon| {
-        write_history(canon, records, history_enabled, save_history)?;
+        if WRITE_HISTORY_SNAPSHOT
+            && (!history_enabled
+                || !save_history
+                || records.iter().any(|r| r.is_persisted_dictation()))
+        {
+            write_history(canon, records, history_enabled, save_history)?;
+        } else {
+            remove_file_if_regular(&canon.join(NSH_MCP_HISTORY_FILE))?;
+        }
         write_persona(canon, data)
     })
 }
@@ -962,13 +1003,33 @@ mod tests {
 
         let mut rec = crate::history::Record::new(Page::Dictation.name(), "已完成", "测试内容".into());
         rec.mark_persisted();
+        // 正式版不写明文历史快照，且会顺手清理历史遗留文件；个性快照在关闭/回退时清除。
+        if !WRITE_HISTORY_SNAPSHOT {
+            std::fs::write(dir.join(NSH_MCP_HISTORY_FILE), b"{}").unwrap();
+        }
         sync_history_snapshot(&dir, &[rec], true, true).unwrap();
-        assert!(dir.join(NSH_MCP_HISTORY_FILE).is_file());
+        if WRITE_HISTORY_SNAPSHOT {
+            assert!(dir.join(NSH_MCP_HISTORY_FILE).is_file());
+        } else {
+            assert!(!dir.join(NSH_MCP_HISTORY_FILE).exists());
+        }
+        sync_persona_snapshot(&dir, &extract_persona_snapshot(&Preferences::default())).unwrap();
+        assert!(dir.join(NSH_MCP_PERSONA_FILE).is_file());
 
         let st_off = set_enabled(&dir, false).unwrap();
         assert!(!st_off.enabled);
         assert!(!dir.join(NSH_MCP_HISTORY_FILE).exists());
         assert!(!dir.join(NSH_MCP_PERSONA_FILE).exists());
+
+        // 回退清理明文快照时保持 mcp-config.json 开关不变。
+        set_enabled(&dir, true).unwrap();
+        std::fs::write(dir.join(NSH_MCP_HISTORY_FILE), b"{}").unwrap();
+        sync_persona_snapshot(&dir, &extract_persona_snapshot(&Preferences::default())).unwrap();
+        clear_snapshots_for_rollback(&dir).unwrap();
+        assert!(read_enabled(&dir));
+        assert!(!dir.join(NSH_MCP_HISTORY_FILE).exists());
+        assert!(!dir.join(NSH_MCP_PERSONA_FILE).exists());
+
         set_enabled(&dir, true).unwrap();
         std::fs::create_dir(dir.join(NSH_MCP_HISTORY_FILE)).unwrap();
         std::fs::write(dir.join(NSH_MCP_PERSONA_FILE), b"{}").unwrap();
@@ -1099,7 +1160,15 @@ mod tests {
         persisted_rec.mark_persisted();
         persisted_rec.app_name = "Code.exe".into();
         persisted_rec.edit("请把测试报告 sk-1234567890abcdefghij 发出来".into());
+        if !WRITE_HISTORY_SNAPSHOT {
+            crate::history_db::upsert_record(&dir, &persisted_rec).unwrap();
+            crate::history_db::wal_checkpoint_truncate(&dir);
+            crate::history_db::release_cached_connection();
+        }
         sync_history_snapshot(&dir, &[transient_rec, persisted_rec], true, true).unwrap();
+        if !WRITE_HISTORY_SNAPSHOT {
+            assert!(!dir.join(NSH_MCP_HISTORY_FILE).exists());
+        }
 
         let mut prefs = Preferences::default();
         prefs.hotwords = vec![Hotword {

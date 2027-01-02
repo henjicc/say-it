@@ -19,6 +19,7 @@ import { useSmoothScroll } from "./lib/smoothScroll";
 import { useInView } from "./lib/motion";
 import {
   DOWNLOAD_LINKS,
+  LEGACY_DOWNLOAD_LINKS,
   REPO_LINKS,
   detectPlatform,
   fetchLatestRelease,
@@ -198,6 +199,15 @@ export default function App() {
           <footer>
             <a href={links.windows.githubUrl}>{messages.download.githubWin}</a>
             <a href={links.macArm.githubUrl}>{messages.download.githubMac}</a>
+            <a
+              href={
+                platform === "mac"
+                  ? LEGACY_DOWNLOAD_LINKS.macArm.primaryUrl
+                  : LEGACY_DOWNLOAD_LINKS.windows.primaryUrl
+              }
+            >
+              {messages.download.legacy}
+            </a>
             <a href={REPO_LINKS.changelog} target="_blank" rel="noreferrer">{messages.download.changelog}</a>
             <a href={REPO_LINKS.releases} target="_blank" rel="noreferrer">{messages.download.releases}</a>
           </footer>

@@ -18,6 +18,7 @@ pub const UPDATE_DIALOG: (Page, usize) = (Page::Settings, 10);
 pub const CONTENT_DIAG_DIALOG: (Page, usize) = (Page::Settings, 11);
 pub const CLEAR_LOGS_DIALOG: (Page, usize) = (Page::Settings, 12);
 pub const RESET_DATA_DIALOG: (Page, usize) = (Page::Settings, 13);
+pub const ROLLBACK_LEGACY_DIALOG: (Page, usize) = (Page::Settings, 14);
 
 const RELEASES_PAGE: &str = "https://github.com/henjicc/say-it/releases";
 const CUSTOM_ROOT_SUBDIR: &str = crate::identity::CUSTOM_ROOT_SUBDIR;
@@ -388,26 +389,16 @@ fn verify_downloaded_installer_file(
     Ok(path)
 }
 
-fn launch_verified_installer(
-    product_id: &str,
-    channel: &str,
-    updates_dir: &Path,
-    filename: &str,
-    size_bytes: u64,
-    sha256: &str,
-) -> Result<(), String> {
-    let path = verify_downloaded_installer_file(
-        product_id,
-        channel,
-        updates_dir,
-        filename,
-        size_bytes,
-        sha256,
-    )?;
+#[cfg(any(windows, test))]
+fn installer_launch_args(pass_update_flag: bool) -> &'static [&'static str] {
+    if pass_update_flag { &["/UPDATE"] } else { &[] }
+}
+
+fn spawn_installer_process(path: &Path, pass_update_flag: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
-        std::process::Command::new(&path)
-            .arg("/UPDATE")
+        std::process::Command::new(path)
+            .args(installer_launch_args(pass_update_flag))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -417,8 +408,9 @@ fn launch_verified_installer(
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = pass_update_flag;
         let output = std::process::Command::new("/usr/bin/open")
-            .arg(&path)
+            .arg(path)
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| format!("打开安装包失败：{e}"))?;
@@ -437,9 +429,102 @@ fn launch_verified_installer(
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = path;
+        let _ = (path, pass_update_flag);
         Err("当前平台暂不支持自动唤起安装".into())
     }
+}
+
+fn launch_verified_installer(
+    product_id: &str,
+    channel: &str,
+    updates_dir: &Path,
+    filename: &str,
+    size_bytes: u64,
+    sha256: &str,
+    pass_update_flag: bool,
+) -> Result<(), String> {
+    let path = verify_downloaded_installer_file(
+        product_id,
+        channel,
+        updates_dir,
+        filename,
+        size_bytes,
+        sha256,
+    )?;
+    spawn_installer_process(&path, pass_update_flag)
+}
+
+fn finalize_db_and_local_llm_for_rollback(data_dir: Option<&Path>) -> Result<(), String> {
+    if let Some(dir) = data_dir {
+        crate::history_db::normalize_formal_smart_input_json(dir)?;
+        crate::history_db::wal_checkpoint_truncate(dir);
+        crate::history_db::release_cached_connection();
+    }
+    crate::engine::residency::release();
+    Ok(())
+}
+
+/// 回退启动收尾严格按顺序执行：先校验安装包 → 收尾数据库与本地模型 → 启动安装器 → 成功后清理明文快照。
+fn run_legacy_rollback_launch_steps<V, F, L, C>(
+    verify: V,
+    finalize_db_and_llm: F,
+    launch_installer: L,
+    cleanup_snapshots: C,
+) -> Result<(), String>
+where
+    V: FnOnce() -> Result<PathBuf, String>,
+    F: FnOnce() -> Result<(), String>,
+    L: FnOnce(&Path) -> Result<(), String>,
+    C: FnOnce() -> Result<(), String>,
+{
+    let installer_path = verify()?;
+    finalize_db_and_llm()?;
+    launch_installer(&installer_path)?;
+    if let Err(err) = cleanup_snapshots() {
+        crate::dlog!("[rollback] 清理 MCP 明文快照失败：{err}");
+    }
+    Ok(())
+}
+
+fn begin_rollback_download_state(u: &mut UpdateSnapshot, total_bytes: u64) {
+    // 回退下载会清理 updates/ 中其他安装包，同步清空旧的更新就绪状态。
+    u.ready_path = None;
+    u.installer_opened = false;
+    u.rollback = RollbackSnapshot {
+        downloading: true,
+        downloaded_bytes: 0,
+        total_bytes,
+        launching: false,
+        error: String::new(),
+    };
+}
+
+fn has_legacy_state_file(data_dir: Option<&Path>) -> bool {
+    data_dir.is_some_and(|dir| {
+        let path = dir.join("say-it-state.json");
+        std::fs::symlink_metadata(&path)
+            .ok()
+            .is_some_and(|meta| !crate::mcp::is_link_or_junction(&meta) && meta.is_file())
+    })
+}
+
+fn rollback_dialog_notices(has_legacy_state: bool, is_macos: bool) -> Vec<&'static str> {
+    let mut items = vec![
+        if has_legacy_state {
+            "设置会回到升级那一刻，在新版中修改的设置不会带回旧版。"
+        } else {
+            "旧版会按全新安装启动。"
+        },
+        "历史记录会保留，在新版中新增的记录回到旧版后也可继续查看。",
+        "新版里新下载的本地模型需要重新下载。",
+        "新版里新增或修改的自定义接口密钥、插件密钥、插件登录和 OBS 密码需要重新填写。",
+        "曾在外部 AI 工具里用过说吧的，请先退出对应工具。",
+        "装回旧版后软件仍会提示更新，如暂不升级可在更新提示中选择忽略。",
+    ];
+    if is_macos {
+        items.insert(5, "替换后可能需要在系统设置中重新授权辅助功能等系统权限。");
+    }
+    items
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -449,6 +534,15 @@ pub struct ReleaseInfo {
     pub published_at: String,
     pub body: String,
     pub html_url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RollbackSnapshot {
+    pub downloading: bool,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub launching: bool,
+    pub error: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -465,6 +559,7 @@ pub struct UpdateSnapshot {
     pub installing: bool,
     pub installer_opened: bool,
     pub error: String,
+    pub rollback: RollbackSnapshot,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1976,8 +2071,9 @@ fn migration_blocker(s: Studio) -> Option<&'static str> {
         || s.downloads.any_active_untracked()
         || s.plugins.busy.get_untracked()
         || s.broadcast.busy.get_untracked()
-        || s.update_check
-            .with_untracked(|u| u.downloading || u.installing)
+        || s.update_check.with_untracked(|u| {
+            u.downloading || u.installing || u.rollback.downloading || u.rollback.launching
+        })
         || s.resetting.get_untracked()
         || s.migrating_data_root.get_untracked()
         || is_data_root_op_active()
@@ -3305,9 +3401,13 @@ pub fn check_updates_now(s: Studio, manual: bool) {
     if s.preview {
         return;
     }
-    let busy = s
-        .update_check
-        .with_untracked(|u| u.checking || u.downloading || u.installing);
+    let busy = s.update_check.with_untracked(|u| {
+        u.checking
+            || u.downloading
+            || u.installing
+            || u.rollback.downloading
+            || u.rollback.launching
+    });
     if busy {
         return;
     }
@@ -3572,6 +3672,166 @@ pub fn check_updates_now(s: Studio, manual: bool) {
     });
 }
 
+fn legacy_rollback_wire_update() -> Result<crate::engine::cloud::wire::WireAvailableUpdate, String>
+{
+    if !UPDATER_INSTALL_SUPPORTED {
+        return Err(NSH_UPDATER_DISABLED_REASON.into());
+    }
+    let asset = crate::identity::legacy_rollback_asset()
+        .ok_or_else(|| "当前平台暂不支持自动回退旧版".to_owned())?;
+    Ok(crate::engine::cloud::wire::WireAvailableUpdate {
+        product_id: crate::identity::PRODUCT_ID.to_owned(),
+        channel: "stable".to_owned(),
+        version: asset.version.to_owned(),
+        tag: asset.tag.to_owned(),
+        pub_date: "2026-12-21T15:51:26Z".to_owned(),
+        prerelease: false,
+        notes: String::new(),
+        release_url: asset.release_url.to_owned(),
+        filename: asset.filename.to_owned(),
+        size_bytes: asset.size_bytes,
+        sha256: asset.sha256.to_owned(),
+        urls: asset.urls.iter().map(|&u| u.to_owned()).collect(),
+    })
+}
+
+fn rollback_busy_without_self_untracked(s: Studio) -> bool {
+    let ime_busy = {
+        #[cfg(windows)]
+        {
+            s.ime.busy.get_untracked()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    s.audio_busy_untracked()
+        || s.file_busy.get_untracked().is_some()
+        || s.downloads.any_active_untracked()
+        || s.plugins.busy.get_untracked()
+        || s.plugins.refreshing()
+        || s.broadcast.busy.get_untracked()
+        || s.lexicon.busy.get_untracked()
+        || s.summary_busy.get_untracked()
+        || s.history.retranscribing.get_untracked().is_some()
+        || ime_busy
+        || s.update_check
+            .with_untracked(|u| u.downloading || u.installing)
+        || s.resetting.get_untracked()
+        || s.migrating_data_root.get_untracked()
+        || is_data_root_op_active()
+}
+
+pub fn rollback_blocked(s: Studio) -> bool {
+    if !UPDATER_INSTALL_SUPPORTED || crate::identity::legacy_rollback_asset().is_none() {
+        return true;
+    }
+    let ime_busy = {
+        #[cfg(windows)]
+        {
+            s.ime.busy.get()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    s.audio_busy()
+        || s.file_busy.get().is_some()
+        || s.downloads.any_active()
+        || s.plugins.busy.get()
+        || s.plugins.refreshing()
+        || s.broadcast.busy.get()
+        || s.lexicon.busy.get()
+        || s.summary_busy.get()
+        || s.history.retranscribing.get().is_some()
+        || ime_busy
+        || s.update_check.with(|u| {
+            u.downloading || u.installing || u.rollback.downloading || u.rollback.launching
+        })
+        || s.resetting.get()
+        || s.migrating_data_root.get()
+        || is_data_root_op_active()
+}
+
+pub fn rollback_blocked_untracked(s: Studio) -> bool {
+    !UPDATER_INSTALL_SUPPORTED
+        || crate::identity::legacy_rollback_asset().is_none()
+        || rollback_busy_without_self_untracked(s)
+        || s.update_check
+            .with_untracked(|u| u.rollback.downloading || u.rollback.launching)
+}
+
+pub fn rollback_blocker(s: Studio) -> Option<&'static str> {
+    if !UPDATER_INSTALL_SUPPORTED {
+        Some(NSH_UPDATER_DISABLED_REASON)
+    } else if crate::identity::legacy_rollback_asset().is_none() {
+        Some("当前平台暂不支持自动回退旧版")
+    } else if rollback_blocked_untracked(s) {
+        Some("请先结束当前任务、更新下载、数据迁移或重置后再回退旧版")
+    } else {
+        None
+    }
+}
+
+pub fn open_rollback_legacy_dialog(s: Studio) {
+    if let Some(reason) = rollback_blocker(s) {
+        s.message.set(reason.into());
+        return;
+    }
+    s.update_check.update(|u| {
+        if !u.rollback.downloading && !u.rollback.launching {
+            u.rollback = RollbackSnapshot::default();
+        }
+    });
+    s.modal.set(Some(ROLLBACK_LEGACY_DIALOG));
+}
+
+fn spawn_verified_package_download(
+    s: Studio,
+    wire: crate::engine::cloud::wire::WireAvailableUpdate,
+    on_progress: impl Fn(u64, u64) + 'static,
+    on_done: impl FnOnce(Result<PathBuf, String>, bool) + 'static,
+) {
+    let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
+    if let Ok(mut guard) = s.update_cancel.get().lock() {
+        if let Some(prev) = guard.replace(cancel.clone()) {
+            prev.store(true, Ordering::Release);
+        }
+    }
+    s.spawn_app(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel_run = cancel.clone();
+        let work = nsh_core::element::blocking(move || {
+            let _write_guard = try_enter_data_write()?;
+            let dir = updates_dir()?;
+            engine::cloud::updater_download(wire, dir, &cancel_run, |downloaded, total| {
+                let _ = tx.send((downloaded, total));
+            })
+        });
+        tokio::pin!(work);
+        let res = loop {
+            tokio::select! {
+                Some((downloaded, total)) = rx.recv() => {
+                    on_progress(downloaded, total);
+                }
+                done = &mut work => break done.map_err(|e| e.to_string()).and_then(|r| r),
+            }
+        };
+        if let Ok(mut guard) = s.update_cancel.get().lock()
+            && guard
+                .as_ref()
+                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &cancel))
+        {
+            guard.take();
+        }
+        let cancelled = cancel.load(Ordering::Acquire);
+        on_done(res, cancelled);
+        s.finish_exit();
+    });
+}
+
 fn start_update_download(s: Studio) {
     if s.preview {
         return;
@@ -3592,7 +3852,7 @@ fn start_update_download(s: Studio) {
         return;
     }
     let Some(wire) = s.update_check.with_untracked(|u| {
-        (!u.downloading && !u.installing)
+        (!u.downloading && !u.installing && !u.rollback.downloading && !u.rollback.launching)
             .then(|| u.wire_available.clone())
             .flatten()
     }) else {
@@ -3606,12 +3866,6 @@ fn start_update_download(s: Studio) {
         s.update_check.update(|u| u.error = e);
         return;
     }
-    let cancel = std::sync::Arc::new(crate::cancellation::CancellationFlag::new(false));
-    if let Ok(mut guard) = s.update_cancel.get().lock() {
-        if let Some(prev) = guard.replace(cancel.clone()) {
-            prev.store(true, Ordering::Release);
-        }
-    }
     s.update_check.update(|u| {
         u.downloading = true;
         u.downloaded_bytes = 0;
@@ -3620,57 +3874,179 @@ fn start_update_download(s: Studio) {
         u.installer_opened = false;
         u.error.clear();
     });
-    s.spawn_app(async move {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let cancel_run = cancel.clone();
-        let work = nsh_core::element::blocking(move || {
-            let _write_guard = try_enter_data_write()?;
-            let dir = updates_dir()?;
-            engine::cloud::updater_download(wire, dir, &cancel_run, |downloaded, total| {
-                let _ = tx.send((downloaded, total));
-            })
-        });
-        tokio::pin!(work);
-        let res = loop {
-            tokio::select! {
-                Some((downloaded, total)) = rx.recv() => {
-                    s.update_check.update(|u| {
-                        u.downloaded_bytes = downloaded;
-                        if total > 0 {
-                            u.total_bytes = total;
-                        }
-                    });
+    spawn_verified_package_download(
+        s,
+        wire,
+        move |downloaded, total| {
+            s.update_check.update(|u| {
+                u.downloaded_bytes = downloaded;
+                if total > 0 {
+                    u.total_bytes = total;
                 }
-                done = &mut work => break done.map_err(|e| e.to_string()).and_then(|r| r),
-            }
-        };
-        if let Ok(mut guard) = s.update_cancel.get().lock()
-            && guard
-                .as_ref()
-                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &cancel))
-        {
-            guard.take();
-        }
-        let cancelled = cancel.load(Ordering::Acquire);
+            });
+        },
+        move |res, cancelled| {
+            s.update_check.update(|u| {
+                u.downloading = false;
+                match res {
+                    Ok(path) => {
+                        u.ready_path = Some(path);
+                        u.downloaded_bytes = u.total_bytes;
+                        u.error.clear();
+                    }
+                    Err(_) if cancelled => {
+                        u.downloaded_bytes = 0;
+                        u.error.clear();
+                    }
+                    Err(err) => {
+                        u.error = err;
+                    }
+                }
+            });
+        },
+    );
+}
+
+fn start_legacy_rollback(s: Studio) {
+    if s.preview {
+        return;
+    }
+    if let Some(reason) = rollback_blocker(s) {
         s.update_check.update(|u| {
-            u.downloading = false;
-            match res {
-                Ok(path) => {
-                    u.ready_path = Some(path);
-                    u.downloaded_bytes = u.total_bytes;
-                    u.error.clear();
-                }
-                Err(_) if cancelled => {
-                    u.downloaded_bytes = 0;
-                    u.error.clear();
-                }
-                Err(err) => {
-                    u.error = err;
-                }
-            }
+            u.rollback.error = reason.into();
         });
-        s.finish_exit();
-    });
+        return;
+    }
+    let wire = match legacy_rollback_wire_update() {
+        Ok(w) => w,
+        Err(err) => {
+            s.update_check.update(|u| u.rollback.error = err);
+            return;
+        }
+    };
+    if let Err(err) = validate_update_download(&wire) {
+        s.update_check.update(|u| u.rollback.error = err);
+        return;
+    }
+    if let Err(e) = updates_dir() {
+        s.update_check.update(|u| u.rollback.error = e);
+        return;
+    }
+    let total_bytes = wire.size_bytes;
+    let launch_wire = wire.clone();
+    s.update_check
+        .update(|u| begin_rollback_download_state(u, total_bytes));
+    spawn_verified_package_download(
+        s,
+        wire,
+        move |downloaded, total| {
+            s.update_check.update(|u| {
+                u.rollback.downloaded_bytes = downloaded;
+                if total > 0 {
+                    u.rollback.total_bytes = total;
+                }
+            });
+        },
+        move |res, cancelled| {
+            if cancelled || s.exiting.get() {
+                s.update_check.update(|u| {
+                    u.rollback.downloading = false;
+                    u.rollback.downloaded_bytes = 0;
+                    u.rollback.error.clear();
+                });
+                return;
+            }
+            if let Err(err) = res {
+                s.update_check.update(|u| {
+                    u.rollback.downloading = false;
+                    u.rollback.error = err;
+                });
+                return;
+            }
+            if rollback_busy_without_self_untracked(s) {
+                s.update_check.update(|u| {
+                    u.rollback.downloading = false;
+                    u.rollback.error =
+                        "请先结束当前任务、更新下载、数据迁移或重置后再回退旧版".into();
+                });
+                return;
+            }
+            let dir = match updates_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    s.update_check.update(|u| {
+                        u.rollback.downloading = false;
+                        u.rollback.error = e;
+                    });
+                    return;
+                }
+            };
+            s.update_check.update(|u| {
+                u.rollback.downloading = false;
+                u.rollback.downloaded_bytes = u.rollback.total_bytes;
+                u.rollback.launching = true;
+                u.rollback.error.clear();
+            });
+            s.spawn_app(async move {
+                s.pause_and_drain_mcp().await;
+                let data_dir = cached_effective_data_dir().or_else(effective_data_dir);
+                let product_id = launch_wire.product_id.clone();
+                let channel = launch_wire.channel.clone();
+                let filename = launch_wire.filename.clone();
+                let size_bytes = launch_wire.size_bytes;
+                let sha256 = launch_wire.sha256.clone();
+                let launch_res = nsh_core::element::blocking(move || {
+                    let data_ref = data_dir.as_deref();
+                    run_legacy_rollback_launch_steps(
+                        || {
+                            verify_downloaded_installer_file(
+                                &product_id,
+                                &channel,
+                                &dir,
+                                &filename,
+                                size_bytes,
+                                &sha256,
+                            )
+                        },
+                        || finalize_db_and_local_llm_for_rollback(data_ref),
+                        // 回退旧安装器不传 /UPDATE，避免旧版跳过 WebView2 运行时检测。
+                        |path| spawn_installer_process(path, false),
+                        || match data_ref {
+                            Some(d) => crate::mcp::clear_snapshots_for_rollback(d),
+                            None => Ok(()),
+                        },
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                match launch_res {
+                    Ok(()) => {
+                        s.update_check.update(|u| {
+                            u.rollback.launching = false;
+                            u.rollback.error.clear();
+                        });
+                        #[cfg(target_os = "macos")]
+                        s.message.set(
+                            "已打开旧版安装包，即将退出，请将「说吧!」拖入「应用程序」替换"
+                                .into(),
+                        );
+                        #[cfg(not(target_os = "macos"))]
+                        s.message.set("旧版安装程序已启动，即将退出以完成回退…".into());
+                        s.quit();
+                    }
+                    Err(err) => {
+                        s.resume_mcp(false);
+                        s.update_check.update(|u| {
+                            u.rollback.launching = false;
+                            u.rollback.error = err;
+                        });
+                        s.finish_exit();
+                    }
+                }
+            });
+        },
+    );
 }
 
 fn install_downloaded_update(s: Studio) {
@@ -3712,7 +4088,11 @@ fn install_downloaded_update(s: Studio) {
         return;
     }
     let Some(wire) = s.update_check.with_untracked(|u| {
-        (!u.downloading && !u.installing && u.ready_path.is_some())
+        (!u.downloading
+            && !u.installing
+            && !u.rollback.downloading
+            && !u.rollback.launching
+            && u.ready_path.is_some())
             .then(|| u.wire_available.clone())
             .flatten()
     }) else {
@@ -3747,7 +4127,15 @@ fn install_downloaded_update(s: Studio) {
         let size_bytes = wire.size_bytes;
         let sha256 = wire.sha256.clone();
         let res = nsh_core::element::blocking(move || {
-            launch_verified_installer(&product_id, &channel, &dir, &filename, size_bytes, &sha256)
+            launch_verified_installer(
+                &product_id,
+                &channel,
+                &dir,
+                &filename,
+                size_bytes,
+                &sha256,
+                true,
+            )
         })
         .await
         .map_err(|e| e.to_string())
@@ -3797,7 +4185,9 @@ pub fn watch_updates(s: Studio) {
                 break;
             }
             if s.prefs.with_untracked(|p| p.updater.auto_check)
-                && !s.update_check.with_untracked(|u| u.checking)
+                && !s.update_check.with_untracked(|u| {
+                    u.checking || u.rollback.downloading || u.rollback.launching
+                })
             {
                 check_updates_now(s, false);
             }
@@ -4924,8 +5314,13 @@ pub fn update_section(s: Studio) -> View {
                     },
                     move |i| {
                         if !UPDATER_INSTALL_SUPPORTED
-                            || s.update_check
-                                .with_untracked(|u| u.checking || u.downloading || u.installing)
+                            || s.update_check.with_untracked(|u| {
+                                u.checking
+                                    || u.downloading
+                                    || u.installing
+                                    || u.rollback.downloading
+                                    || u.rollback.launching
+                            })
                         {
                             return;
                         }
@@ -4945,8 +5340,13 @@ pub fn update_section(s: Studio) -> View {
                 .w(px(140.))
                 .disabled(move || {
                     !UPDATER_INSTALL_SUPPORTED
-                        || s.update_check
-                            .with(|u| u.checking || u.downloading || u.installing)
+                        || s.update_check.with(|u| {
+                            u.checking
+                                || u.downloading
+                                || u.installing
+                                || u.rollback.downloading
+                                || u.rollback.launching
+                        })
                 }),
             )
             .tooltip(tip(if UPDATER_INSTALL_SUPPORTED {
@@ -7056,6 +7456,179 @@ pub fn clear_logs_dialog(s: Studio) -> View {
         )
 }
 
+pub fn rollback_legacy_dialog(s: Studio) -> View {
+    let t = theme();
+    let close = move || {
+        if !s
+            .update_check
+            .with_untracked(|u| u.rollback.downloading || u.rollback.launching)
+        {
+            s.modal.set(None);
+        }
+    };
+    let bullet = move |content: &'static str| {
+        view()
+            .flex_row()
+            .items_start()
+            .gap(px(8.))
+            .child(
+                view()
+                    .flex_none()
+                    .w(px(5.))
+                    .h(px(5.))
+                    .mt(px(8.))
+                    .rounded_full()
+                    .bg(rgb(t.subtle)),
+            )
+            .child(
+                line(content, 13., t.muted)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .line_height(nsh_core::LineHeight::Multiple(1.55)),
+            )
+    };
+    let has_legacy_state = if s.preview {
+        true
+    } else {
+        has_legacy_state_file(effective_data_dir().as_deref())
+    };
+    let notices = rollback_dialog_notices(has_legacy_state, cfg!(target_os = "macos"));
+    view()
+        .child(
+            view()
+                .px(px(20.))
+                .py(px(16.))
+                .gap(px(12.))
+                .child(
+                    line(
+                        "将下载并安装旧版「说吧！」v2.2.12（最后一个旧版），校验通过后将打开安装程序并退出当前应用。",
+                        13.5,
+                        t.fg,
+                    )
+                    .line_height(nsh_core::LineHeight::Multiple(1.55)),
+                )
+                .child(
+                    view()
+                        .gap(px(6.))
+                        .children(notices.into_iter().map(bullet)),
+                )
+                .when(cfg!(target_os = "macos"), |v| {
+                    v.child(
+                        line(
+                            "打开安装包后，请将「说吧!」拖入「应用程序」替换原应用。",
+                            12.,
+                            t.subtle,
+                        )
+                        .line_height(nsh_core::LineHeight::Multiple(1.5)),
+                    )
+                })
+                .child(dynamic(move || {
+                    let rb = s.update_check.with(|u| u.rollback.clone());
+                    if rb.downloading {
+                        let ratio = if rb.total_bytes > 0 {
+                            (rb.downloaded_bytes as f32 / rb.total_bytes as f32).clamp(0.03, 1.0)
+                        } else {
+                            0.12
+                        };
+                        let status_text = if rb.total_bytes > 0 {
+                            let pct = (rb.downloaded_bytes * 100 / rb.total_bytes).min(100);
+                            format!(
+                                "正在下载并校验安装包… {} / {}（{pct}%）",
+                                crate::model_list::bytes(rb.downloaded_bytes),
+                                crate::model_list::bytes(rb.total_bytes)
+                            )
+                        } else {
+                            "正在连接下载镜像…".into()
+                        };
+                        view()
+                            .gap(px(6.))
+                            .child(line(status_text, 12., t.muted))
+                            .child(
+                                view()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(t.strong_bg())
+                                    .child(
+                                        view()
+                                            .h_full()
+                                            .w(relative(ratio))
+                                            .rounded_full()
+                                            .bg(rgb(t.accent)),
+                                    ),
+                            )
+                            .into_element()
+                    } else if rb.launching {
+                        line("校验通过，正在打开安装程序…", 12.5, t.muted).into_element()
+                    } else if !rb.error.is_empty() {
+                        line(rb.error, 12.5, t.err)
+                            .line_height(nsh_core::LineHeight::Multiple(1.5))
+                            .into_element()
+                    } else {
+                        view().into_element()
+                    }
+                })),
+        )
+        .child(dynamic(move || {
+            let rb = s.update_check.with(|u| u.rollback.clone());
+            let blocked = rollback_blocked(s);
+            let show_web_fallback =
+                !rb.downloading && !rb.launching && !rb.error.is_empty();
+            view()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .gap(px(8.))
+                .px(px(20.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(rgb(t.line))
+                .child(if show_web_fallback {
+                    secondary("网页下载", move || {
+                        s.spawn_app(async move {
+                            if !nsh_core::element::open_url(
+                                crate::identity::LEGACY_ROLLBACK_RELEASE_URL,
+                            )
+                            .await
+                            {
+                                s.message.set("无法打开发布页面".into());
+                            }
+                        });
+                    })
+                    .h(px(26.))
+                    .into_element()
+                } else {
+                    view().into_element()
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(rb.downloading, |v| {
+                            v.child(
+                                secondary("取消下载", move || cancel_update_download(s))
+                                    .h(px(26.)),
+                            )
+                        })
+                        .when(rb.launching, |v| {
+                            v.child(button("正在打开…", true, || {}).h(px(26.)).disabled(true))
+                        })
+                        .when(!rb.downloading && !rb.launching, |v| {
+                            let primary_label = if rb.error.is_empty() {
+                                "确认回退"
+                            } else {
+                                "重试下载"
+                            };
+                            v.child(secondary("取消", close).h(px(26.))).child(
+                                button(primary_label, true, move || start_legacy_rollback(s))
+                                    .h(px(26.))
+                                    .disabled(blocked),
+                            )
+                        }),
+                )
+        }))
+}
+
 pub fn reset_data_dialog(s: Studio) -> View {
     let t = theme();
     let err_msg = signal(String::new());
@@ -8399,6 +8972,576 @@ mod tests {
         let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
         core.mount_root(&nsh_core::element::Root::new::<ResetAbortProbe>(|| ()));
         core.commit().expect("存储重置失败保护验证");
+        assert!(FINISHED.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn legacy_rollback_constants_validation_and_sha256_verification() {
+        let win = crate::identity::LEGACY_ROLLBACK_WINDOWS;
+        let mac = crate::identity::LEGACY_ROLLBACK_MACOS;
+        assert_eq!(win.version, "2.2.12");
+        assert_eq!(win.tag, "v2.2.12");
+        assert_eq!(win.filename, "SayIt_2.2.12_x64-setup.exe");
+        assert_eq!(win.size_bytes, 38_978_205);
+        assert_eq!(
+            win.sha256,
+            "8c58bb3bce64ba9699801e3e90fe7029f0ea4c6d0e24dd2968ff3173bc35e314"
+        );
+        assert_eq!(win.urls.len(), 2);
+        assert!(win.urls[0].starts_with("https://cnb.cool/henjicc/say-it/-/releases/download/v2.2.12/"));
+        assert!(win.urls[1].starts_with("https://github.com/henjicc/say-it/releases/download/v2.2.12/"));
+
+        assert_eq!(mac.version, "2.2.12");
+        assert_eq!(mac.tag, "v2.2.12");
+        assert_eq!(mac.filename, "SayIt_2.2.12_arm64.dmg");
+        assert_eq!(mac.size_bytes, 38_092_126);
+        assert_eq!(
+            mac.sha256,
+            "6b33b7ebe19b57bd3f9b255ed2a0d29fa4e231ce8a6f943ba3e1cfc91076eb02"
+        );
+        assert_eq!(mac.urls.len(), 2);
+        assert!(mac.urls[0].starts_with("https://cnb.cool/henjicc/say-it/-/releases/download/v2.2.12/"));
+        assert!(mac.urls[1].starts_with("https://github.com/henjicc/say-it/releases/download/v2.2.12/"));
+
+        if crate::identity::IS_BETA {
+            assert!(legacy_rollback_wire_update().is_err());
+        } else {
+            let wire = legacy_rollback_wire_update().expect("formal build should construct v2.2.12 wire update");
+            assert_eq!(wire.version, "2.2.12");
+            assert_eq!(wire.channel, "stable");
+            assert!(validate_update_download(&wire).is_ok());
+
+            // 校验本地缓存安装包 SHA-256（仅使用临时目录与编造字节，绝不启动安装器）。
+            use sha2::{Digest, Sha256};
+            let dir = temp_dir("rollback-sha256");
+            let payload = b"fabricated-v2.2.12-installer-payload";
+            let file_path = dir.join(&wire.filename);
+            std::fs::write(&file_path, payload).unwrap();
+            let mut hasher = Sha256::new();
+            hasher.update(payload);
+            let digest = hasher.finalize();
+            let mut expected_sha = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut expected_sha, "{b:02x}");
+            }
+            let verified = verify_downloaded_installer_file(
+                &wire.product_id,
+                &wire.channel,
+                &dir,
+                &wire.filename,
+                payload.len() as u64,
+                &expected_sha,
+            )
+            .expect("matching sha256 and size must pass");
+            assert_eq!(verified, file_path);
+
+            let bad_sha = "0".repeat(64);
+            assert!(
+                verify_downloaded_installer_file(
+                    &wire.product_id,
+                    &wire.channel,
+                    &dir,
+                    &wire.filename,
+                    payload.len() as u64,
+                    &bad_sha,
+                )
+                .is_err(),
+                "tampered sha256 must be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rollback_blocker_blocks_active_tasks_updates_migration_and_reset() {
+        let _serial = test_data_root_lock();
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        FINISHED.store(false, std::sync::atomic::Ordering::Release);
+        #[component]
+        fn RollbackBlockerProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            if !crate::identity::IS_BETA && crate::identity::legacy_rollback_asset().is_some() {
+                assert!(!rollback_blocked(s));
+                assert!(rollback_blocker(s).is_none());
+
+                s.busy.set(Some((Page::Dictation, Activity::Mic)));
+                assert!(rollback_blocked(s));
+                assert!(rollback_blocker(s).is_some());
+                s.busy.set(None);
+                assert!(!rollback_blocked(s));
+
+                s.file_busy.set(Some(Page::Transcript));
+                assert!(rollback_blocked(s));
+                s.file_busy.set(None);
+
+                s.summary_busy.set(true);
+                assert!(rollback_blocked(s));
+                s.summary_busy.set(false);
+
+                s.update_check.update(|u| u.downloading = true);
+                assert!(rollback_blocked(s));
+                s.update_check.update(|u| u.downloading = false);
+
+                s.update_check.update(|u| u.rollback.downloading = true);
+                assert!(rollback_blocked(s));
+                assert!(migration_blocker(s).is_some());
+                s.update_check.update(|u| u.rollback.downloading = false);
+
+                s.migrating_data_root.set(true);
+                assert!(rollback_blocked(s));
+                s.migrating_data_root.set(false);
+
+                s.resetting.set(true);
+                assert!(rollback_blocked(s));
+                s.resetting.set(false);
+
+                {
+                    let _lock = MigrateLock::acquire_with_timeout(Duration::from_millis(50))
+                        .expect("acquire migrate lock");
+                    assert!(rollback_blocked(s));
+                    assert!(rollback_blocker(s).is_some());
+                }
+                assert!(!rollback_blocked(s));
+            }
+            FINISHED.store(true, std::sync::atomic::Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<RollbackBlockerProbe>(|| ()));
+        core.commit().expect("回退阻塞状态验证");
+        assert!(FINISHED.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn legacy_upgrade_and_native_writes_preserve_say_it_state_bytes_and_legacy_history_columns() {
+        let _serial = test_data_root_lock();
+        let _restore_slot = RootSlotRestore::capture();
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(prev) => unsafe { std::env::set_var("SAYIT_DATA_DIR", prev) },
+                    None => unsafe { std::env::remove_var("SAYIT_DATA_DIR") },
+                }
+            }
+        }
+        let dir = temp_dir("rollback-compat");
+        let _env_guard = EnvGuard(std::env::var_os("SAYIT_DATA_DIR"));
+        unsafe { std::env::set_var("SAYIT_DATA_DIR", &dir) };
+        swap_active_root_for_test(Some(dir.clone()));
+
+        // 1. 写入带自定义缩进与字段顺序的编造旧版 say-it-state.json，验证新版迁移与写设置后逐字节不变。
+        let legacy_state_path = dir.join("say-it-state.json");
+        let legacy_state_bytes = b"{\n  \"app_settings\": {\n    \"schemaVersion\": 11,\n    \"uiPrefs\": { \"locale\": \"zh-Hans\", \"proMode\": false },\n    \"dictationPrefs\": { \"smartProcessingEnabled\": true }\n  },\n  \"dictation\": { \"inject_method\": \"paste\" },\n  \"custom_legacy_marker\": \"keep-exact-bytes\"\n}\n".to_vec();
+        std::fs::write(&legacy_state_path, &legacy_state_bytes).unwrap();
+
+        // 2. 创建旧版 v2.2.12 history.sqlite3 并插入一条编造的旧历史记录。
+        let db_path = dir.join(crate::history_db::HISTORY_DB_FILE);
+        let seed_conn = rusqlite::Connection::open(&db_path).unwrap();
+        seed_conn
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE history_entries (
+                   id TEXT PRIMARY KEY,
+                   created_at INTEGER NOT NULL,
+                   task_kind TEXT NOT NULL,
+                   source_text TEXT NOT NULL,
+                   output_text TEXT NOT NULL,
+                   final_text TEXT,
+                   final_text_baseline TEXT,
+                   final_text_confidence TEXT,
+                   final_text_source TEXT,
+                   final_text_observed_at INTEGER,
+                   smart_processing_applied INTEGER NOT NULL DEFAULT 0,
+                   learning_status TEXT NOT NULL DEFAULT 'none',
+                   correction_kind TEXT,
+                   learning_scope TEXT,
+                   applied_rule_ids TEXT NOT NULL DEFAULT '[]',
+                   smart_input TEXT,
+                   instruction TEXT NOT NULL DEFAULT '',
+                   app_name TEXT NOT NULL DEFAULT '',
+                   process_name TEXT NOT NULL DEFAULT '',
+                   provider_id TEXT NOT NULL DEFAULT '',
+                   model_id TEXT NOT NULL DEFAULT '',
+                   status TEXT NOT NULL,
+                   error TEXT,
+                   duration_ms INTEGER NOT NULL DEFAULT 0,
+                   audio_path TEXT,
+                   assistant_meta TEXT
+                 );",
+            )
+            .unwrap();
+        seed_conn
+            .execute(
+                "INSERT INTO history_entries
+                 (id, created_at, task_kind, source_text, output_text, final_text,
+                  smart_processing_applied, learning_status, instruction, app_name, process_name,
+                  provider_id, model_id, status, duration_ms)
+                 VALUES ('legacy-v2212-entry-01', 1740100000, 'dictation',
+                         '旧版听写原文', '旧版听写结果。', '旧版听写终稿。',
+                         1, 'active', '', 'Notes', 'notes.exe',
+                         'local', 'sensevoice', 'succeeded', 1800)",
+                [],
+            )
+            .unwrap();
+        drop(seed_conn);
+
+        // 3. 在引擎上下文中执行真实的新版迁移，并模拟用户在新版中修改设置并保存。
+        static MIGRATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        MIGRATED.store(false, std::sync::atomic::Ordering::Release);
+        #[component]
+        fn LegacyCompatProbe() -> impl IntoElement {
+            let fresh = crate::settings::fresh_install_preferences(true);
+            let imported = crate::formal_migration::import_once(None, &fresh)
+                .expect("formal migration should succeed")
+                .expect("should import fabricated legacy state");
+            crate::settings::storage_set_items_atomic(&imported.storage_items)
+                .expect("write migration markers");
+            let mut modified = imported.prefs;
+            modified.pro = true;
+            modified.ui_locale = "en".into();
+            modified.polish = false;
+            crate::settings::save(&modified).expect("native save should write storage.json");
+            MIGRATED.store(true, std::sync::atomic::Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<LegacyCompatProbe>(|| ()));
+        core.commit().expect("旧版迁移与新版写入验证");
+        assert!(MIGRATED.load(std::sync::atomic::Ordering::Acquire));
+
+        // 4. 通过新版历史库加载旧记录并写入一条新版记录。
+        let loaded = crate::history_db::load_from(&dir);
+        assert!(loaded.writable);
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records[0].source, "旧版听写原文");
+
+        let mut native_rec =
+            crate::history::Record::new("语音输入", "已完成", "新版新增听写结果。".into());
+        native_rec.mark_persisted_loaded();
+        native_rec.created_at = 1_740_200_000;
+        native_rec.source = "新版新增听写原文".into();
+        native_rec.app_name = "Editor".into();
+        native_rec.spoken_ms = 2400;
+        native_rec.smart_processing_applied = true;
+        crate::history_db::upsert_record(&dir, &native_rec).expect("native history write");
+        crate::history_db::wal_checkpoint_truncate(&dir);
+        crate::history_db::release_cached_connection();
+
+        // 5. 校验旧版 say-it-state.json 逐字节不变，且新版设置确实已写入 storage.json。
+        assert_eq!(
+            std::fs::read(&legacy_state_path).unwrap(),
+            legacy_state_bytes,
+            "新版迁移与写设置后不得改动旧版 say-it-state.json"
+        );
+        let storage_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("storage.json")).unwrap())
+                .unwrap();
+        let saved_prefs: serde_json::Value =
+            serde_json::from_str(storage_json["preferences"].as_str().unwrap()).unwrap();
+        assert_eq!(saved_prefs["ui_locale"], "en");
+        assert_eq!(saved_prefs["pro"], true);
+
+        // 6. 用旧版 v2.2.12 的完整列清单查询 history_entries，确认旧记录仍在、新记录也能正常读出。
+        let verify_conn = rusqlite::Connection::open(&db_path).unwrap();
+        type LegacyRow = (
+            String,
+            i64,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            Option<String>,
+        );
+        let mut stmt = verify_conn
+            .prepare(
+                "SELECT id, created_at, task_kind, source_text, output_text, final_text, final_text_baseline,
+                        final_text_confidence, final_text_source, final_text_observed_at,
+                        smart_processing_applied, learning_status, correction_kind, learning_scope,
+                        applied_rule_ids, instruction, app_name, process_name, provider_id,
+                        model_id, status, error, duration_ms, audio_path
+                 FROM history_entries
+                 ORDER BY created_at DESC",
+            )
+            .unwrap();
+        let rows: Vec<LegacyRow> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                    row.get(13)?,
+                    row.get(14)?,
+                    row.get(15)?,
+                    row.get(16)?,
+                    row.get(17)?,
+                    row.get(18)?,
+                    row.get(19)?,
+                    row.get(20)?,
+                    row.get(21)?,
+                    row.get(22)?,
+                    row.get(23)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, native_rec.id.to_string());
+        assert_eq!(rows[0].1, 1_740_200_000);
+        assert_eq!(rows[0].2, "dictation");
+        assert_eq!(rows[0].3, "新版新增听写原文");
+        assert_eq!(rows[0].4, "新版新增听写结果。");
+        assert_eq!(rows[0].10, 1);
+        assert_eq!(rows[0].16, "Editor");
+        assert_eq!(rows[0].20, "succeeded");
+        assert_eq!(rows[0].22, 2400);
+
+        assert_eq!(rows[1].0, "legacy-v2212-entry-01");
+        assert_eq!(rows[1].1, 1_740_100_000);
+        assert_eq!(rows[1].3, "旧版听写原文");
+        assert_eq!(rows[1].4, "旧版听写结果。");
+        assert_eq!(rows[1].5.as_deref(), Some("旧版听写终稿。"));
+        assert_eq!(rows[1].16, "Notes");
+        assert_eq!(rows[1].20, "succeeded");
+        drop(stmt);
+        drop(verify_conn);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_launch_order_preserves_mcp_clears_ready_path_and_adapts_dialog_notices() {
+        let _serial = test_data_root_lock();
+        // 1. 正常更新保留 /UPDATE，回退旧安装器不传 /UPDATE。
+        assert_eq!(installer_launch_args(true), &["/UPDATE"]);
+        assert!(installer_launch_args(false).is_empty());
+
+        // 2. 开始回退下载时同步清空旧正常更新的 ready_path 与 installer_opened。
+        let mut snap = UpdateSnapshot {
+            ready_path: Some(PathBuf::from(r"C:\Users\example\updates\SayIt_2.3.0.exe")),
+            installer_opened: true,
+            ..Default::default()
+        };
+        begin_rollback_download_state(&mut snap, 38_978_205);
+        assert!(snap.ready_path.is_none());
+        assert!(!snap.installer_opened);
+        assert!(snap.rollback.downloading);
+        assert_eq!(snap.rollback.total_bytes, 38_978_205);
+
+        // 3. 回退启动顺序：先校验 → 再收尾 DB/模型 → 再启动安装器 → 成功后才删快照且不改 MCP 开关。
+        let dir = temp_dir("rollback-order-mcp");
+        std::fs::write(dir.join(crate::mcp::MCP_CONFIG_FILE), r#"{"enabled":true}"#).unwrap();
+        std::fs::write(dir.join(crate::mcp::NSH_MCP_HISTORY_FILE), b"{}").unwrap();
+        std::fs::write(dir.join(crate::mcp::NSH_MCP_PERSONA_FILE), b"{}").unwrap();
+
+        // 3a. 校验失败时，DB、MCP 开关与两份明文快照全部保持原样。
+        let steps = std::cell::RefCell::new(Vec::new());
+        let verify_err = run_legacy_rollback_launch_steps(
+            || {
+                steps.borrow_mut().push("verify");
+                Err("校验失败".into())
+            },
+            || {
+                steps.borrow_mut().push("finalize");
+                finalize_db_and_local_llm_for_rollback(Some(&dir))
+            },
+            |_| {
+                steps.borrow_mut().push("launch");
+                Ok(())
+            },
+            || {
+                steps.borrow_mut().push("cleanup");
+                crate::mcp::clear_snapshots_for_rollback(&dir)
+            },
+        );
+        assert!(verify_err.is_err());
+        assert_eq!(*steps.borrow(), vec!["verify"]);
+        assert!(crate::mcp::read_enabled(&dir));
+        assert!(dir.join(crate::mcp::NSH_MCP_HISTORY_FILE).is_file());
+        assert!(dir.join(crate::mcp::NSH_MCP_PERSONA_FILE).is_file());
+
+        // 3b. 启动安装器失败时，不删快照、不改 MCP 开关。
+        steps.borrow_mut().clear();
+        let launch_err = run_legacy_rollback_launch_steps(
+            || {
+                steps.borrow_mut().push("verify");
+                Ok(dir.join("fake-installer.exe"))
+            },
+            || {
+                steps.borrow_mut().push("finalize");
+                finalize_db_and_local_llm_for_rollback(Some(&dir))
+            },
+            |_| {
+                steps.borrow_mut().push("launch");
+                Err("启动失败".into())
+            },
+            || {
+                steps.borrow_mut().push("cleanup");
+                crate::mcp::clear_snapshots_for_rollback(&dir)
+            },
+        );
+        assert!(launch_err.is_err());
+        assert_eq!(*steps.borrow(), vec!["verify", "finalize", "launch"]);
+        assert!(crate::mcp::read_enabled(&dir));
+        assert!(dir.join(crate::mcp::NSH_MCP_HISTORY_FILE).is_file());
+        assert!(dir.join(crate::mcp::NSH_MCP_PERSONA_FILE).is_file());
+
+        // 3c. 数据库损坏时在收尾阶段中止回退，绝不启动安装器也不删快照。
+        let bad_db_dir = temp_dir("rollback-bad-db");
+        std::fs::write(bad_db_dir.join(crate::history_db::HISTORY_DB_FILE), b"corrupt").unwrap();
+        steps.borrow_mut().clear();
+        let db_err = run_legacy_rollback_launch_steps(
+            || {
+                steps.borrow_mut().push("verify");
+                Ok(bad_db_dir.join("fake-installer.exe"))
+            },
+            || {
+                steps.borrow_mut().push("finalize");
+                finalize_db_and_local_llm_for_rollback(Some(&bad_db_dir))
+            },
+            |_| {
+                steps.borrow_mut().push("launch");
+                Ok(())
+            },
+            || {
+                steps.borrow_mut().push("cleanup");
+                Ok(())
+            },
+        );
+        assert!(db_err.is_err());
+        assert_eq!(*steps.borrow(), vec!["verify", "finalize"]);
+        let _ = std::fs::remove_dir_all(&bad_db_dir);
+
+        // 3d. 全部成功时严格按 verify -> finalize -> launch -> cleanup 顺序，删两份明文快照但保留 MCP 开关。
+        steps.borrow_mut().clear();
+        run_legacy_rollback_launch_steps(
+            || {
+                steps.borrow_mut().push("verify");
+                Ok(dir.join("fake-installer.exe"))
+            },
+            || {
+                steps.borrow_mut().push("finalize");
+                finalize_db_and_local_llm_for_rollback(Some(&dir))
+            },
+            |_| {
+                steps.borrow_mut().push("launch");
+                Ok(())
+            },
+            || {
+                steps.borrow_mut().push("cleanup");
+                crate::mcp::clear_snapshots_for_rollback(&dir)
+            },
+        )
+        .unwrap();
+        assert_eq!(*steps.borrow(), vec!["verify", "finalize", "launch", "cleanup"]);
+        assert!(crate::mcp::read_enabled(&dir));
+        assert!(!dir.join(crate::mcp::NSH_MCP_HISTORY_FILE).exists());
+        assert!(!dir.join(crate::mcp::NSH_MCP_PERSONA_FILE).exists());
+
+        // 4. 重置正式版数据时一并撤销 MCP 与两份快照。
+        std::fs::write(dir.join(crate::mcp::MCP_CONFIG_FILE), r#"{"enabled":true}"#).unwrap();
+        std::fs::write(dir.join(crate::mcp::NSH_MCP_HISTORY_FILE), b"{}").unwrap();
+        std::fs::write(dir.join(crate::mcp::NSH_MCP_PERSONA_FILE), b"{}").unwrap();
+        reset_isolated_test_data_for_mode(&dir, &dir, false).unwrap();
+        assert!(!dir.join(crate::mcp::MCP_CONFIG_FILE).exists());
+        assert!(!dir.join(crate::mcp::NSH_MCP_HISTORY_FILE).exists());
+        assert!(!dir.join(crate::mcp::NSH_MCP_PERSONA_FILE).exists());
+
+        // 5. 回退弹窗提示按 say-it-state.json 存在性与平台裁剪，包含「插件密钥」。
+        assert!(!has_legacy_state_file(Some(&dir)));
+        let win_fresh = rollback_dialog_notices(false, false);
+        assert!(win_fresh.iter().any(|s| s.contains("全新安装启动")));
+        assert!(!win_fresh.iter().any(|s| s.contains("升级那一刻")));
+        assert!(!win_fresh.iter().any(|s| s.contains("辅助功能")));
+        assert!(win_fresh.iter().any(|s| s.contains("本地模型")));
+        assert!(win_fresh.iter().any(|s| s.contains("插件密钥") && s.contains("OBS 密码")));
+        assert!(win_fresh.iter().any(|s| s.contains("外部 AI 工具")));
+
+        std::fs::write(dir.join("say-it-state.json"), b"{}").unwrap();
+        assert!(has_legacy_state_file(Some(&dir)));
+        let mac_upgrade = rollback_dialog_notices(true, true);
+        assert!(mac_upgrade.iter().any(|s| s.contains("升级那一刻")));
+        assert!(!mac_upgrade.iter().any(|s| s.contains("全新安装启动")));
+        assert!(mac_upgrade.iter().any(|s| s.contains("辅助功能")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_blocks_unified_busy_entries_navigation_and_exit_guards() {
+        let _serial = test_data_root_lock();
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        FINISHED.store(false, std::sync::atomic::Ordering::Release);
+        #[component]
+        fn RollbackMutexProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            s.modal.set(Some(ROLLBACK_LEGACY_DIALOG));
+            s.update_check.update(|u| u.rollback.downloading = true);
+            assert!(s.rollback_active_untracked());
+            assert!(s.maintenance_busy_untracked().is_some());
+            assert!(!s.try_go(Page::Settings));
+            assert_eq!(s.modal.get_untracked(), Some(ROLLBACK_LEGACY_DIALOG));
+            s.start(Page::Dictation, engine::Source::Live);
+            assert!(s.busy.get_untracked().is_none());
+            s.start(Page::Captions, engine::Source::Live);
+            assert!(s.busy.get_untracked().is_none());
+            s.transform_text(crate::engine::Task::Polish, "测试".into());
+            assert!(s.busy.get_untracked().is_none());
+
+            // 下载中退出必须等待 rollback.downloading 归零，不能提前派发退出。
+            s.exiting.replace(true);
+            s.finish_exit();
+            assert!(!s.exit_dispatched.get());
+
+            // 启动阶段退出不得打断（quit 返回且不置 exiting）。
+            s.exiting.replace(false);
+            s.update_check.update(|u| {
+                u.rollback.downloading = false;
+                u.rollback.launching = true;
+            });
+            assert!(s.maintenance_busy_untracked().is_some());
+            assert!(!s.try_go(Page::Transcript));
+            s.quit();
+            assert!(!s.exiting.get());
+            assert!(!s.exit_dispatched.get());
+
+            s.update_check.update(|u| u.rollback.launching = false);
+            assert!(s.maintenance_busy_untracked().is_none());
+            FINISHED.store(true, std::sync::atomic::Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<RollbackMutexProbe>(|| ()));
+        core.commit().expect("回退统一互斥与退出守卫验证");
         assert!(FINISHED.load(std::sync::atomic::Ordering::Acquire));
     }
 }

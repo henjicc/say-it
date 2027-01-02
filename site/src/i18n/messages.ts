@@ -101,6 +101,7 @@ export interface SiteMessages {
     qqGroup: string;
     githubWin: string;
     githubMac: string;
+    legacy: string;
     changelog: string;
     releases: string;
   };
@@ -258,6 +259,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       qqGroup: "加入 QQ 交流群",
       githubWin: "Windows 备用下载",
       githubMac: "macOS 备用下载",
+      legacy: "下载旧版 2.2.12",
       changelog: "更新日志",
       releases: "历史版本",
     },
@@ -403,6 +405,7 @@ export const MESSAGES: Record<Locale, SiteMessages> = {
       qqGroup: "Join QQ Group",
       githubWin: "Windows via GitHub",
       githubMac: "macOS via GitHub",
+      legacy: "Download legacy 2.2.12",
       changelog: "Changelog",
       releases: "All releases",
     },

@@ -4,6 +4,31 @@ use std::time::{Duration, Instant};
 
 const PROJECT: &str = "https://github.com/henjicc/say-it";
 
+/// 独立的「回退到旧版」设置行，方便设置页调整布局时直接迁移位置。
+pub fn rollback_legacy_row(s: Studio) -> View {
+    if !crate::identity::UPDATER_INSTALL_SUPPORTED
+        || crate::identity::legacy_rollback_asset().is_none()
+    {
+        return view();
+    }
+    row(
+        "回退到旧版",
+        dynamic(move || {
+            let blocked = crate::settings_ext::rollback_blocked(s);
+            secondary(
+                &format!("回退到 v{}", crate::identity::LEGACY_ROLLBACK_VERSION),
+                move || {
+                    crate::settings_ext::open_rollback_legacy_dialog(s);
+                },
+            )
+            .disabled(blocked)
+            .when(blocked, |v| {
+                v.tooltip(tip("任务进行中、正在下载更新、迁移或重置数据时暂不可回退"))
+            })
+        }),
+    )
+}
+
 fn about_info_rows(
     s: Studio,
     info: Signal<String>,
@@ -117,6 +142,7 @@ fn about_info_rows(
             )
             .tooltip(tip("仅包含软硬件配置与性能耗时，不含输入内容、热词或密钥，适合附在 Issue 或邮件中反馈问题。")),
         )
+        .child(rollback_legacy_row(s))
         .child(when(
             move || !cfg!(debug_assertions) && s.developer.get(),
             move || {
@@ -639,10 +665,7 @@ pub(crate) fn pending_summary(s: Studio) -> Option<PendingSummary> {
     }
     let needs_im = cfg!(target_os = "macos") && s.prefs.with(needs_macos_input_monitoring);
     let needs_screen = cfg!(target_os = "macos")
-        && s.prefs.with(|p| {
-            p.context_enabled()
-                || p.active_ask_vision_authorized()
-        });
+        && s.prefs.with(|p| p.context_enabled() || p.active_ask_vision_authorized());
     let mac_mic_denied =
         cfg!(target_os = "macos") && crate::onboarding::microphone_permission_denied();
     let list = checks(s);

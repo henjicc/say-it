@@ -755,7 +755,7 @@ pub struct Studio {
     pub exiting: Stored<bool>,
     restarting: Stored<bool>,
     shutdown_pending: Stored<bool>,
-    exit_dispatched: Stored<bool>,
+    pub(crate) exit_dispatched: Stored<bool>,
     pub output: Signal<Option<(crate::delivery::Target, crate::delivery::Origin)>>,
     previous: Stored<Option<crate::delivery::Previous>>,
     external_clipboard_fallback: Stored<bool>,
@@ -1440,14 +1440,40 @@ impl Studio {
         self.prefs
             .with(|p| p.execution == crate::application::ExecutionMode::Cloud)
     }
+    pub(crate) fn rollback_active_untracked(self) -> bool {
+        self.update_check
+            .with_untracked(|u| u.rollback.downloading || u.rollback.launching)
+    }
+
+    pub(crate) fn maintenance_busy_untracked(self) -> Option<&'static str> {
+        if self.rollback_active_untracked() {
+            Some("正在回退到旧版，请等待完成或取消后再试")
+        } else if self.resetting.get_untracked()
+            || self.migrating_data_root.get_untracked()
+            || crate::settings_ext::is_data_root_op_active()
+        {
+            Some("正在迁移或重置数据目录，请等待完成后再试")
+        } else {
+            None
+        }
+    }
+
     pub fn mode_locked(self) -> bool {
         self.busy.get().is_some()
             || self.file_busy.get().is_some()
             || self.history.generating_profile()
+            || self
+                .update_check
+                .with(|u| u.rollback.downloading || u.rollback.launching)
     }
     /// 运行模式切换锁：允许在实时字幕与同声传译运行期间切换模式（切纯本地时自动停止在线会话），对齐主分支 `execution_mode.rs`。
     pub fn mode_switch_locked(self) -> bool {
-        if self.history.generating_profile() || self.file_busy.get().is_some() {
+        if self.history.generating_profile()
+            || self.file_busy.get().is_some()
+            || self
+                .update_check
+                .with(|u| u.rollback.downloading || u.rollback.launching)
+        {
             return true;
         }
         match self.busy.get() {
@@ -2323,7 +2349,9 @@ impl Studio {
     }
 
     pub fn try_go(self, page: Page) -> bool {
-        if self.resetting.get_untracked() || self.prefs.with_untracked(|p| p.needs_setup) {
+        if self.maintenance_busy_untracked().is_some()
+            || self.prefs.with_untracked(|p| p.needs_setup)
+        {
             return false;
         }
         if self.page.get_untracked() == Page::Captions && !self.finish_caption() {
@@ -2534,11 +2562,7 @@ impl Studio {
         if page == Page::Captions && !self.finish_caption() {
             return;
         }
-        if self.resetting.get_untracked()
-            || self.migrating_data_root.get_untracked()
-            || crate::settings_ext::is_data_root_op_active()
-        {
-            const BUSY_MSG: &str = "正在迁移或重置数据目录，请等待完成后再试";
+        if let Some(busy_msg) = self.maintenance_busy_untracked() {
             self.active_profile_id.replace(None);
             self.voice.replace(None);
             {
@@ -2547,16 +2571,16 @@ impl Studio {
                 self.output.set(None);
                 if self.answer.with(|c| c.active_voice()) {
                     self.answer
-                        .with(|c| c.complete(self, &Err(BUSY_MSG.into()), false));
+                        .with(|c| c.complete(self, &Err(busy_msg.into()), false));
                     return;
                 }
                 if was_external && !self.preview {
                     let prefs = self.prefs.get_untracked();
-                    crate::indicator::show_notice(&prefs, BUSY_MSG);
+                    crate::indicator::show_notice(&prefs, busy_msg);
                     return;
                 }
             }
-            self.message.set(BUSY_MSG.into());
+            self.message.set(busy_msg.into());
             return;
         }
         // 会议录音仅占用独立音频租约（meeting_state），不锁死全局 s.busy，录音期间文本助手等非音频任务照常可用（对齐主分支 AudioOwner::Meeting）。
@@ -3285,6 +3309,12 @@ impl Studio {
     }
 
     pub fn quit(self) {
+        // 回退安装包校验与启动阶段不可中途打断；启动成功后由回退流程自行触发退出。
+        if !self.exiting.get()
+            && self.update_check.with_untracked(|u| u.rollback.launching)
+        {
+            return;
+        }
         let already_exiting = self.exiting.replace(true);
         crate::system_mute::restore_system_mute_if_active();
         if already_exiting {
@@ -3355,7 +3385,10 @@ impl Studio {
         });
         self.spawn_app(async move {
             nsh_core::prelude::timer(std::time::Duration::from_secs(4)).await;
-            if self.exiting.get() && !self.exit_dispatched.get() {
+            if self.exiting.get()
+                && !self.exit_dispatched.get()
+                && !self.update_check.with_untracked(|u| u.rollback.launching)
+            {
                 crate::dlog!("[quit] graceful exit timed out after 4s, forcing exit");
                 self.dispatch_exit(true);
             }
@@ -3368,7 +3401,9 @@ impl Studio {
             && !self.broadcast.busy.get_untracked()
             && !self.plugins.busy.get_untracked()
             && !self.plugins.refreshing()
-            && !self.update_check.with_untracked(|u| u.downloading)
+            && !self
+                .update_check
+                .with_untracked(|u| u.downloading || u.rollback.downloading || u.rollback.launching)
             && !self.resetting.get_untracked()
             && !self.migrating_data_root.get_untracked()
             && self.busy.get_untracked().is_none()
@@ -5514,9 +5549,7 @@ impl Studio {
         if self.preview
             || self.busy.get_untracked().is_some()
             || self.file_busy.get_untracked().is_some()
-            || self.resetting.get_untracked()
-            || self.migrating_data_root.get_untracked()
-            || crate::settings_ext::is_data_root_op_active()
+            || self.maintenance_busy_untracked().is_some()
             || self.history.retranscribing.get_untracked().is_some()
         {
             return;
@@ -5963,12 +5996,8 @@ impl Studio {
     }
 
     pub fn transform_text(self, task: Task, text: String) {
-        if self.resetting.get_untracked()
-            || self.migrating_data_root.get_untracked()
-            || crate::settings_ext::is_data_root_op_active()
-        {
-            self.message
-                .set("正在迁移或重置数据目录，请等待完成后再试".into());
+        if let Some(msg) = self.maintenance_busy_untracked() {
+            self.message.set(msg.into());
             return;
         }
         if self.busy.get_untracked().is_some()
@@ -6844,12 +6873,8 @@ impl Studio {
         if !self.finish_caption() {
             return;
         }
-        if self.resetting.get_untracked()
-            || self.migrating_data_root.get_untracked()
-            || crate::settings_ext::is_data_root_op_active()
-        {
-            self.message
-                .set("正在迁移或重置数据目录，请等待完成后再试".into());
+        if let Some(msg) = self.maintenance_busy_untracked() {
+            self.message.set(msg.into());
             return;
         }
         if self.page_locked_untracked(Page::Captions) {
@@ -6896,6 +6921,10 @@ impl Studio {
     }
 
     pub fn select_media(self, page: Page, path: std::path::PathBuf) {
+        if let Some(msg) = self.maintenance_busy_untracked() {
+            self.message.set(msg.into());
+            return;
+        }
         if page != Page::Models && self.page_locked_untracked(page) {
             self.message.set("请先结束当前任务".into());
             return;
@@ -6912,14 +6941,6 @@ impl Studio {
             return;
         }
         if page == Page::Models {
-            if self.resetting.get_untracked()
-                || self.migrating_data_root.get_untracked()
-                || crate::settings_ext::is_data_root_op_active()
-            {
-                self.message
-                    .set("正在迁移或重置数据目录，请等待完成后再试".into());
-                return;
-            }
             if self.page_locked_untracked(Page::Models) {
                 return;
             }

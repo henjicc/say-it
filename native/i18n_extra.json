@@ -6367,6 +6367,98 @@
     "未辨識到可用於對齊的語音內容",
     "No speech content was recognized for alignment"
   ],
+  "回退到旧版": [
+    "退回舊版",
+    "Roll Back to Legacy Version"
+  ],
+  "回退到 v2.2.12": [
+    "退回 v2.2.12",
+    "Roll Back to v2.2.12"
+  ],
+  "任务进行中、正在下载更新、迁移或重置数据时暂不可回退": [
+    "任務進行中、正在下載更新、遷移或重設資料時暫不可退回",
+    "Rollback is unavailable while a task, update download, migration, or reset is in progress"
+  ],
+  "将下载并安装旧版「说吧！」v2.2.12（最后一个旧版），校验通过后将打开安装程序并退出当前应用。": [
+    "將下載並安裝舊版「說吧！」v2.2.12（最後一個舊版），驗證通過後將開啟安裝程式並結束目前應用程式。",
+    "Downloads and verifies SayIt v2.2.12 (the last legacy release), then opens the installer and exits this app."
+  ],
+  "设置会回到升级那一刻，在新版中修改的设置不会带回旧版。": [
+    "設定會回到升級那一刻，在新版中修改的設定不會帶回舊版。",
+    "Settings will return to their state at upgrade time; changes made in the new version will not carry back."
+  ],
+  "历史记录会保留，在新版中新增的记录回到旧版后也可继续查看。": [
+    "歷史紀錄會保留，在新版中新增的紀錄回到舊版後也可繼續檢視。",
+    "History is preserved; entries created in the new version remain readable in the legacy version."
+  ],
+  "装回旧版后软件仍会提示更新，如暂不升级可在更新提示中选择忽略。": [
+    "裝回舊版後軟體仍會提示更新，如暫不升級可在更新提示中選擇忽略。",
+    "The legacy version will still prompt for updates; you can choose to ignore it."
+  ],
+  "旧版会按全新安装启动。": [
+    "舊版會按全新安裝啟動。",
+    "The legacy version will start as a fresh installation."
+  ],
+  "新版里新下载的本地模型需要重新下载。": [
+    "新版裡新下載的本機模型需要重新下載。",
+    "Local models newly downloaded in the new version must be downloaded again."
+  ],
+  "新版里新增或修改的自定义接口密钥、插件密钥、插件登录和 OBS 密码需要重新填写。": [
+    "新版裡新增或修改的自訂介面金鑰、外掛金鑰、外掛登入和 OBS 密碼需要重新填寫。",
+    "Custom API keys, plugin keys, plugin logins, and OBS passwords added or changed in the new version must be re-entered."
+  ],
+  "独立数据目录模式下不会读写系统登录项。": [
+    "獨立資料目錄模式下不會讀寫系統登入項目。",
+    "System login items are not read or modified in isolated data directory mode."
+  ],
+  "正在回退到旧版，请等待完成或取消后再试": [
+    "正在退回舊版，請等待完成或取消後再試",
+    "Rolling back to the legacy version. Wait for it to finish or cancel first."
+  ],
+  "历史已清空，但清理外部 AI 快照失败": [
+    "歷史已清空，但清理外部 AI 快照失敗",
+    "History cleared, but failed to clean up external AI snapshots"
+  ],
+  "曾在外部 AI 工具里用过说吧的，请先退出对应工具。": [
+    "曾在外部 AI 工具裡用過說吧的，請先結束對應工具。",
+    "If you used SayIt in an external AI tool, quit that tool first."
+  ],
+  "替换后可能需要在系统设置中重新授权辅助功能等系统权限。": [
+    "取代後可能需要在系統設定中重新授權輔助使用等系統權限。",
+    "After replacing the app, you may need to re-grant Accessibility and other system permissions in System Settings."
+  ],
+  "打开安装包后，请将「说吧!」拖入「应用程序」替换原应用。": [
+    "開啟安裝包後，請將「說吧!」拖入「應用程式」取代原應用程式。",
+    "After the installer opens, drag SayIt into Applications to replace the current app."
+  ],
+  "确认回退": [
+    "確認退回",
+    "Confirm Rollback"
+  ],
+  "重试下载": [
+    "重試下載",
+    "Retry Download"
+  ],
+  "校验通过，正在打开安装程序…": [
+    "驗證通過，正在開啟安裝程式…",
+    "Verified. Opening installer…"
+  ],
+  "旧版安装程序已启动，即将退出以完成回退…": [
+    "舊版安裝程式已啟動，即將結束以完成退回…",
+    "Legacy installer launched. Exiting to complete rollback…"
+  ],
+  "已打开旧版安装包，即将退出，请将「说吧!」拖入「应用程序」替换": [
+    "已開啟舊版安裝包，即將結束，請將「說吧!」拖入「應用程式」取代",
+    "Legacy installer opened. Exiting now—drag SayIt into Applications to replace it."
+  ],
+  "当前平台暂不支持自动回退旧版": [
+    "目前平台暫不支援自動退回舊版",
+    "Automatic rollback is not supported on this platform"
+  ],
+  "请先结束当前任务、更新下载、数据迁移或重置后再回退旧版": [
+    "請先結束目前任務、更新下載、資料遷移或重設後再退回舊版",
+    "Please finish active tasks, update downloads, data migration, or reset before rolling back"
+  ],
   "请先配置可用的选区编辑模型。": [
     "請先設定可用的選區編輯模型。",
     "Please configure an available selection-edit model first."

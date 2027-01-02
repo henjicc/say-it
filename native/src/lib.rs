@@ -1422,6 +1422,9 @@ fn desktop_app() -> AnyElement {
             };
             items.push(desk::MenuItem::new(label).on_select(move || {
                 studio_window(s);
+                if s.maintenance_busy_untracked().is_some() {
+                    return;
+                }
                 if s.prefs.with_untracked(|p| p.needs_setup)
                     || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
                 {
@@ -1503,6 +1506,9 @@ fn desktop_app() -> AnyElement {
                 .on_select(move || open_page(Page::Transcript)),
             desk::MenuItem::new(tr("历史记录", "歷史紀錄", "History")).on_select(move || {
                 studio_window(s);
+                if s.maintenance_busy_untracked().is_some() {
+                    return;
+                }
                 workspace::show_history(s);
             }),
             desk::MenuItem::new(tr("设置…", "設定…", "Settings…"))
@@ -1557,7 +1563,8 @@ fn desktop_app() -> AnyElement {
                     [
                         desk::MenuItem::new(about_label).on_select(move || {
                             studio_window(s);
-                            if s.prefs.with_untracked(|p| p.needs_setup)
+                            if s.maintenance_busy_untracked().is_some()
+                                || s.prefs.with_untracked(|p| p.needs_setup)
                                 || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
                             {
                                 return;
@@ -1567,6 +1574,9 @@ fn desktop_app() -> AnyElement {
                         desk::MenuItem::new(tr("检查更新…", "檢查更新…", "Check for Updates…"))
                             .on_select(move || {
                                 studio_window(s);
+                                if s.maintenance_busy_untracked().is_some() {
+                                    return;
+                                }
                                 if s.prefs.with_untracked(|p| p.needs_setup)
                                     || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
                                 {
@@ -1579,6 +1589,8 @@ fn desktop_app() -> AnyElement {
                                     u.checking
                                         || u.downloading
                                         || u.installing
+                                        || u.rollback.downloading
+                                        || u.rollback.launching
                                         || u.ready_path.is_some()
                                 }) {
                                     crate::settings_ext::check_updates_now(s, true);

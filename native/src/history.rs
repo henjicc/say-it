@@ -1874,21 +1874,25 @@ impl History {
         true
     }
 
-    pub fn clear_all_history(self, message: Signal<String>) -> bool {
+    pub fn clear_all_history(self, message: Signal<String>) -> Option<Option<String>> {
         let items = self.items.get_untracked();
         let write = items.iter().any(|e| !e.transient) || self.is_writable_untracked();
+        let mut snapshot_warning = None;
         if write {
             if !self.is_writable_untracked() {
                 message.set("听写历史或学习记忆不可写，未修改已有数据".into());
-                return false;
+                return None;
             }
             let Some(dir) = history_dir() else {
                 message.set("找不到历史数据目录".into());
-                return false;
+                return None;
             };
-            if let Err(e) = crate::history_db::clear_all_history_and_rules(&dir) {
-                message.set(e);
-                return false;
+            match crate::history_db::clear_all_history_and_rules(&dir) {
+                Ok(warn) => snapshot_warning = warn,
+                Err(e) => {
+                    message.set(e);
+                    return None;
+                }
             }
         }
         stop_history_playback();
@@ -1898,13 +1902,13 @@ impl History {
         self.clear_expression_draft();
         clear_all_history_wavs();
         crate::delivery::cancel_draft_observer_for(None);
-        true
+        Some(snapshot_warning)
     }
     pub fn reset_all(self) -> Result<(), String> {
         stop_history_playback();
         let _ = self.playing_audio.try_set(None);
         let dir = history_dir().ok_or_else(|| "找不到历史数据目录".to_owned())?;
-        reset_history_files(&dir)?;
+        crate::history_db::reset_files(&dir)?;
         let _ = crate::settings::storage_remove_item(KEY);
         let _ = crate::settings::storage_remove_item(USAGE_KEY);
         let _ = crate::settings::storage_remove_item(LEARNING_KEY);
@@ -1917,30 +1921,6 @@ impl History {
         self.totals.set(UsageTotals::default());
         self.items.set(Vec::new());
         Ok(())
-    }
-}
-
-/// 删除历史 SQLite 及恢复提示文件：文件本就不存在算成功，任一文件删除失败返回真实错误，避免旧库残留却误标可写。
-fn reset_history_files(dir: &std::path::Path) -> Result<(), String> {
-    crate::history_db::wal_checkpoint_truncate(dir);
-    let mut errors = Vec::new();
-    for name in [
-        crate::history_db::HISTORY_DB_FILE,
-        crate::history_db::HISTORY_DB_WAL_FILE,
-        crate::history_db::HISTORY_DB_SHM_FILE,
-        crate::history_db::RECOVERY_NOTICE_FILE,
-    ] {
-        let path = dir.join(name);
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => errors.push(format!("{name}: {e}")),
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("清理历史库文件失败（{}）", errors.join("；")))
     }
 }
 
@@ -2554,11 +2534,18 @@ pub fn settings(s: Studio, pro: bool) -> View {
                             "将清空全部本地历史和纠错样本。此操作不可撤销。",
                             "清空历史",
                             move || {
-                                if s.history.clear_all_history(s.message) {
+                                if let Some(warning) = s.history.clear_all_history(s.message) {
                                     if s.can_save.get_untracked() {
                                         s.prefs.update(|p| p.expression.clear());
                                     }
-                                    s.message.set("历史已清空".into());
+                                    s.message.set(match warning {
+                                        Some(err) => format!(
+                                            "{}：{}",
+                                            crate::i18n::t("历史已清空，但清理外部 AI 快照失败"),
+                                            err
+                                        ),
+                                        None => "历史已清空".into(),
+                                    });
                                 }
                             },
                         )),

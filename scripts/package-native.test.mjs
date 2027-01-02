@@ -318,10 +318,16 @@ test("buildWindowsNsisScript 生成完整自包含安装脚本且不含 sayit-sd
     /StrCpy \$INSTDIR \$4\r?\n\s*StrCpy \$UpgradeInPlace 1/,
   );
 
-  // 迁移「说吧!」与「说吧！」自启项到 "${MAINBINARYNAME}" 并删除两个旧键
+  // 迁移「SayIt」与全角「说吧！」自启项到统一名称 "${PRODUCTNAME}"（「说吧!」，含 StartupApproved）：
+  // 先安全读取/写入 StartupApproved，再写并回读确认新 Run 项，最后才删旧项；卸载时三者全清
   assert.ok(
     script.includes(
-      'ReadRegStr $R1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${PRODUCTNAME}"',
+      'ReadRegStr $R0 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${PRODUCTNAME}"',
+    ),
+  );
+  assert.ok(
+    script.includes(
+      'ReadRegStr $R1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${MAINBINARYNAME}"',
     ),
   );
   assert.ok(
@@ -329,22 +335,45 @@ test("buildWindowsNsisScript 生成完整自包含安装脚本且不含 sayit-sd
       'ReadRegStr $R1 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "说吧！"',
     ),
   );
-  assert.ok(
-    script.includes(
-      'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${MAINBINARYNAME}" "$\\"$INSTDIR\\${MAINBINARYNAME}.exe$\\" --autostarted"',
-    ),
-  );
   assert.ok(script.includes("StartupApproved\\Run"));
   assert.ok(
     script.includes(
-      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${PRODUCTNAME}"',
+      'advapi32::RegSetKeyValueW(p 0x80000001, w "${STARTUP_APPROVED_KEY}", w "${PRODUCTNAME}", i 3, p r1, i r2)',
     ),
   );
+  assert.ok(script.includes("${ElseIf} $4 = 2\r\n    ${OrIf} $4 = 3"));
+  assert.ok(script.includes("Call MigrateStartupApproved\r\n    Pop $R7\r\n    ${If} $R7 == \"1\""));
+  const installIdx = script.indexOf("Section Install");
+  const uninstallIdx = script.indexOf("Section Uninstall");
+  const installScript = script.slice(installIdx, uninstallIdx);
+  const writeNewRunIdx = installScript.indexOf(
+    'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${PRODUCTNAME}" "$\\"$INSTDIR\\${MAINBINARYNAME}.exe$\\" --autostarted"',
+  );
+  const deleteMainRunIdx = installScript.indexOf(
+    'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${MAINBINARYNAME}"',
+  );
+  const deleteFullwidthRunIdx = installScript.indexOf(
+    'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "说吧！"',
+  );
+  assert.ok(writeNewRunIdx > 0 && deleteMainRunIdx > writeNewRunIdx && deleteFullwidthRunIdx > writeNewRunIdx);
   assert.ok(
-    script.includes(
-      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "说吧！"',
+    installScript.includes(
+      '${If} $R6 == "1"\r\n    DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${MAINBINARYNAME}"',
     ),
   );
+  const uninstallScript = script.slice(uninstallIdx);
+  for (const name of ["说吧！", "${PRODUCTNAME}", "${MAINBINARYNAME}"]) {
+    assert.ok(
+      uninstallScript.includes(
+        `DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${name}"`,
+      ),
+    );
+    assert.ok(
+      uninstallScript.includes(
+        `DeleteRegValue HKCU "\${STARTUP_APPROVED_KEY}" "${name}"`,
+      ),
+    );
+  }
 
   // 删除旧全角快捷方式时就地补建新版快捷方式，避免 /UPDATE 丢失入口
   assert.ok(

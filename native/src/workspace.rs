@@ -1654,10 +1654,8 @@ fn init_alert_state(s: Studio) -> AlertState {
     });
     let mac_needs_screen = computed(move || {
         cfg!(target_os = "macos")
-            && s.prefs.with(|p| {
-                p.context_enabled()
-                    || p.active_ask_vision_authorized()
-            })
+            && s.prefs
+                .with(|p| p.context_enabled() || p.active_ask_vision_authorized())
     });
     let mac_blocking_missing = computed(move || {
         cfg!(target_os = "macos")
@@ -2377,7 +2375,29 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                             } else {
                                 s.modal.set(Some((Page::Settings, 0)));
                             }
-                        })),
+                        }))
+                        .when(
+                            crate::identity::UPDATER_INSTALL_SUPPORTED
+                                && crate::identity::legacy_rollback_asset().is_some(),
+                            |v| {
+                                v.child(raw_line("·", 12., t.faint)).child(dynamic(move || {
+                                    let blocked = crate::settings_ext::rollback_blocked(s);
+                                    subtle_text_link("回退到旧版", move || {
+                                        if crate::settings_ext::rollback_blocked_untracked(s) {
+                                            return;
+                                        }
+                                        close_alert();
+                                        crate::settings_ext::open_rollback_legacy_dialog(s);
+                                    })
+                                    .disabled(blocked)
+                                    .when(blocked, |v| {
+                                        v.tooltip(tip(
+                                            "任务进行中、正在下载更新、迁移或重置数据时暂不可回退",
+                                        ))
+                                    })
+                                }))
+                            },
+                        ),
                 )
                 .child(dynamic(move || {
                     let has_stale = !collect_upgrade_missing_perms(alerts).is_empty();
@@ -5006,6 +5026,9 @@ pub fn dialog(s: Studio) -> AnyElement {
         let close = move || {
             if s.resetting.get_untracked()
                 || ((page, tab) == (Models, 3) && crate::plugins::modal_installing(s))
+                || ((page, tab) == crate::settings_ext::ROLLBACK_LEGACY_DIALOG
+                    && s.update_check
+                        .with_untracked(|u| u.rollback.downloading || u.rollback.launching))
             {
                 return;
             }
@@ -5046,6 +5069,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         let content_diag_modal = (page, tab) == crate::settings_ext::CONTENT_DIAG_DIALOG;
         let clear_logs_modal = (page, tab) == crate::settings_ext::CLEAR_LOGS_DIALOG;
         let reset_data_modal = (page, tab) == crate::settings_ext::RESET_DATA_DIALOG;
+        let rollback_legacy_modal = (page, tab) == crate::settings_ext::ROLLBACK_LEGACY_DIALOG;
         let delete_profile_modal = (page, tab) == crate::profile_panel::DELETE_DIALOG;
         let trial_perm_modal = (page, tab) == crate::demo::TRIAL_PERM_DIALOG;
         let ocr_confirm_modal = (page, tab) == crate::picker::OCR_CONFIRM_DIALOG;
@@ -5061,6 +5085,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             crate::settings_ext::CONTENT_DIAG_DIALOG => "开启临时正文日志",
             crate::settings_ext::CLEAR_LOGS_DIALOG => "确认清空诊断日志",
             crate::settings_ext::RESET_DATA_DIALOG => "确认重置全部数据",
+            crate::settings_ext::ROLLBACK_LEGACY_DIALOG => "回退到旧版",
             crate::profile_panel::DELETE_DIALOG => "确认删除听写方案",
             crate::demo::TRIAL_PERM_DIALOG => "开启权限即可试说",
             crate::picker::OCR_CONFIRM_DIALOG => "确认使用第三方 OCR",
@@ -5137,6 +5162,7 @@ pub fn dialog(s: Studio) -> AnyElement {
             || content_diag_modal
             || clear_logs_modal
             || reset_data_modal
+            || rollback_legacy_modal
             || delete_profile_modal
             || remove_provider_modal
             || acp_bypass
@@ -5145,6 +5171,7 @@ pub fn dialog(s: Studio) -> AnyElement {
         let is_alert_dialog = content_diag_modal
             || clear_logs_modal
             || reset_data_modal
+            || rollback_legacy_modal
             || delete_profile_modal
             || remove_provider_modal
             || acp_bypass
@@ -5177,7 +5204,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                     .w_full()
                     .when(scenes, |v|v.w(relative(0.8)))
                     .when(templates,|v|v.w(relative(0.86)))
-                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice{436.}else if trial_perm_modal{472.}else if ocr_confirm_modal{460.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if model_import || remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
+                    .max_w(px(if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){672.}else if persona{540.}else if page==Assistant && tab>=7{if tab==9{480.}else{460.}}else if intent{512.}else if notice{436.}else if trial_perm_modal{472.}else if ocr_confirm_modal{460.}else if acp_bypass{448.}else if rename_speaker{384.}else if templates{980.}else if scenes{820.}else if model_import || remove_plugin || confirm_plugin_action || remove_provider_modal || content_diag_modal || clear_logs_modal || reset_data_modal || delete_profile_modal{430.}else if rollback_legacy_modal{460.}else if update_modal{520.}else if guide{660.}else if position{448.}else if script {
                         600.
                     } else if about {
                         380.
@@ -5209,7 +5236,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         } else if matches!((page,tab),(Lexicon,1)|(Lexicon,3)|(Captions,4)){680.}else if persona{560.}else if page==Assistant && tab>=7{crate::interpret::dialog_height(s,tab)}else if intent {if detailed{542.+s.prefs.with(|p|p.intent_scope.ignored.len().min(6)) as f32*34.}else{352.}}else if script {
                             580.
                         } else if about {
-                            if s.developer.get() { 504. } else { 462. }
+                            if s.developer.get() { 550. } else { 508. }
                         } else if page == Settings {
                             match tab {
                                 2 => 534.,
@@ -5290,6 +5317,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                                         && !(page == Models && tab == 3)
                                         && !remove_plugin
                                         && !reset_data_modal
+                                        && !rollback_legacy_modal
                                         && !content_diag_modal
                                         && !clear_logs_modal
                                         && !remove_provider_modal
@@ -5344,6 +5372,7 @@ pub fn dialog(s: Studio) -> AnyElement {
                         .when(content_diag_modal, |v| v.child(crate::settings_ext::content_diag_dialog(s)))
                         .when(clear_logs_modal, |v| v.child(crate::settings_ext::clear_logs_dialog(s)))
                         .when(reset_data_modal, |v| v.child(crate::settings_ext::reset_data_dialog(s)))
+                        .when(rollback_legacy_modal, |v| v.child(crate::settings_ext::rollback_legacy_dialog(s)))
                         .when(delete_profile_modal, |v| v.child(crate::profile_panel::delete_dialog(s)))
                         .when(remove_provider_modal, |v| v.child(crate::provider::remove_provider_dialog(s)))
                         .when(acp_bypass, |v| v.child(crate::template_panel::acp_bypass_dialog(s)))

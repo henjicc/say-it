@@ -217,6 +217,23 @@ fn formal_audio_path_to_filename(audio_path: Option<&str>) -> String {
     name.to_owned()
 }
 
+fn encode_formal_smart_input(smart_input: &str, smart_output: &str) -> Option<String> {
+    if smart_input.is_empty() && smart_output.is_empty() {
+        return None;
+    }
+    if !smart_output.is_empty() {
+        Some(
+            serde_json::json!({
+                "input": smart_input,
+                "output": smart_output,
+            })
+            .to_string(),
+        )
+    } else {
+        Some(serde_json::json!({ "input": smart_input }).to_string())
+    }
+}
+
 fn parse_formal_smart_input(raw: Option<&str>) -> (String, String) {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return (String::new(), String::new());
@@ -225,19 +242,24 @@ fn parse_formal_smart_input(raw: Option<&str>) -> (String, String) {
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
         && let Some(obj) = val.as_object()
     {
-        let input = obj
-            .get("input")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
         let output = obj
             .get("output")
             .or_else(|| obj.get("rawOutput"))
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        if !input.is_empty() || !output.is_empty() {
-            return (input, output);
+        if let Some(input) = obj.get("input").and_then(serde_json::Value::as_str) {
+            return (input.to_owned(), output);
+        }
+        // 旧版 SmartTextRun 等 JSON 对象不含 `input` 键，保留原文作为输入侧上下文，不因存在 `output` 键而丢弃。
+        if obj
+            .keys()
+            .any(|k| !matches!(k.as_str(), "output" | "rawOutput"))
+        {
+            return (text.to_owned(), output);
+        }
+        if !output.is_empty() {
+            return (String::new(), output);
         }
     }
     (text.to_owned(), String::new())
@@ -1638,21 +1660,8 @@ fn upsert_formal_history_entry(
             .collect::<Vec<_>>(),
     )
     .unwrap_or_else(|_| "[]".into());
-    let smart_input: Option<String> = if !rec.smart_input.is_empty() {
-        if !rec.smart_output.is_empty() {
-            Some(
-                serde_json::json!({
-                    "input": rec.smart_input,
-                    "output": rec.smart_output,
-                })
-                .to_string(),
-            )
-        } else {
-            Some(rec.smart_input.clone())
-        }
-    } else {
-        None
-    };
+    // 旧版 clear_learning_memory 会对本列执行 SQLite json_remove，非空时必须始终写入合法 JSON。
+    let smart_input = encode_formal_smart_input(&rec.smart_input, &rec.smart_output);
     let learning_status = serde_json::from_str::<RecordLearningExtract>(rec_json)
         .ok()
         .map(|x| x.learning.trim().to_ascii_lowercase())
@@ -2463,8 +2472,36 @@ pub fn commit_history_and_rules(
     })
 }
 
+/// 回退旧版前用单条 SQL 将 `history_entries.smart_input` 中存量非 JSON 值转为合法 JSON，
+/// 已合法的 JSON 与 NULL 保持原样；若数据库打开或更新失败则返回错误以中止回退。
+pub fn normalize_formal_smart_input_json(dir: &Path) -> Result<(), String> {
+    let path = db_path_in(dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let _guard = crate::settings_ext::try_enter_data_write()?;
+    with_connection(&path, |conn| {
+        if !table_exists(conn, "history_entries").unwrap_or(false) {
+            return Ok(());
+        }
+        conn.execute(
+            "UPDATE history_entries
+             SET smart_input = CASE
+                 WHEN TRIM(smart_input) = '' THEN NULL
+                 ELSE json_object('input', smart_input)
+             END
+             WHERE smart_input IS NOT NULL
+               AND NOT json_valid(smart_input)",
+            [],
+        )
+        .map_err(|e| format!("转换历史库 smart_input 为合法 JSON 失败：{e}"))?;
+        Ok(())
+    })
+}
+
 /// 在单事务内原子清空全部历史记录与学习规则，并同步清空正式版 `history_entries` 与 `correction_rules`。
-pub fn clear_all_history_and_rules(dir: &Path) -> Result<(), String> {
+/// 事务一旦提交即视为清空成功；若后续清理 MCP 明文快照失败，返回 `Ok(Some(warning))` 供上层单独提示。
+pub fn clear_all_history_and_rules(dir: &Path) -> Result<Option<String>, String> {
     let _guard = crate::settings_ext::try_enter_data_write()?;
     with_connection(&db_path_in(dir), |conn| {
         let tx = conn.transaction().map_err(|e| format!("写入历史事务失败：{e}"))?;
@@ -2502,7 +2539,14 @@ pub fn clear_all_history_and_rules(dir: &Path) -> Result<(), String> {
         )
         .map_err(|e| format!("更新表达偏好导入标记失败：{e}"))?;
         tx.commit().map_err(|e| format!("提交清空历史事务失败：{e}"))
-    })
+    })?;
+    match crate::mcp::clear_snapshots_on_history_clear(dir) {
+        Ok(()) => Ok(None),
+        Err(err) => {
+            crate::dlog!("[mcp] 清空历史后清理快照失败：{err}");
+            Ok(Some(err))
+        }
+    }
 }
 
 pub fn save_all_records(dir: &Path, records: &[Record]) -> Result<(), String> {
@@ -2644,15 +2688,27 @@ pub fn save_totals(dir: &Path, totals: UsageTotals) -> Result<(), String> {
     })
 }
 
-pub fn reset_files(dir: &Path) {
+/// 删除历史 SQLite 及恢复提示文件：文件本就不存在算成功，任一文件删除失败返回真实错误，避免旧库残留却误标可写。
+pub fn reset_files(dir: &Path) -> Result<(), String> {
     wal_checkpoint_truncate(dir);
+    let mut errors = Vec::new();
     for name in [
         HISTORY_DB_FILE,
         HISTORY_DB_WAL_FILE,
         HISTORY_DB_SHM_FILE,
         RECOVERY_NOTICE_FILE,
     ] {
-        let _ = std::fs::remove_file(dir.join(name));
+        let path = dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("清理历史库文件失败（{}）", errors.join("；")))
     }
 }
 
@@ -4146,6 +4202,210 @@ mod tests {
         assert_eq!(active_still_intact, 1);
         drop(check3);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_files_removes_db_sidecars_and_ignores_missing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-reset-files-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [HISTORY_DB_FILE, HISTORY_DB_WAL_FILE, RECOVERY_NOTICE_FILE] {
+            std::fs::write(dir.join(name), b"dummy").unwrap();
+        }
+        assert!(reset_files(&dir).is_ok());
+        assert!(!dir.join(HISTORY_DB_FILE).exists());
+        assert!(!dir.join(HISTORY_DB_WAL_FILE).exists());
+        assert!(!dir.join(RECOVERY_NOTICE_FILE).exists());
+        // 再次调用时所有文件均不存在，仍应返回 Ok
+        assert!(reset_files(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formal_smart_input_writes_valid_json_when_output_empty_and_survives_legacy_json_remove() {
+        let _serial = crate::settings_ext::test_data_root_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-smart-input-json-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut input_only =
+            Record::new("语音输入", "已完成", "润色后文本。".into());
+        input_only.mark_persisted_loaded();
+        input_only.created_at = 1_740_300_001;
+        input_only.source = "原始文本".into();
+        input_only.smart_input = "[System]\n润色\n\n[User]\n原始文本".into();
+        input_only.smart_output.clear();
+
+        let mut both = Record::new("语音输入", "已完成", "结果二。".into());
+        both.mark_persisted_loaded();
+        both.created_at = 1_740_300_002;
+        both.source = "原文二".into();
+        both.smart_input = "[System]\n润色\n\n[User]\n原文二".into();
+        both.smart_output = "模型输出二".into();
+
+        let mut empty = Record::new("语音输入", "已完成", "结果三。".into());
+        empty.mark_persisted_loaded();
+        empty.created_at = 1_740_300_003;
+
+        upsert_record(&dir, &input_only).unwrap();
+        upsert_record(&dir, &both).unwrap();
+        upsert_record(&dir, &empty).unwrap();
+        wal_checkpoint_truncate(&dir);
+        release_cached_connection();
+
+        let conn = Connection::open(db_path_in(&dir)).unwrap();
+        let raw_input_only: Option<String> = conn
+            .query_row(
+                "SELECT smart_input FROM history_entries WHERE id = ?1",
+                params![input_only.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let raw_str = raw_input_only.as_deref().expect("smart_input must be present");
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw_str).expect("smart_input must be valid JSON");
+        assert_eq!(parsed["input"], "[System]\n润色\n\n[User]\n原始文本");
+        assert!(parsed.get("output").is_none());
+
+        // 模拟旧版 v2.2.12 clear_learning_memory 的 SQL，不得报 malformed JSON。
+        conn.execute(
+            "UPDATE history_entries
+             SET learning_status = 'none',
+                 correction_kind = NULL,
+                 learning_scope = NULL,
+                 applied_rule_ids = '[]',
+                 smart_input = json_remove(smart_input, '$.learningContext')",
+            [],
+        )
+        .expect("legacy json_remove must succeed on native rows");
+
+        let after_input_only: Option<String> = conn
+            .query_row(
+                "SELECT smart_input FROM history_entries WHERE id = ?1",
+                params![input_only.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            parse_formal_smart_input(after_input_only.as_deref()),
+            ("[System]\n润色\n\n[User]\n原始文本".into(), String::new())
+        );
+
+        let after_both: Option<String> = conn
+            .query_row(
+                "SELECT smart_input FROM history_entries WHERE id = ?1",
+                params![both.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            parse_formal_smart_input(after_both.as_deref()),
+            ("[System]\n润色\n\n[User]\n原文二".into(), "模型输出二".into())
+        );
+
+        let after_empty: Option<String> = conn
+            .query_row(
+                "SELECT smart_input FROM history_entries WHERE id = ?1",
+                params![empty.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(after_empty.is_none());
+        drop(conn);
+
+        // 清空历史应同步清理残留的 MCP 历史快照（MCP 未开启时一并清理个性快照）。
+        std::fs::write(dir.join(crate::mcp::NSH_MCP_HISTORY_FILE), b"{}").unwrap();
+        std::fs::write(dir.join(crate::mcp::NSH_MCP_PERSONA_FILE), b"{}").unwrap();
+        assert_eq!(clear_all_history_and_rules(&dir).unwrap(), None);
+        assert!(!dir.join(crate::mcp::NSH_MCP_HISTORY_FILE).exists());
+        assert!(!dir.join(crate::mcp::NSH_MCP_PERSONA_FILE).exists());
+
+        // 若快照路径异常无法删除，事务已提交仍返回 Ok(Some(warning)) 而非 Err，且数据库已清空。
+        upsert_record(&dir, &both).unwrap();
+        std::fs::create_dir(dir.join(crate::mcp::NSH_MCP_HISTORY_FILE)).unwrap();
+        let warn = clear_all_history_and_rules(&dir)
+            .expect("DB commit succeeded so clear must return Ok")
+            .expect("failed snapshot cleanup must surface warning");
+        assert!(!warn.is_empty());
+        let check_conn = Connection::open(db_path_in(&dir)).unwrap();
+        let remaining: i64 = check_conn
+            .query_row("SELECT COUNT(*) FROM history_entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+        drop(check_conn);
+        let _ = std::fs::remove_dir(dir.join(crate::mcp::NSH_MCP_HISTORY_FILE));
+
+        // 存量非 JSON smart_input 归一化：已合法 JSON 保持逐字节不变，纯文本转为合法 JSON，空串转 NULL。
+        let legacy_smart_run = r#"{"templateId":"t1","inputText":"原句","learningContext":{"rules":[]},"output":"润色"}"#;
+        let legacy_empty_out = r#"{"templateId":"t1","inputText":"仅输入","output":""}"#;
+        let seed = Connection::open(db_path_in(&dir)).unwrap();
+        seed.execute(
+            "INSERT INTO history_entries
+             (id, created_at, task_kind, source_text, output_text, smart_input, status)
+             VALUES ('legacy-plain', 1740300010, 'dictation', 's1', 'o1', '[System]\n旧版纯文本', 'succeeded'),
+                    ('legacy-blank', 1740300011, 'dictation', 's2', 'o2', '   ', 'succeeded'),
+                    ('legacy-valid', 1740300012, 'dictation', 's3', 'o3', ?1, 'succeeded'),
+                    ('legacy-empty-out', 1740300013, 'dictation', 's4', 'o4', ?2, 'succeeded')",
+            params![legacy_smart_run, legacy_empty_out],
+        )
+        .unwrap();
+        drop(seed);
+
+        normalize_formal_smart_input_json(&dir).unwrap();
+        wal_checkpoint_truncate(&dir);
+        release_cached_connection();
+
+        let verify = Connection::open(db_path_in(&dir)).unwrap();
+        let plain_after: String = verify
+            .query_row("SELECT smart_input FROM history_entries WHERE id = 'legacy-plain'", [], |r| r.get(0))
+            .unwrap();
+        let plain_json: serde_json::Value = serde_json::from_str(&plain_after).unwrap();
+        assert_eq!(plain_json["input"], "[System]\n旧版纯文本");
+
+        let blank_after: Option<String> = verify
+            .query_row("SELECT smart_input FROM history_entries WHERE id = 'legacy-blank'", [], |r| r.get(0))
+            .unwrap();
+        assert!(blank_after.is_none());
+
+        let valid_after: String = verify
+            .query_row("SELECT smart_input FROM history_entries WHERE id = 'legacy-valid'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(valid_after, legacy_smart_run);
+
+        verify
+            .execute(
+                "UPDATE history_entries SET smart_input = json_remove(smart_input, '$.learningContext')",
+                [],
+            )
+            .expect("json_remove must succeed after normalize_formal_smart_input_json");
+        drop(verify);
+
+        // 解析旧版 SmartTextRun（含非空 output 与空 output）时不丢输入侧上下文。
+        assert_eq!(
+            parse_formal_smart_input(Some(legacy_smart_run)),
+            (legacy_smart_run.to_owned(), "润色".to_owned())
+        );
+        assert_eq!(
+            parse_formal_smart_input(Some(legacy_empty_out)),
+            (legacy_empty_out.to_owned(), String::new())
+        );
+
+        // 损坏数据库时 normalize_formal_smart_input_json 必须报错以便中止回退。
+        let bad_dir = std::env::temp_dir().join(format!(
+            "sayit-smart-input-corrupt-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(db_path_in(&bad_dir), b"not-a-valid-sqlite-database").unwrap();
+        assert!(normalize_formal_smart_input_json(&bad_dir).is_err());
+
+        release_cached_connection();
+        let _ = std::fs::remove_dir_all(&bad_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
