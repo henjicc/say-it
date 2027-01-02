@@ -351,6 +351,27 @@ impl Preferences {
             .map(|(text, _)| text)
             .collect()
     }
+    pub(crate) fn check_live_caption_translation(&self) -> Result<(), String> {
+        if !self.style.translate {
+            return Ok(());
+        }
+        self.check_translation(true).map_err(str::to_owned)?;
+        if !self.cloud_captions() {
+            match llm_model_for_subtitle(self) {
+                Ok((_, Model::Current)) => {}
+                Ok((_, _)) => {
+                    return Err(
+                        "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译"
+                            .into(),
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+            engine_path()?;
+        }
+        Ok(())
+    }
+
     pub fn check_source(&self, page: Page, source: &Source) -> Result<(), &'static str> {
         if let Source::Interpret(_) = source {
             return self.interpreter().map(|_| ());
@@ -384,6 +405,9 @@ impl Preferences {
                 _ => Recognition::for_source(page, false),
             };
             self.online_asr(usage)?;
+            if page == Page::Captions && matches!(source, Source::Live) && self.style.translate {
+                self.check_translation(true)?;
+            }
             if page == Page::Dictation
                 && self.polish
                 && (self.execution == crate::application::ExecutionMode::Cloud
@@ -2076,22 +2100,7 @@ impl Job {
             return self.transform(*task, text);
         }
         if self.page == Page::Captions && matches!(self.source, Source::Live) {
-            if self.settings.style.translate {
-                if let Err(err) = self.settings.check_translation(true) {
-                    return Err(err.into());
-                } else if !self.settings.cloud_captions() {
-                    if llm_model_for_subtitle(&self.settings).map(|v| v.1)
-                        != Ok(Model::Current)
-                    {
-                        return Err(
-                            "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译"
-                                .into(),
-                        );
-                    } else if let Err(err) = engine_path() {
-                        return Err(err);
-                    }
-                }
-            }
+            self.settings.check_live_caption_translation()?;
             return std::thread::scope(|scope| {
                 let (tx, rx) = tokio::sync::mpsc::channel(64);
                 let cancel = &self.stop.translation;
@@ -6045,7 +6054,7 @@ mod tests {
             tx,
         };
         let err = job.run().expect_err("实时翻译配置不可用时应在启动阶段明确报错");
-        assert!(err.contains("v2.2"), "unexpected error: {err}");
+        assert!(err.contains("未找到"), "unexpected error: {err}");
     }
     #[test]
     #[ignore = "需要本机 Paraformer 文件和运行库"]
@@ -6303,5 +6312,31 @@ mod tests {
             parse_trained_bench_scene("<|im_start|>system\n你是写作助手<|im_end|>\n<|im_start|>user\n"),
             None
         );
+    }
+
+    #[test]
+    fn live_caption_translation_validates_upfront_and_preserves_local_model_error() {
+        let mut p = Preferences::default();
+        p.style.translate = true;
+        p.caption_languages.source = "auto".into();
+        p.caption_languages.target = "xx".into();
+        assert!(p.check_source(Page::Captions, &Source::Live).is_err());
+
+        p.caption_languages.target = "en".into();
+        p.execution = crate::application::ExecutionMode::Local;
+        let empty_dir = std::env::temp_dir().join(format!("sayit-sub-tr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        p.models = empty_dir.to_string_lossy().into_owned();
+        let manifest = Package::Text(p.subtitle_model()).manifest();
+        p.local_model_modes
+            .insert(manifest.id.clone(), crate::application::LocalModelMode::Off);
+        let err = p
+            .check_live_caption_translation()
+            .expect_err("停用的本地翻译模型应返回原始错误");
+        assert!(
+            err.contains("已停用"),
+            "不应把本地模型原始报错覆盖为固定提示，实际：{err}"
+        );
+        let _ = std::fs::remove_dir_all(empty_dir);
     }
 }

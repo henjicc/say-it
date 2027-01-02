@@ -290,17 +290,22 @@ pub fn workspace(s: Studio) -> View {
                 return;
             }
             let paths = drag_paths(&e.uris);
-            let hint = classify_window_drop(
-                s.page.get_untracked(),
-                s.tab.get_untracked(),
-                paths,
-            )
-            .map(|d| d.hint())
-            .filter(|hint| {
-                matches!(hint, DropHint::Sayit)
-                    || (s.modal.get_untracked().is_none()
-                        && !(*hint == DropHint::Media(Models) && s.busy.get_untracked().is_some()))
-            });
+            let layout = s.layout.get_untracked();
+            let tab = s.tab.get_untracked();
+            let hint = classify_window_drop(s.page.get_untracked(), tab, paths)
+                .map(|d| d.hint())
+                .filter(|hint| {
+                    matches!(hint, DropHint::Sayit)
+                        || (s.modal.get_untracked().is_none()
+                            && match hint {
+                                DropHint::Media(page) => !s.page_locked_untracked(*page),
+                                DropHint::Captions => {
+                                    !s.page_locked_untracked(Captions)
+                                        && (layout != Layout::Pro || tab == 7)
+                                }
+                                DropHint::Sayit => true,
+                            })
+                });
             drag_hint.set(hint);
         })
         .on_file_drag_leave(move || drag_hint.set(None))
@@ -320,16 +325,28 @@ pub fn workspace(s: Studio) -> View {
                     if s.modal.get_untracked().is_some() {
                         return;
                     }
-                    if s.layout.get_untracked() != Layout::Pro
-                        && s.tab.get_untracked() != 2
-                        && s.busy.get_untracked().is_none()
-                    {
+                    if s.layout.get_untracked() == Layout::Pro {
+                        if s.tab.get_untracked() == 7 {
+                            crate::script::import_path(s, path);
+                        } else {
+                            s.message.set(
+                                "当前页面不支持导入字幕文件，请切换到「按文稿对齐」或简单模式「字幕编辑」"
+                                    .into(),
+                            );
+                        }
+                        return;
+                    }
+                    if s.page_locked_untracked(Captions) {
+                        s.message.set("请先结束当前任务".into());
+                        return;
+                    }
+                    if s.tab.get_untracked() != 2 {
                         select_tab(s, 2);
                     }
                     s.open_captions(path);
                 }
                 Some(WindowDrop::Media(Models, path)) => {
-                    if s.modal.get_untracked().is_some() || s.busy.get_untracked().is_some() {
+                    if s.modal.get_untracked().is_some() || s.page_locked_untracked(Models) {
                         return;
                     }
                     if !s.prefs.with_untracked(|p| p.comparison.upload) {
@@ -339,6 +356,10 @@ pub fn workspace(s: Studio) -> View {
                 }
                 Some(WindowDrop::Media(page, path)) => {
                     if s.modal.get_untracked().is_some() {
+                        return;
+                    }
+                    if s.page_locked_untracked(page) {
+                        s.message.set("请先结束当前任务".into());
                         return;
                     }
                     if page == Transcript
@@ -1423,6 +1444,13 @@ pub(crate) fn is_error_toast(msg: &str) -> bool {
         || msg.contains("无法")
         || msg.contains("不能")
         || msg.contains("不可用")
+        || msg.contains("不支持")
+        || msg.contains("未找到")
+        || msg.contains("未安装")
+        || msg.contains("未启用")
+        || msg.contains("已停用")
+        || msg.contains("已禁用")
+        || msg.contains("实时翻译需要")
         || msg.contains("拒绝")
         || msg.contains("超时")
         || msg.contains("异常")
@@ -4393,7 +4421,6 @@ fn stage(s: Studio, page: Page, inline: bool, tab: usize) -> View {
                 .get()
                 .is_some_and(|(p, a)| p == page && a != Activity::Processing)
             && s.file_busy.get() != Some(Transcript)
-            && !doc.track().is_empty()
         {
             return transcript::dialogue(s, inline);
         }
@@ -4535,15 +4562,24 @@ fn document_editor(s: Studio, page: Page, inline: bool) -> View {
                         )
                         .disabled(move || busy() || doc.with(String::is_empty)),
                     )
-                    .child(
-                        button("SRT", false, move || s.export(page, Export::Srt))
-                            .disabled(move || busy() || doc.with(String::is_empty))
-                            .tooltip(tip("导出字幕，识别时间按分段估算")),
-                    )
-                    .child(
-                        button("VTT", false, move || s.export(page, Export::Vtt))
-                            .disabled(move || busy() || doc.with(String::is_empty)),
-                    )
+                    .child(when(
+                        move || !document.track.with(Vec::is_empty),
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(
+                                    button("SRT", false, move || s.export(page, Export::Srt))
+                                        .disabled(move || busy() || doc.with(String::is_empty))
+                                        .tooltip(tip("导出字幕，识别时间按分段估算")),
+                                )
+                                .child(
+                                    button("VTT", false, move || s.export(page, Export::Vtt))
+                                        .disabled(move || busy() || doc.with(String::is_empty)),
+                                )
+                        },
+                    ))
                 })
                 .child(
                     copy_button(move || doc.get_untracked(), s.message)
@@ -4865,6 +4901,19 @@ mod tests {
             false, false, true, true, false, true, true, true, true, false
         )
         .any());
+    }
+
+    #[test]
+    fn is_error_toast_covers_live_translation_and_local_model_errors() {
+        use super::is_error_toast;
+
+        assert!(is_error_toast(
+            "实时翻译需要 SayIt Polish v2.2 模型，请在模型页选择或关闭实时翻译"
+        ));
+        assert!(is_error_toast("未找到 SayIt Polish 4B，请在本地模型页下载"));
+        assert!(is_error_toast("本地整理模型已停用，请在模型页开启"));
+        assert!(is_error_toast("当前翻译模型不支持所选目标语言"));
+        assert!(!is_error_toast("已导出"));
     }
 
     #[test]

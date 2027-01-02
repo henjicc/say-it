@@ -1674,6 +1674,53 @@ pub fn prompt(s: Studio) -> String {
     )
 }
 
+pub(crate) fn toggle_live_captions_from_hotkey(s: Studio) {
+    if s.recording_key.get_untracked().is_some()
+        || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
+    {
+        return;
+    }
+    if matches!(
+        s.busy.get_untracked(),
+        Some((Page::Captions, Activity::Preparing | Activity::Mic))
+    ) {
+        s.stop();
+        return;
+    }
+    let notify_if_background = |msg: &str| {
+        s.message.set(msg.to_owned());
+        if !s.foreground.get_untracked() && !s.preview {
+            let prefs = s.prefs.get_untracked();
+            crate::indicator::show_notice(&prefs, msg);
+        }
+    };
+    if s.prefs.with_untracked(|p| p.needs_setup) {
+        notify_if_background("请先完成首次设置引导后再开启实时字幕");
+        return;
+    }
+    if s.busy.get_untracked().is_some()
+        || s.meeting_state.get_untracked().is_some()
+        || s.lab.recording.get_untracked()
+        || s.file_busy.get_untracked() == Some(Page::Captions)
+    {
+        notify_if_background("当前有其他任务正在进行，请先结束后再开启实时字幕");
+        return;
+    }
+    s.start(Page::Captions, engine::Source::Live);
+    if !matches!(
+        s.busy.get_untracked(),
+        Some((Page::Captions, Activity::Preparing | Activity::Mic))
+    ) && !s.foreground.get_untracked()
+        && !s.preview
+    {
+        let msg = s.message.get_untracked();
+        if !msg.trim().is_empty() {
+            let prefs = s.prefs.get_untracked();
+            crate::indicator::show_notice(&prefs, &msg);
+        }
+    }
+}
+
 #[cfg(windows)]
 static WIN_HOTKEY_TASK_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
@@ -1794,16 +1841,7 @@ fn start_win_hotkey_task(s: Studio) {
                     }
                 }
                 crate::win_hotkey::Event::SubtitleToggle => {
-                    if s.recording_key.get_untracked().is_some()
-                        || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
-                    {
-                        continue;
-                    }
-                    match s.busy.get_untracked() {
-                        Some((Page::Captions, Activity::Mic)) => s.stop(),
-                        None => s.start(Page::Captions, engine::Source::Live),
-                        _ => {}
-                    }
+                    toggle_live_captions_from_hotkey(s);
                 }
                 crate::win_hotkey::Event::AssistantPress {
                     slot,
@@ -2186,16 +2224,7 @@ pub fn bind(s: Studio, global: bool) {
                                 }
                             }
                             macos::TapEvent::SubtitleToggle => {
-                                if s.recording_key.get_untracked().is_some()
-                                    || s.modal.get_untracked() == Some(crate::onboarding::DIALOG)
-                                {
-                                    continue;
-                                }
-                                match s.busy.get_untracked() {
-                                    Some((Page::Captions, Activity::Mic)) => s.stop(),
-                                    None => s.start(Page::Captions, engine::Source::Live),
-                                    _ => {}
-                                }
+                                toggle_live_captions_from_hotkey(s);
                             }
                             macos::TapEvent::AssistantPress {
                                 slot,

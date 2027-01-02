@@ -136,13 +136,10 @@ fn duration_ms(path: &Path) -> Result<Option<u64>, String> {
                 .map(|time| (time.as_secs_f64() * 1000.).round() as u64)
         }))
 }
+
 impl Job {
     pub(super) fn compare(&self) -> Result<(), String> {
-        if let Source::File(path, _) = &self.source
-            && let Some(ms) = duration_ms(path)?
-        {
-            self.send(Event::CompareDuration(ms))?
-        }
+        let compare_started = std::time::Instant::now();
         let usage = self.settings.comparison.usage();
         let selected = self.settings.comparison.models();
         for key in &selected {
@@ -187,7 +184,12 @@ impl Job {
                             ))?;
                             sessions.push((key.clone(), CompareSession::Local(session)));
                         }
-                        Err(e) => self.send(Event::Compared(key.clone(), Compared::Error(e)))?,
+                        Err(e) => {
+                            if self.cancel.load(Ordering::Acquire) {
+                                return Err("已取消对比".into());
+                            }
+                            self.send(Event::Compared(key.clone(), Compared::Error(e)))?
+                        }
                     }
                 } else if let Some(extra) = crate::packs::find_installed_extra_pack(key)
                     .filter(|e| e.kind() == crate::packs::ExtraPackKind::Asr)
@@ -215,7 +217,12 @@ impl Job {
                             ))?;
                             sessions.push((key.clone(), CompareSession::Local(session)));
                         }
-                        Err(e) => self.send(Event::Compared(key.clone(), Compared::Error(e)))?,
+                        Err(e) => {
+                            if self.cancel.load(Ordering::Acquire) {
+                                return Err("已取消对比".into());
+                            }
+                            self.send(Event::Compared(key.clone(), Compared::Error(e)))?
+                        }
                     }
                 } else if let Some(choice) = resolve_cloud_choice(&self.settings, key) {
                     if self.settings.execution == crate::application::ExecutionMode::Cloud
@@ -250,7 +257,12 @@ impl Job {
                             ))?;
                             sessions.push((key.clone(), CompareSession::Cloud(session, is_file)));
                         }
-                        Err(e) => self.send(Event::Compared(key.clone(), Compared::Error(e)))?,
+                        Err(e) => {
+                            if self.cancel.load(Ordering::Acquire) {
+                                return Err("已取消对比".into());
+                            }
+                            self.send(Event::Compared(key.clone(), Compared::Error(e)))?
+                        }
                     }
                 } else {
                     self.send(Event::Compared(
@@ -268,64 +280,87 @@ impl Job {
         let is_file_source = matches!(self.source, Source::File(..));
         let mut pace_origin: Option<std::time::Instant> = None;
         let chunk_100ms = (TARGET_SAMPLE_RATE as usize) / 10;
-        let sessions = self.audio(
-            open,
-            |sessions, pcm| {
-                let needs_realtime_pace = is_file_source
-                    && sessions
-                        .iter()
-                        .any(|(_, s)| matches!(s, CompareSession::Cloud(_, false)));
-                if needs_realtime_pace && pace_origin.is_none() {
-                    pace_origin = Some(std::time::Instant::now());
-                }
-                let slices: Vec<&[f32]> = if needs_realtime_pace && pcm.len() > chunk_100ms {
-                    pcm.chunks(chunk_100ms).collect()
-                } else {
-                    vec![pcm]
-                };
-                'slices: for slice in slices {
-                    samples += slice.len() as u64;
-                    let elapsed = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
-                    if let Some(origin) = pace_origin
-                        && needs_realtime_pace
-                    {
-                        let target = Duration::from_millis(elapsed);
-                        while origin.elapsed() < target {
-                            if self.cancel.load(Ordering::Acquire)
-                                || self.stop.capture.load(Ordering::Acquire)
-                            {
-                                break 'slices;
-                            }
-                            let rem = target.saturating_sub(origin.elapsed());
-                            std::thread::sleep(rem.min(Duration::from_millis(15)));
+        let mut feed_sessions = |sessions: &mut Vec<(String, CompareSession)>,
+                                 pcm: &[f32]|
+         -> Result<(), String> {
+            let needs_realtime_pace = is_file_source
+                && sessions
+                    .iter()
+                    .any(|(_, s)| matches!(s, CompareSession::Cloud(_, false)));
+            if needs_realtime_pace && pace_origin.is_none() {
+                pace_origin = Some(std::time::Instant::now());
+            }
+            let slices: Vec<&[f32]> = if needs_realtime_pace && pcm.len() > chunk_100ms {
+                pcm.chunks(chunk_100ms).collect()
+            } else {
+                vec![pcm]
+            };
+            'slices: for slice in slices {
+                samples += slice.len() as u64;
+                let elapsed = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
+                if let Some(origin) = pace_origin
+                    && needs_realtime_pace
+                {
+                    let target = Duration::from_millis(elapsed);
+                    while origin.elapsed() < target {
+                        if self.cancel.load(Ordering::Acquire)
+                            || self.stop.capture.load(Ordering::Acquire)
+                        {
+                            break 'slices;
                         }
-                    }
-                    let mut i = 0;
-                    while i < sessions.len() {
-                        let (model, session) = &mut sessions[i];
-                        match session.accept(slice, elapsed, &self.stop.capture) {
-                            Ok(out) => {
-                                emit(self, model, out)?;
-                                i += 1;
-                            }
-                            Err(e) => {
-                                self.send(Event::Compared(model.clone(), Compared::Error(e)))?;
-                                sessions.swap_remove(i);
-                            }
-                        }
-                    }
-                    if sessions.is_empty() {
-                        return Err("所有识别模型均已停止".into());
+                        let rem = target.saturating_sub(origin.elapsed());
+                        std::thread::sleep(rem.min(Duration::from_millis(15)));
                     }
                 }
-                Ok(())
-            },
-            None,
-        )?;
+                let mut i = 0;
+                while i < sessions.len() {
+                    let (model, session) = &mut sessions[i];
+                    match session.accept(slice, elapsed, &self.stop.capture) {
+                        Ok(out) => {
+                            emit(self, model, out)?;
+                            i += 1;
+                        }
+                        Err(e) => {
+                            if self.cancel.load(Ordering::Acquire) {
+                                return Err("已取消对比".into());
+                            }
+                            self.send(Event::Compared(model.clone(), Compared::Error(e)))?;
+                            sessions.swap_remove(i);
+                        }
+                    }
+                }
+                if sessions.is_empty() {
+                    return Err("所有识别模型均已停止".into());
+                }
+            }
+            Ok(())
+        };
+        let (sessions, skipped_decode) = if let Source::File(path, _) = &self.source {
+            let opened = open()?;
+            if self.cancel.load(Ordering::Acquire) {
+                return Err("已取消对比".into());
+            }
+            if !opened.is_empty() && opened.iter().all(|(_, s)| s.is_file_cloud()) {
+                (opened, true)
+            } else {
+                if let Some(ms) = duration_ms(path)? {
+                    self.send(Event::CompareDuration(ms))?;
+                }
+                let fed = self.audio(|| Ok(opened), &mut feed_sessions, None)?;
+                (fed, false)
+            }
+        } else {
+            let fed = self.audio(open, &mut feed_sessions, None)?;
+            (fed, false)
+        };
         if self.cancel.load(Ordering::Acquire) {
             return Err("已取消对比".into());
         }
-        self.send(Event::Status("正在收尾…"))?;
+        self.send(Event::Status(if skipped_decode {
+            "正在上传并识别…"
+        } else {
+            "正在收尾…"
+        }))?;
         let elapsed_total = samples * 1000 / u64::from(TARGET_SAMPLE_RATE);
         // 实时/流式云端会话优先并行收尾，防止被慢速整段文件云端上传/识别阻塞导致流式连接超时；
         // 多本地模型收尾经互斥锁串行执行，避免并行推理竞争显存导致 OOM。
@@ -334,8 +369,37 @@ impl Job {
             .partition(|(_, session)| session.is_file_cloud());
         let ordered: Vec<_> = live_sessions.into_iter().chain(file_sessions).collect();
         let local_finish_lock = Mutex::new(());
+        let ticker_stop = (Mutex::new(false), std::sync::Condvar::new());
+        if skipped_decode {
+            let _ = self.send(Event::Level(0.0, compare_started.elapsed().as_millis() as u64));
+        }
         std::thread::scope(|scope| -> Result<(), String> {
             let local_finish_lock = &local_finish_lock;
+            let ticker_stop = &ticker_stop;
+            let ticker = skipped_decode.then(|| {
+                scope.spawn(move || {
+                    let (lock, cvar) = ticker_stop;
+                    let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*stopped && !self.cancel.load(Ordering::Acquire) {
+                        let (next, _) = cvar
+                            .wait_timeout(stopped, Duration::from_millis(250))
+                            .unwrap_or_else(|e| e.into_inner());
+                        stopped = next;
+                        if *stopped || self.cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if self
+                            .send(Event::Level(
+                                0.0,
+                                compare_started.elapsed().as_millis() as u64,
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+            });
             let handles: Vec<_> = ordered
                 .into_iter()
                 .map(|(model, session)| {
@@ -361,16 +425,33 @@ impl Job {
                         }
                         let state = match session.finish(elapsed_total) {
                             Ok(out) => {
+                                if self.cancel.load(Ordering::Acquire) {
+                                    return;
+                                }
                                 let _ = emit(self, &model, out);
                                 Compared::Done
                             }
-                            Err(e) => Compared::Error(e),
+                            Err(e) => {
+                                if self.cancel.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                Compared::Error(e)
+                            }
                         };
                         let _ = self.send(Event::Compared(model, state));
                     })
                 })
                 .collect();
             for handle in handles {
+                let _ = handle.join();
+            }
+            {
+                let (lock, cvar) = ticker_stop;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *stopped = true;
+                cvar.notify_all();
+            }
+            if let Some(handle) = ticker {
                 let _ = handle.join();
             }
             Ok(())
@@ -415,6 +496,42 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         assert!(duration_ms(&missing).is_err());
+    }
+
+    #[test]
+    fn cancelled_compare_never_marks_cells_as_error() {
+        let mut settings = Preferences::default();
+        settings.comparison.upload = true;
+        settings.comparison.slots = vec![Some(SpeechModel::SenseVoice.key().into())];
+        let cancel = Arc::new(crate::cancellation::CancellationFlag::new(true));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = Job {
+            corrections: Vec::new(),
+            page: Page::Models,
+            command: String::new(),
+            dev_screen: String::new(),
+            cue_dir: None,
+            mic: Default::default(),
+            credentials: None,
+            source: Source::File(
+                std::env::temp_dir().join("sayit-cancel-compare.wav"),
+                Recognition::File,
+            ),
+            settings,
+            ask: Default::default(),
+            stop: Arc::default(),
+            cancel,
+            tx,
+        };
+        let err = job.compare().expect_err("取消对比必须返回错误");
+        assert!(err.contains("已取消"));
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Compared(_, Compared::Error(_)))),
+            "取消对比时不应向单元格发送 Compared::Error"
+        );
     }
 
     #[test]

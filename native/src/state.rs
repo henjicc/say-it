@@ -19,6 +19,66 @@ enum Alignment {
     Model,
 }
 
+#[derive(Clone)]
+struct StagedFileAsr {
+    cues: Vec<Cue>,
+    words: Vec<Vec<Cue>>,
+    raw_file_finals: Vec<(Cue, Vec<Cue>)>,
+    peaks: Vec<f32>,
+    duration: u64,
+    file: Option<std::path::PathBuf>,
+    has_alignment_timestamps: bool,
+    asr_key: String,
+    plain_text: String,
+}
+
+fn builtin_file_limit_model(prefs: &Preferences) -> Option<String> {
+    prefs
+        .online_asr(Recognition::File)
+        .ok()
+        .flatten()
+        .filter(|c| c.extension.is_none())
+        .map(|c| c.model)
+}
+
+fn file_asr_cache_key(prefs: &Preferences) -> String {
+    match prefs.online_asr(Recognition::File) {
+        Ok(Some(c)) => format!("online:{}:{}", c.id, c.model),
+        Ok(None) => {
+            if let Some(extra_id) = prefs.selection.extra_local_asr.get(&Recognition::File) {
+                format!("extra:{extra_id}")
+            } else {
+                format!("local:{}", prefs.speech_model(Recognition::File).key())
+            }
+        }
+        Err(_) => format!(
+            "invalid:{:?}:{}",
+            prefs.execution,
+            prefs
+                .selection
+                .online_asr
+                .get(&Recognition::File)
+                .map(String::as_str)
+                .unwrap_or("")
+        ),
+    }
+}
+
+pub(crate) fn page_interaction_locked(
+    page: Page,
+    busy: Option<(Page, Activity)>,
+    file_busy: Option<Page>,
+) -> bool {
+    match page {
+        Page::Models => busy.is_some(),
+        Page::Transcript => file_busy == Some(Page::Transcript),
+        Page::Captions => {
+            busy.is_some_and(|(p, _)| p == Page::Captions) || file_busy == Some(Page::Captions)
+        }
+        _ => busy.is_some(),
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct CueEdit {
     pub index: usize,
@@ -399,13 +459,15 @@ impl Document {
         inverse
     }
     pub fn can_revert(self, redo: bool) -> bool {
-        self.track.with(|_| {
-            self.changes.with(|h| {
-                if redo {
-                    !h.redo.is_empty()
-                } else {
-                    !h.undo.is_empty()
-                }
+        self.revision.with(|_| {
+            self.track.with(|_| {
+                self.changes.with(|h| {
+                    if redo {
+                        !h.redo.is_empty()
+                    } else {
+                        !h.undo.is_empty()
+                    }
+                })
             })
         })
     }
@@ -652,9 +714,12 @@ pub struct Studio {
     pub file_elapsed: Signal<u64>,
     file_task: Stored<ActiveTask>,
     file_cues: Stored<Vec<Cue>>,
+    file_words: Stored<Vec<Vec<Cue>>>,
+    file_raw_finals: Stored<Vec<(Cue, Vec<Cue>)>>,
     file_waveform: Stored<Vec<f32>>,
     file_source: Stored<Option<std::path::PathBuf>>,
     file_align: Stored<Option<(String, bool)>>,
+    staged_align_asr: Stored<Option<StagedFileAsr>>,
     file_started: Stored<Option<std::time::Instant>>,
     file_gen: Stored<u64>,
     pub busy: Signal<Option<(Page, Activity)>>,
@@ -704,6 +769,7 @@ pub struct Studio {
     session_live_saved_text: Stored<String>,
     session_live_saved_at: Stored<Option<std::time::Instant>>,
     session_audio_recovery_temp: Stored<bool>,
+    session_staged_wav: Stored<Option<String>>,
     session_history_id: Stored<Option<uuid::Uuid>>,
     session_preserve_selection: Stored<bool>,
     session_effective_paste: Stored<Option<bool>>,
@@ -1725,9 +1791,12 @@ impl Studio {
             file_elapsed: signal(0),
             file_task: stored(ActiveTask::default()),
             file_cues: stored(Vec::new()),
+            file_words: stored(Vec::new()),
+            file_raw_finals: stored(Vec::new()),
             file_waveform: stored(Vec::new()),
             file_source: stored(None),
             file_align: stored(None),
+            staged_align_asr: stored(None),
             file_started: stored(None),
             file_gen: stored(0),
             busy: signal(None),
@@ -1780,6 +1849,7 @@ impl Studio {
             session_live_saved_text: stored(String::new()),
             session_live_saved_at: stored(None),
             session_audio_recovery_temp: stored(false),
+            session_staged_wav: stored(None),
             session_history_id: stored(None),
             session_preserve_selection: stored(false),
             session_effective_paste: stored(None),
@@ -1842,6 +1912,19 @@ impl Studio {
             s.live_translate_notify.with(|n| n.notify_one());
         });
         effect(move || {
+            let verbose = s.prefs.with(|p| p.diagnostics_verbose);
+            crate::settings_ext::set_diagnostics_verbose(verbose);
+        });
+        let file_asr_key = computed(move || s.prefs.with(file_asr_cache_key));
+        let last_file_asr_key = stored(file_asr_key.get_untracked());
+        effect(move || {
+            let next = file_asr_key.get();
+            if last_file_asr_key.with(|prev| *prev != next) {
+                last_file_asr_key.replace(next);
+                s.staged_align_asr.replace(None);
+            }
+        });
+        effect(move || {
             let width = s.width.get();
             let preferred = s.prefs.with(|p| p.pro);
             let before = s.layout.get_untracked();
@@ -1862,6 +1945,15 @@ impl Studio {
                         s.tab.set(target);
                     } else {
                         return;
+                    }
+                    let keep_preview = page == Page::Captions
+                        && if next == Layout::Pro {
+                            matches!(target, 1 | 3 | 4 | 5 | 6)
+                        } else {
+                            target == 1
+                        };
+                    if !keep_preview {
+                        s.stop_caption_preview_if_idle();
                     }
                     if next == Layout::Pro {
                         s.trying.set(false);
@@ -2265,6 +2357,16 @@ impl Studio {
         true
     }
 
+    pub(crate) fn stop_caption_preview_if_idle(self) {
+        if !matches!(
+            self.busy.get_untracked(),
+            Some((Page::Captions, Activity::Preparing | Activity::Mic))
+        ) && !self.interpreting.sync.get_untracked()
+        {
+            let _ = self.floating.try_set(false);
+        }
+    }
+
     pub fn background_input(self) -> bool {
         if self.prefs.with(|p| p.needs_setup) {
             return false;
@@ -2470,10 +2572,6 @@ impl Studio {
                 return;
             }
             let job_settings = self.prefs.get_untracked();
-            if let Err(reason) = job_settings.check_source(page, &source) {
-                self.message.set(reason.into());
-                return;
-            }
             self.meeting_error.set(String::new());
             self.meeting_warning.set(String::new());
             self.meeting_saved_path.set(None);
@@ -2550,19 +2648,27 @@ impl Studio {
             let is_pro_align_job = page == Page::Captions
                 && self.layout.get_untracked() == Layout::Pro
                 && cur_tab == 7;
+            let align_req = (page == Page::Captions
+                && (cur_tab == 7 || self.layout.get_untracked() != Layout::Pro)
+                && self.script.with_untracked(|v| !v.trim().is_empty()))
+            .then(|| (self.script.get_untracked(), is_pro_align_job));
+            if let Source::File(path, _) = &source {
+                let asr_key = file_asr_cache_key(&job_settings);
+                if self.try_reuse_staged_align_asr(page, cur_tab, path, align_req.clone(), &asr_key)
+                {
+                    return;
+                }
+            }
             self.file_job_tab.replace(cur_tab);
-            self.file_align.replace(
-                (page == Page::Captions
-                    && (cur_tab == 7 || self.layout.get_untracked() != Layout::Pro)
-                    && self.script.with_untracked(|v| !v.trim().is_empty()))
-                .then(|| (self.script.get_untracked(), is_pro_align_job)),
-            );
+            self.file_align.replace(align_req);
             self.file_source.replace(if let Source::File(path, _) = &source {
                 Some(path.clone())
             } else {
                 None
             });
             self.file_cues.with(Vec::clear);
+            self.file_words.with(Vec::clear);
+            self.file_raw_finals.with(Vec::clear);
             self.file_waveform.replace(Vec::new());
             self.file_elapsed.set(0);
             self.file_status.set("正在转写".into());
@@ -2736,6 +2842,13 @@ impl Studio {
             self.message.set(reason.into());
             return;
         }
+        if page == Page::Captions
+            && matches!(source, Source::Live)
+            && let Err(reason) = job_settings.check_live_caption_translation()
+        {
+            self.message.set(reason);
+            return;
+        }
         let is_pro_align_job = page == Page::Captions
             && matches!(source, Source::File(..))
             && self.layout.get_untracked() == Layout::Pro
@@ -2846,6 +2959,7 @@ impl Studio {
         self.cues.with(Vec::clear);
         if page == Page::Captions && activity == Activity::Mic {
             self.recent.replace(CaptionBuffer::default());
+            self.live.replace(String::new());
         }
         self.pending_dictation_audio.replace(Vec::new());
         self.pending_smart_trace.replace(None);
@@ -2995,6 +3109,7 @@ impl Studio {
         self.session_live_saved_text.replace(String::new());
         self.session_live_saved_at.replace(None);
         self.session_audio_recovery_temp.replace(false);
+        self.session_staged_wav.replace(None);
         self.session_history_id.replace(None);
         self.external_clipboard_reason.replace(None);
         let trace = trace.or_else(|| {
@@ -3270,6 +3385,8 @@ impl Studio {
             return;
         }
         crate::system_mute::restore_system_mute_if_active();
+        #[cfg(windows)]
+        crate::texture::shutdown();
         crate::engine::bench::shutdown_ft_local_server();
         crate::history_db::release_cached_connection();
         nsh_core::element::desktop::set_tray(None);
@@ -3377,6 +3494,9 @@ impl Studio {
         {
             self.task
                 .with(|task| task.cancel.store(true, Ordering::Release));
+        }
+        if self.busy.get_untracked() == Some((Page::Models, Activity::Mic)) {
+            self.busy.set(Some((Page::Models, Activity::Processing)));
         }
         self.tools.stop();
         self.task.with(|task| task.stop.request());
@@ -3986,29 +4106,19 @@ impl Studio {
                 }
                 let trimmed = text.trim().to_owned();
                 let saved = if !trimmed.is_empty() {
-                    let allowed = !self.session_sensitive.get()
-                        && self.prefs.with_untracked(|p| {
-                            let excluded = p.history_prefs.is_app_excluded(&target_app)
-                                || target_app_candidates
-                                    .iter()
-                                    .any(|cand| p.history_prefs.is_app_excluded(cand));
-                            p.history && p.save_history && !excluded
-                        });
-                    if allowed {
-                        let _ = self.remember_with_app(
-                            "已识别",
-                            trimmed.clone(),
-                            target_app,
-                            target_app_candidates,
-                            external_job,
-                            None,
-                        );
-                    }
-                    allowed
+                    self.remember_with_app(
+                        "已识别",
+                        trimmed.clone(),
+                        target_app,
+                        target_app_candidates,
+                        external_job,
+                        None,
+                    )
+                    .is_some()
                 } else {
+                    self.clear_session_staging(true);
                     false
                 };
-                self.session_sensitive.replace(false);
                 self.cues.with(Vec::clear);
                 let notice = if trimmed.is_empty() {
                     "两分钟没有识别到内容，已自动结束"
@@ -4150,11 +4260,10 @@ impl Studio {
                     return;
                 }
                 let staged_history_id = self.session_history_id.replace(None);
+                let staged_wav = self.session_staged_wav.replace(None);
                 match reply {
                     AssistantOutput::Ask(question) => {
-                        if let Some(id) = staged_history_id {
-                            let _ = self.history.remove_one(id, self.message);
-                        }
+                        self.discard_staged_history_and_wav(staged_history_id, staged_wav);
                         if self.pending_ask_targets.with(|t| t.is_none())
                             && (!source_app.is_empty()
                                 || !source_candidates.is_empty()
@@ -4202,9 +4311,7 @@ impl Studio {
                                 );
                             }
                             Err(err) => {
-                                if let Some(id) = staged_history_id {
-                                    let _ = self.history.remove_one(id, self.message);
-                                }
+                                self.discard_staged_history_and_wav(staged_history_id, staged_wav);
                                 if external_job && !self.preview {
                                     let prefs = self.prefs.get_untracked();
                                     crate::indicator::show_notice(&prefs, &err);
@@ -4240,9 +4347,7 @@ impl Studio {
                         if let Err(err) = self.answer.with(|chat| {
                             chat.open_edit_result(self, selection, command, text, staged_history_id)
                         }) {
-                            if let Some(id) = staged_history_id {
-                                let _ = self.history.remove_one(id, self.message);
-                            }
+                            self.discard_staged_history_and_wav(staged_history_id, staged_wav);
                             if external_job && !self.preview {
                                 let prefs = self.prefs.get_untracked();
                                 crate::indicator::show_notice(&prefs, &err);
@@ -4253,9 +4358,7 @@ impl Studio {
                         return;
                     }
                     AssistantOutput::Definition(answer) => {
-                        if let Some(id) = staged_history_id {
-                            let _ = self.history.remove_one(id, self.message);
-                        }
+                        self.discard_staged_history_and_wav(staged_history_id, staged_wav);
                         self.answer.with(|chat| chat.hide_capsule_if_active());
                         self.pending_ask_targets.replace(None);
                         self.responses[2].replace(answer.clone());
@@ -4268,9 +4371,7 @@ impl Studio {
                         }
                     }
                     AssistantOutput::Review { tab, text, command } => {
-                        if let Some(id) = staged_history_id {
-                            let _ = self.history.remove_one(id, self.message);
-                        }
+                        self.discard_staged_history_and_wav(staged_history_id, staged_wav);
                         self.answer.with(|chat| chat.hide_capsule_if_active());
                         if self.pending_input.get() || (tab == 1 && self.pending_command.get()) {
                             self.pending_ask_targets.replace(None);
@@ -4374,7 +4475,12 @@ impl Studio {
             }
             Update::ObservedDraftEdit { .. } => {}
             Update::CompareDuration(ms) => self.comparison.duration.set(ms),
-            Update::Compared(model, event) => self.comparison.receive(model, event),
+            Update::Compared(model, event) => {
+                if self.cancelled() && matches!(event, crate::engine::Compared::Error(_)) {
+                    return;
+                }
+                self.comparison.receive(model, event);
+            }
             Update::LocalPreloaded(ms) => self.tools.set_local_preload_ms(ms),
             Update::Measured(row, round, sample) => self.tools.measure(row, round, sample),
             Update::BenchComplete(epoch, result, cancelled) => {
@@ -4406,7 +4512,12 @@ impl Studio {
                     self.tools.begin(Page::Developer, false);
                 }
             }
-            Update::Status(label) => self.status.set(label.into()),
+            Update::Status(label) => {
+                if page == Page::Models && activity == Activity::Mic && label == "正在收尾…" {
+                    self.busy.set(Some((Page::Models, Activity::Processing)));
+                }
+                self.status.set(label.into());
+            }
             Update::Processing(stage) => {
                 self.tools.stage(stage);
                 self.stage.set(stage);
@@ -4648,11 +4759,11 @@ impl Studio {
                 self.busy.set(None);
                 self.status.set(String::new());
                 if let Err(e) = result {
-                    let stopped = self.task.with(|task| task.stop.requested());
+                    let cancelled = self.cancelled();
                     for model in self.prefs.get_untracked().comparison.models() {
-                        self.comparison.fail_if_running(&model, &e, stopped);
+                        self.comparison.fail_if_running(&model, &e, cancelled);
                     }
-                    if !stopped {
+                    if !cancelled {
                         self.comparison.global_error.set(e.clone());
                         self.message.set(e)
                     }
@@ -4878,7 +4989,7 @@ impl Studio {
                         result
                     };
                     match result {
-                        Ok(script) => self.run_alignment(script, Alignment::Model, false),
+                        Ok(script) => self.run_alignment(script, Alignment::Model, false, None),
                         Err(e) => {
                             let _ = self.remember_with_app(
                                 if cancelled { "已取消" } else { "失败" },
@@ -5007,6 +5118,15 @@ impl Studio {
                                     self.message.set(e);
                                 }
                             } else {
+                                if page == Page::Captions
+                                    && activity == Activity::Mic
+                                    && status_kind == "失败"
+                                    && !self.foreground.get_untracked()
+                                    && !self.preview
+                                {
+                                    let prefs = self.prefs.get_untracked();
+                                    crate::indicator::show_notice(&prefs, &e);
+                                }
                                 self.message.set(e)
                             }
                         }
@@ -5027,7 +5147,7 @@ impl Studio {
                     doc.track.set(cues);
                     doc.revision.update(|n| *n = n.wrapping_add(1));
                     if let Some((script, use_align_doc)) = align {
-                        self.run_alignment(script, Alignment::File, use_align_doc);
+                        self.run_alignment(script, Alignment::File, use_align_doc, None);
                     }
                 } else {
                     self.cues.with(|v| v.clear());
@@ -5051,14 +5171,19 @@ impl Studio {
         } else {
             self.transcript
         };
+        let staged_align = self.file_align.with(|v| v.is_some());
         match event {
             Update::Notice(msg) => self.message.set(msg),
             Update::RawFileFinals(finals) => {
-                doc.recording.update(|r| {
-                    r.raw_file_finals = finals;
-                    r.export_suffix = None;
-                    r.custom_script = false;
-                });
+                if staged_align {
+                    self.file_raw_finals.replace(finals);
+                } else {
+                    doc.recording.update(|r| {
+                        r.raw_file_finals = finals;
+                        r.export_suffix = None;
+                        r.custom_script = false;
+                    });
+                }
             }
             Update::Status(label) => self.file_status.set(label.into()),
             Update::Processing(stage) => self.file_status.set(stage.status().into()),
@@ -5071,37 +5196,41 @@ impl Studio {
                 self.file_elapsed.set(time);
             }
             Update::Sentence(cue, words) => {
-                if self.file_cues.with(|v| v.is_empty()) {
-                    doc.replace(String::new());
-                    let file_has_word_timing = !words.is_empty()
-                        || self
-                            .prefs
-                            .with_untracked(|p| p.file_asr_supports_word_timing());
-                    doc.recording.update(|r| {
-                        r.file = self.file_source.get();
-                        r.has_alignment_timestamps = file_has_word_timing;
-                    });
-                }
-                doc.text.update(|text| {
-                    if !text.is_empty() {
-                        text.push('\n');
+                if staged_align {
+                    self.file_words.with(|v| v.push(words));
+                    self.file_cues.with(|v| v.push(cue));
+                } else {
+                    if self.file_cues.with(|v| v.is_empty()) {
+                        doc.replace(String::new());
+                        let file_has_word_timing = !words.is_empty()
+                            || self
+                                .prefs
+                                .with_untracked(|p| p.file_asr_supports_word_timing());
+                        doc.recording.update(|r| {
+                            r.file = self.file_source.get();
+                            r.has_alignment_timestamps = file_has_word_timing;
+                        });
                     }
-                    text.push_str(&cue.text);
-                });
-                if page == Page::Captions {
-                    doc.recording.update(|r| r.words.push(words));
+                    doc.text.update(|text| {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&cue.text);
+                    });
+                    if page == Page::Captions {
+                        doc.recording.update(|r| r.words.push(words));
+                    }
+                    self.file_cues.with(|v| v.push(cue));
                 }
-                self.file_cues.with(|v| v.push(cue));
             }
             Update::Complete(result) => {
-                let align = self
-                    .file_align
-                    .replace(None)
-                    .filter(|_| result.is_ok() && self.file_cues.with(|v| !v.is_empty()));
+                let align = self.file_align.replace(None);
                 if self.exiting.get() {
                     self.file_busy.set(None);
                     self.file_status.set(String::new());
                     self.file_cues.with(Vec::clear);
+                    self.file_words.with(Vec::clear);
+                    self.file_raw_finals.with(Vec::clear);
                     self.file_waveform.with(Vec::clear);
                     self.finish_exit();
                     return;
@@ -5112,6 +5241,7 @@ impl Studio {
                     .replace(None)
                     .map_or(0, |started| started.elapsed().as_millis());
                 let cue_count = self.file_cues.with(|v| v.len());
+                let mut completed_text = String::new();
                 match result {
                     Ok(text) => {
                         crate::settings_ext::record_diag(
@@ -5124,8 +5254,14 @@ impl Studio {
                             ),
                             None,
                         );
-                        if !text.is_empty() && self.file_cues.with(|v| v.is_empty()) {
-                            doc.text.set(text);
+                        if staged_align {
+                            completed_text = text;
+                        } else if !text.is_empty() && self.file_cues.with(|v| v.is_empty()) {
+                            doc.replace(text);
+                            doc.recording.update(|r| {
+                                r.file = self.file_source.get();
+                                r.has_alignment_timestamps = false;
+                            });
                         }
                     }
                     Err(e) => {
@@ -5144,28 +5280,86 @@ impl Studio {
                         }
                     }
                 }
-                if self.file_cues.with(|v| !v.is_empty()) {
+                if staged_align {
                     let cues = self.file_cues.replace(Vec::new());
-                    doc.recording.update(|r| {
-                        r.duration = self
-                            .file_elapsed
-                            .get_untracked()
-                            .max(cues.last().map_or(0, |c| c.end));
-                        r.peaks = self.file_waveform.replace(Vec::new());
-                    });
-                    doc.track.set(cues);
-                    doc.revision.update(|n| *n = n.wrapping_add(1));
-                    let is_shared_file_doc = page == Page::Transcript
-                        || (page == Page::Captions && self.file_job_tab.get() == 0);
-                    if ok && is_shared_file_doc {
-                        self.sync_shared_file_document(page);
+                    let words = self.file_words.replace(Vec::new());
+                    let raw_file_finals = self.file_raw_finals.replace(Vec::new());
+                    let peaks = self.file_waveform.replace(Vec::new());
+                    if ok && let Some((script, use_align_doc)) = align {
+                        let asr_key = self.prefs.with_untracked(file_asr_cache_key);
+                        if cues.is_empty() {
+                            self.file_busy.set(None);
+                            self.file_status.set(String::new());
+                            if !completed_text.trim().is_empty() {
+                                self.staged_align_asr.replace(Some(StagedFileAsr {
+                                    cues: Vec::new(),
+                                    words: Vec::new(),
+                                    raw_file_finals: Vec::new(),
+                                    peaks,
+                                    duration: self.file_elapsed.get_untracked(),
+                                    file: self.file_source.get(),
+                                    has_alignment_timestamps: false,
+                                    asr_key,
+                                    plain_text: completed_text,
+                                }));
+                                self.message.set(
+                                    "当前识别模型仅返回了纯文本，缺少时间戳无法完成文稿对齐；识别结果已保留，请切换支持时间戳的模型后重试"
+                                        .into(),
+                                );
+                            } else {
+                                self.message
+                                    .set("未识别到可用于对齐的语音内容".into());
+                            }
+                        } else {
+                            let duration = self
+                                .file_elapsed
+                                .get_untracked()
+                                .max(cues.last().map_or(0, |c| c.end));
+                            let has_alignment_timestamps = words.iter().any(|w| !w.is_empty())
+                                || raw_file_finals.iter().any(|(_, w)| !w.is_empty())
+                                || self
+                                    .prefs
+                                    .with_untracked(|p| p.file_asr_supports_word_timing());
+                            let staged = StagedFileAsr {
+                                cues,
+                                words,
+                                raw_file_finals,
+                                peaks,
+                                duration,
+                                file: self.file_source.get(),
+                                has_alignment_timestamps,
+                                asr_key,
+                                plain_text: completed_text,
+                            };
+                            self.staged_align_asr.replace(Some(staged.clone()));
+                            self.run_alignment(script, Alignment::File, use_align_doc, Some(staged));
+                        }
+                    } else {
+                        self.file_busy.set(None);
+                        self.file_status.set(String::new());
                     }
                 } else {
-                    self.file_waveform.with(Vec::clear);
-                }
-                if ok && let Some((script, use_align_doc)) = align {
-                    self.run_alignment(script, Alignment::File, use_align_doc);
-                } else {
+                    self.file_words.with(Vec::clear);
+                    self.file_raw_finals.with(Vec::clear);
+                    if self.file_cues.with(|v| !v.is_empty()) {
+                        let cues = self.file_cues.replace(Vec::new());
+                        doc.recording.update(|r| {
+                            r.duration = self
+                                .file_elapsed
+                                .get_untracked()
+                                .max(cues.last().map_or(0, |c| c.end));
+                            r.peaks = self.file_waveform.replace(Vec::new());
+                        });
+                        doc.track.set(cues);
+                        doc.revision.update(|n| *n = n.wrapping_add(1));
+                        let is_shared_file_doc = page == Page::Transcript
+                            || (page == Page::Captions && self.file_job_tab.get() == 0);
+                        if ok && is_shared_file_doc {
+                            self.sync_shared_file_document(page);
+                        }
+                    } else {
+                        self.file_waveform.with(Vec::clear);
+                    }
                     self.file_busy.set(None);
                     self.file_status.set(String::new());
                 }
@@ -5245,13 +5439,17 @@ impl Studio {
                 p.history_prefs.save_smart_input,
             )
         });
-        if !allowed {
+        if !allowed || (persisted && !self.history.is_writable_untracked()) {
             return;
         }
         let existing = self
             .session_history_id
             .get()
             .and_then(|id| self.history.find_record(id));
+        let prev_wav = existing
+            .as_ref()
+            .map(|r| r.audio_file.clone())
+            .filter(|s| !s.is_empty());
         let mut record = existing.unwrap_or_else(|| {
             let mut r = crate::history::Record::new(kind, status, text.clone());
             r.app_name = app_name.clone();
@@ -5280,17 +5478,33 @@ impl Studio {
                 record.smart_output = raw_out;
             }
         }
+        let mut wrote_new_wav: Option<String> = None;
         if dictation && persisted && save_audio {
-            let pcm = self.pending_dictation_audio.replace(Vec::new());
-            if !pcm.is_empty()
-                && let Some(wav) = crate::history::save_history_wav(record.id, &pcm)
-            {
-                record.audio_file = wav;
-                self.session_audio_recovery_temp.replace(false);
+            let wav = self.pending_dictation_audio.with(|pcm| {
+                (!pcm.is_empty())
+                    .then(|| crate::history::save_history_wav(record.id, pcm))
+                    .flatten()
+            });
+            if let Some(wav) = wav {
+                record.audio_file = wav.clone();
+                wrote_new_wav = Some(wav);
             }
         }
-        let saved_id = self.history.upsert_record(record, persisted, self.message);
-        self.session_history_id.replace(Some(saved_id));
+        let (saved_id, saved_ok) =
+            self.history
+                .upsert_record_with_status(record, persisted, self.message);
+        if saved_ok {
+            self.session_history_id.replace(Some(saved_id));
+            if let Some(wav) = wrote_new_wav {
+                self.pending_dictation_audio.with(Vec::clear);
+                self.session_staged_wav.replace(Some(wav));
+                self.session_audio_recovery_temp.replace(false);
+            }
+        } else if let Some(wav) = wrote_new_wav
+            && prev_wav.as_deref() != Some(wav.as_str())
+        {
+            crate::history::delete_history_wav(&wav);
+        }
     }
 
     pub fn retranscribe_history_record(self, id: uuid::Uuid, wav_name: String) {
@@ -5370,7 +5584,7 @@ impl Studio {
                 p.history_prefs.save_audio,
             )
         });
-        if !allowed || !persisted {
+        if !allowed || !persisted || !self.history.is_writable_untracked() {
             return;
         }
         // 流式模型已落盘文字且用户未开启录音归档时，不再写临时音频。
@@ -5381,6 +5595,10 @@ impl Studio {
             .session_history_id
             .get()
             .and_then(|id| self.history.find_record(id));
+        let prev_wav = existing
+            .as_ref()
+            .map(|r| r.audio_file.clone())
+            .filter(|s| !s.is_empty());
         let mut record = existing.unwrap_or_else(|| {
             let mut r = crate::history::Record::new(kind, "已识别", String::new());
             r.app_name = app_name.clone();
@@ -5390,14 +5608,26 @@ impl Studio {
             record.app_name = app_name;
         }
         record.spoken_ms = self.elapsed.get_untracked();
-        if let Some(wav) = crate::history::save_history_wav(record.id, pcm) {
-            record.audio_file = wav;
-            if !save_audio {
-                self.session_audio_recovery_temp.replace(true);
-            }
+        let wrote_new_wav = crate::history::save_history_wav(record.id, pcm);
+        if let Some(ref wav) = wrote_new_wav {
+            record.audio_file = wav.clone();
         }
-        let saved_id = self.history.upsert_record(record, persisted, self.message);
-        self.session_history_id.replace(Some(saved_id));
+        let (saved_id, saved_ok) =
+            self.history
+                .upsert_record_with_status(record, persisted, self.message);
+        if saved_ok {
+            self.session_history_id.replace(Some(saved_id));
+            if let Some(wav) = wrote_new_wav {
+                self.session_staged_wav.replace(Some(wav));
+                if !save_audio {
+                    self.session_audio_recovery_temp.replace(true);
+                }
+            }
+        } else if let Some(wav) = wrote_new_wav
+            && prev_wav.as_deref() != Some(wav.as_str())
+        {
+            crate::history::delete_history_wav(&wav);
+        }
     }
 
     fn flush_interrupted_dictation_on_exit(self) {
@@ -5432,9 +5662,26 @@ impl Studio {
         );
     }
 
+    /// 统一清理会话暂存历史记录与已落盘 WAV，不依赖内存中能否查到记录，避免敏感录音或孤儿录音滞留磁盘。
+    fn discard_staged_history_and_wav(
+        self,
+        staged_id: Option<uuid::Uuid>,
+        staged_wav: Option<String>,
+    ) {
+        if let Some(id) = staged_id {
+            let _ = self.history.remove_one(id, self.message);
+        }
+        if let Some(wav) = staged_wav {
+            crate::history::delete_history_wav(&wav);
+        } else if let Some(id) = staged_id {
+            crate::history::delete_history_wav(&format!("{id}.wav"));
+        }
+    }
+
     fn clear_session_staging(self, remove_staged: bool) {
         self.session_sensitive.replace(false);
         let staged_id = self.session_history_id.replace(None);
+        let staged_wav = self.session_staged_wav.replace(None);
         self.session_raw_text.replace(String::new());
         self.session_live_text.replace(String::new());
         self.session_live_saved_text.replace(String::new());
@@ -5444,10 +5691,8 @@ impl Studio {
         self.pending_smart_trace.replace(None);
         self.pending_applied_rules.replace(Vec::new());
         self.pending_draft_observe.replace(None);
-        if remove_staged
-            && let Some(id) = staged_id
-        {
-            let _ = self.history.remove_one(id, self.message);
+        if remove_staged {
+            self.discard_staged_history_and_wav(staged_id, staged_wav);
         }
     }
 
@@ -5462,6 +5707,7 @@ impl Studio {
     ) -> Option<uuid::Uuid> {
         let sensitive_session = self.session_sensitive.replace(false);
         let staged_id = self.session_history_id.replace(None);
+        let staged_wav = self.session_staged_wav.replace(None);
         let captured_raw = self.session_raw_text.replace(String::new());
         let _captured_live = self.session_live_text.replace(String::new());
         self.session_live_saved_text.replace(String::new());
@@ -5475,9 +5721,7 @@ impl Studio {
         let candidate_rules = self.pending_applied_rules.replace(Vec::new());
         let draft_obs = self.pending_draft_observe.replace(None);
         if sensitive_session {
-            if let Some(id) = staged_id {
-                let _ = self.history.remove_one(id, self.message);
-            }
+            self.discard_staged_history_and_wav(staged_id, staged_wav);
             return None;
         }
         let session_raw = if dictation {
@@ -5533,145 +5777,182 @@ impl Studio {
         } else {
             Vec::new()
         };
-        if self.prefs.with_untracked(|p| {
+        let allowed = self.prefs.with_untracked(|p| {
             let excluded = p.history_prefs.is_app_excluded(&app_name)
                 || app_candidates
                     .iter()
                     .any(|cand| p.history_prefs.is_app_excluded(cand));
             p.history && p.save_history && !excluded
-        }) {
-            let (
-                persisted,
-                retention_days,
-                save_audio,
-                save_smart,
-                observe_edits,
-                correction_learning,
-                smart_applied,
-            ) = self.prefs.with_untracked(|p| {
-                (
-                    self.save_record.get() && p.save_history,
-                    p.history_prefs.retention_days,
-                    p.history_prefs.save_audio,
-                    p.history_prefs.save_smart_input,
-                    p.history_prefs.observe_edits,
-                    p.history_prefs.correction_learning,
-                    dictation
-                        && p.polish
-                        && (smart_trace.is_some()
-                            || (!session_raw.is_empty() && session_raw != text)),
-                )
-            });
-            let mut record = crate::history::Record::new(kind, status, text.clone());
-            if let Some(existing_id) = staged_id {
-                record.id = existing_id;
-                if let Some(prev) = self.history.find_record(existing_id) {
-                    record.created_at = prev.created_at;
-                    record.audio_file = prev.audio_file;
-                    if record.text.trim().is_empty() && !prev.text.trim().is_empty() {
-                        record.text = prev.text;
-                    }
-                    if record.source.is_empty() {
-                        record.source = prev.source;
-                    }
-                    if record.smart_input.is_empty() {
-                        record.smart_input = prev.smart_input;
-                    }
-                    if record.smart_output.is_empty() {
-                        record.smart_output = prev.smart_output;
-                    }
+        });
+        if !allowed {
+            self.discard_staged_history_and_wav(staged_id, staged_wav);
+            return None;
+        }
+        let (
+            persisted,
+            retention_days,
+            save_audio,
+            save_smart,
+            observe_edits,
+            correction_learning,
+            smart_applied,
+        ) = self.prefs.with_untracked(|p| {
+            (
+                self.save_record.get() && p.save_history,
+                p.history_prefs.retention_days,
+                p.history_prefs.save_audio,
+                p.history_prefs.save_smart_input,
+                p.history_prefs.observe_edits,
+                p.history_prefs.correction_learning,
+                dictation
+                    && p.polish
+                    && (smart_trace.is_some()
+                        || (!session_raw.is_empty() && session_raw != text)),
+            )
+        });
+        let existing_prev = staged_id.and_then(|id| self.history.find_record(id));
+        let existing_db_wav = existing_prev
+            .as_ref()
+            .map(|r| r.audio_file.clone())
+            .filter(|s| !s.is_empty());
+        let mut record = crate::history::Record::new(kind, status, text.clone());
+        if let Some(existing_id) = staged_id {
+            record.id = existing_id;
+            if let Some(prev) = existing_prev {
+                record.created_at = prev.created_at;
+                record.audio_file = prev.audio_file;
+                if record.text.trim().is_empty() && !prev.text.trim().is_empty() {
+                    record.text = prev.text;
+                }
+                if record.source.is_empty() {
+                    record.source = prev.source;
+                }
+                if record.smart_input.is_empty() {
+                    record.smart_input = prev.smart_input;
+                }
+                if record.smart_output.is_empty() {
+                    record.smart_output = prev.smart_output;
                 }
             }
-            record.app_name = app_name.clone();
-            if let Some(err) = error {
-                record.error = err;
-            }
-            record.smart_processing_applied = smart_applied;
-            record.applied_rule_ids = applied_rule_ids;
-            let preserve_dictation_media = dictation
-                && (status == "已完成"
-                    || (matches!(status, "失败" | "已取消")
-                        && (!record.text.trim().is_empty()
-                            || !audio_pcm.is_empty()
-                            || !record.audio_file.is_empty())));
-            if preserve_dictation_media {
-                record.spoken_ms = self.elapsed.get_untracked();
-                if !session_raw.is_empty() && session_raw != record.text {
-                    record.source = session_raw.clone();
-                }
-                // 用户未开启录音归档但本次任务已产出文字时，清理中途兜底用的临时 WAV；
-                // 反之若中止/失败时仍未出字，保留或补写恢复用 WAV 以便回放与重新识别。
-                let needs_recovery_audio =
-                    matches!(status, "失败" | "已取消") && record.text.trim().is_empty();
-                if persisted && (save_audio || needs_recovery_audio) && !audio_pcm.is_empty() {
-                    if let Some(wav) = crate::history::save_history_wav(record.id, &audio_pcm) {
-                        record.audio_file = wav;
-                    }
-                } else if !save_audio
-                    && !needs_recovery_audio
-                    && was_temp_recovery_audio
-                    && !record.audio_file.is_empty()
-                {
-                    crate::history::delete_history_wav(&record.audio_file);
-                    record.audio_file.clear();
-                }
-                if status == "已完成"
-                    && save_smart
-                    && let Some((input, raw_out)) = smart_trace
-                {
-                    record.smart_input = input;
-                    record.smart_output = raw_out;
-                }
-            } else if selection_edit && !session_raw.is_empty() && session_raw != record.text {
+        }
+        record.app_name = app_name.clone();
+        if let Some(err) = error {
+            record.error = err;
+        }
+        record.smart_processing_applied = smart_applied;
+        record.applied_rule_ids = applied_rule_ids;
+        let needs_recovery_audio =
+            dictation && matches!(status, "失败" | "已取消") && record.text.trim().is_empty();
+        let preserve_dictation_media = dictation
+            && (matches!(status, "已完成" | "已识别")
+                || (matches!(status, "失败" | "已取消")
+                    && (!record.text.trim().is_empty()
+                        || !audio_pcm.is_empty()
+                        || !record.audio_file.is_empty())));
+        let mut newly_written_wav: Option<String> = None;
+        let mut temp_recovery_audio_to_delete: Option<String> = None;
+        if preserve_dictation_media {
+            record.spoken_ms = self.elapsed.get_untracked();
+            if !session_raw.is_empty() && session_raw != record.text {
                 record.source = session_raw.clone();
             }
-            let edit_learn_source = (selection_edit
-                && status == "已完成"
-                && correction_learning
-                && !session_raw.trim().is_empty()
-                && session_raw != text)
-                .then(|| session_raw.clone());
-            let record_id = if staged_id.is_some() {
-                self.history.upsert_record(record, persisted, self.message)
-            } else {
-                self.history.insert_with_retention(
-                    record,
-                    persisted,
-                    retention_days,
-                    self.message,
-                )
-            };
-            if let Some(before_edit) = edit_learn_source {
-                self.history.record_selection_edit_learning(
+            // 普通归档仅在库可写时落盘；唯一一份恢复录音即使写库失败也要落盘保底，避免口述内容永久丢失。
+            let can_write_db = !persisted || self.history.is_writable_untracked();
+            if persisted
+                && ((save_audio && can_write_db) || needs_recovery_audio)
+                && !audio_pcm.is_empty()
+            {
+                if let Some(wav) = crate::history::save_history_wav(record.id, &audio_pcm) {
+                    record.audio_file = wav.clone();
+                    newly_written_wav = Some(wav);
+                }
+            } else if !save_audio
+                && !needs_recovery_audio
+                && was_temp_recovery_audio
+                && !record.audio_file.is_empty()
+            {
+                temp_recovery_audio_to_delete = Some(std::mem::take(&mut record.audio_file));
+            }
+            if status == "已完成"
+                && save_smart
+                && let Some((input, raw_out)) = smart_trace
+            {
+                record.smart_input = input;
+                record.smart_output = raw_out;
+            }
+        } else if selection_edit && !session_raw.is_empty() && session_raw != record.text {
+            record.source = session_raw.clone();
+        }
+        let edit_learn_source = (selection_edit
+            && status == "已完成"
+            && correction_learning
+            && !session_raw.trim().is_empty()
+            && session_raw != text)
+            .then(|| session_raw.clone());
+        let (record_id, saved_ok) = if staged_id.is_some() {
+            self.history
+                .upsert_record_with_status(record, persisted, self.message)
+        } else {
+            self.history.insert_with_retention_with_status(
+                record,
+                persisted,
+                retention_days,
+                self.message,
+            )
+        };
+        if saved_ok {
+            if let Some(wav) = temp_recovery_audio_to_delete {
+                crate::history::delete_history_wav(&wav);
+            }
+        } else if needs_recovery_audio {
+            if let Some(wav) = newly_written_wav.or(existing_db_wav).or(staged_wav) {
+                self.message
+                    .set(format!("历史保存失败，本次录音已保留：history-audio/{wav}"));
+            }
+        } else {
+            if let Some(wav) = newly_written_wav
+                && existing_db_wav.as_deref() != Some(wav.as_str())
+            {
+                crate::history::delete_history_wav(&wav);
+            }
+            if existing_db_wav.is_none()
+                && let Some(wav) = staged_wav
+            {
+                crate::history::delete_history_wav(&wav);
+            }
+        }
+        if !saved_ok {
+            return None;
+        }
+        if let Some(before_edit) = edit_learn_source {
+            self.history.record_selection_edit_learning(
+                record_id,
+                before_edit,
+                text,
+                app_name,
+                persisted,
+                self.message,
+            );
+        }
+        if dictation && status == "已完成" && observe_edits {
+            if let Some((target, field_runtime_id, prefix, suffix, injected)) = draft_obs {
+                let epoch_arc = self.draft_observe_epoch.get();
+                let next_epoch = epoch_arc.fetch_add(1, Ordering::AcqRel) + 1;
+                let tx = self.draft_event_tx.get();
+                crate::delivery::spawn_draft_observer(
+                    epoch_arc,
+                    next_epoch,
                     record_id,
-                    before_edit,
-                    text,
-                    app_name,
-                    persisted,
-                    self.message,
+                    target,
+                    field_runtime_id,
+                    prefix,
+                    suffix,
+                    injected,
+                    tx,
                 );
             }
-            if dictation && status == "已完成" && observe_edits {
-                if let Some((target, field_runtime_id, prefix, suffix, injected)) = draft_obs {
-                    let epoch_arc = self.draft_observe_epoch.get();
-                    let next_epoch = epoch_arc.fetch_add(1, Ordering::AcqRel) + 1;
-                    let tx = self.draft_event_tx.get();
-                    crate::delivery::spawn_draft_observer(
-                        epoch_arc,
-                        next_epoch,
-                        record_id,
-                        target,
-                        field_runtime_id,
-                        prefix,
-                        suffix,
-                        injected,
-                        tx,
-                    );
-                }
-            }
-            return Some(record_id);
         }
-        None
+        Some(record_id)
     }
 
     pub fn transform(self, task: Task, source: Signal<String>) {
@@ -5768,14 +6049,14 @@ impl Studio {
 
     /// 切换字幕排版参数或本地规则开关时，基于已保留的原始文件识别结果即时重排。
     pub fn reflow_file_documents(self) {
-        if self.busy.get_untracked().is_some() {
-            return;
-        }
         let prefs = self.prefs.get_untracked();
         for (page, doc) in [
             (Page::Captions, self.captions),
             (Page::Transcript, self.transcript),
         ] {
+            if self.page_locked_untracked(page) {
+                continue;
+            }
             let (raw, suffix, custom) = doc.recording.with_untracked(|r| {
                 (r.raw_file_finals.clone(), r.export_suffix, r.custom_script)
             });
@@ -5873,17 +6154,67 @@ impl Studio {
         }
     }
 
+    pub(crate) fn page_locked(self, page: Page) -> bool {
+        page_interaction_locked(page, self.busy.get(), self.file_busy.get())
+    }
+
+    pub(crate) fn page_locked_untracked(self, page: Page) -> bool {
+        page_interaction_locked(
+            page,
+            self.busy.get_untracked(),
+            self.file_busy.get_untracked(),
+        )
+    }
+
+    pub(crate) fn page_locked_try(self, page: Page) -> Option<bool> {
+        Some(page_interaction_locked(
+            page,
+            self.busy.try_get()?,
+            self.file_busy.try_get()?,
+        ))
+    }
+
+    fn try_reuse_staged_align_asr(
+        self,
+        page: Page,
+        cur_tab: usize,
+        path: &std::path::Path,
+        align_req: Option<(String, bool)>,
+        asr_key: &str,
+    ) -> bool {
+        let Some((script, use_align_doc)) = align_req.filter(|_| page == Page::Captions) else {
+            return false;
+        };
+        let cached = self.staged_align_asr.with(|slot| {
+            slot.as_ref()
+                .filter(|c| c.file.as_deref() == Some(path) && c.asr_key == asr_key)
+                .cloned()
+        });
+        let Some(staged) = cached else {
+            self.staged_align_asr.replace(None);
+            return false;
+        };
+        if staged.cues.is_empty() {
+            let msg = if staged.plain_text.trim().is_empty() {
+                "未识别到可用于对齐的语音内容"
+            } else {
+                "当前识别模型仅返回了纯文本，缺少时间戳无法完成文稿对齐；识别结果已保留，请切换支持时间戳的模型后重试"
+            };
+            self.message.set(msg.into());
+            return true;
+        }
+        self.file_job_tab.replace(cur_tab);
+        self.file_source.replace(Some(path.to_path_buf()));
+        self.run_alignment(script, Alignment::File, use_align_doc, Some(staged));
+        true
+    }
+
     pub fn media_file_issue(self, page: Page) -> Option<String> {
         let path = self.media(page).get()?;
         let model_id = if page == Page::Models {
             None
         } else {
-            self.prefs.with(|p| {
-                p.online_asr(Recognition::File)
-                    .ok()
-                    .flatten()
-                    .map(|c| c.id)
-            })
+            self.prefs.with(builtin_file_limit_model)
         };
         crate::engine::cloud::file_recognition_issue(&path, model_id.as_deref())
     }
@@ -6159,16 +6490,28 @@ impl Studio {
         {
             let use_align_doc =
                 self.layout.get_untracked() == Layout::Pro && self.tab.get_untracked() == 7;
-            self.run_alignment(self.script.get_untracked(), Alignment::Manual, use_align_doc)
+            self.run_alignment(
+                self.script.get_untracked(),
+                Alignment::Manual,
+                use_align_doc,
+                None,
+            )
         }
     }
-    fn run_alignment(self, script: String, origin: Alignment, use_align_doc: bool) {
+    fn run_alignment(
+        self,
+        script: String,
+        origin: Alignment,
+        use_align_doc: bool,
+        staged: Option<StagedFileAsr>,
+    ) {
         let doc = if use_align_doc && origin != Alignment::Model {
             self.align_captions
         } else {
             self.captions
         };
-        let from_import = origin == Alignment::Manual && doc.track.with_untracked(Vec::is_empty);
+        let from_import =
+            staged.is_none() && origin == Alignment::Manual && doc.track.with_untracked(Vec::is_empty);
         let input = if from_import { self.imported } else { doc };
         let user_edited = input.has_manual_edits();
         let before = input.snapshot();
@@ -6198,8 +6541,18 @@ impl Studio {
             &format!("start origin={origin:?} script_chars={}", script.chars().count()),
             None,
         );
+        let has_staged = staged.is_some();
         self.spawn_app(async move {
             let source = before.clone();
+            let staged_meta = staged.as_ref().map(|s| {
+                (
+                    s.file.clone(),
+                    s.peaks.clone(),
+                    s.duration,
+                    s.raw_file_finals.clone(),
+                    s.has_alignment_timestamps,
+                )
+            });
             let (width, typography) = self.prefs.with_untracked(|p| {
                 (
                     p.line_width(),
@@ -6207,26 +6560,56 @@ impl Studio {
                 )
             });
             let result = nsh_core::element::blocking(move || {
-                // 仅在当前内容未被手动对齐或编辑时，AI 重复优化才复用原始 raw_file_finals 词级时间戳。
-                let use_raw_timing = origin == Alignment::Model
-                    && should_reuse_raw_finals_for_optimize(&source.recording, user_edited);
-                let (source_track, source_words, source_text) = if use_raw_timing {
-                    let raw_track: Vec<Cue> = source
-                        .recording
-                        .raw_file_finals
-                        .iter()
-                        .map(|(c, _)| c.clone())
-                        .collect();
-                    let raw_words: Vec<Vec<Cue>> = source
-                        .recording
-                        .raw_file_finals
-                        .iter()
-                        .map(|(_, w)| w.clone())
-                        .collect();
-                    let raw_text = Document::track_text(&raw_track);
-                    (raw_track, raw_words, raw_text)
+                let (source_track, source_words, source_text) = if let Some(staged) = staged {
+                    if !staged.raw_file_finals.is_empty() {
+                        let raw_track: Vec<Cue> = staged
+                            .raw_file_finals
+                            .iter()
+                            .map(|(c, _)| c.clone())
+                            .collect();
+                        let raw_words: Vec<Vec<Cue>> = staged
+                            .raw_file_finals
+                            .iter()
+                            .map(|(_, w)| w.clone())
+                            .collect();
+                        let raw_text = Document::track_text(&raw_track);
+                        (raw_track, raw_words, raw_text)
+                    } else {
+                        let text = Document::track_text(&staged.cues);
+                        (staged.cues, staged.words, text)
+                    }
                 } else {
-                    (source.track, source.recording.words, source.text)
+                    // 文件刚识别完或尚未手动编辑/对齐时，优先直接复用未排版、未套规则的原始识别结果。
+                    let use_raw_timing = match origin {
+                        Alignment::File => !source.recording.raw_file_finals.is_empty(),
+                        Alignment::Manual => {
+                            !user_edited
+                                && !source.recording.custom_script
+                                && source.recording.export_suffix != Some("_aligned")
+                                && !source.recording.raw_file_finals.is_empty()
+                        }
+                        Alignment::Model => {
+                            should_reuse_raw_finals_for_optimize(&source.recording, user_edited)
+                        }
+                    };
+                    if use_raw_timing {
+                        let raw_track: Vec<Cue> = source
+                            .recording
+                            .raw_file_finals
+                            .iter()
+                            .map(|(c, _)| c.clone())
+                            .collect();
+                        let raw_words: Vec<Vec<Cue>> = source
+                            .recording
+                            .raw_file_finals
+                            .iter()
+                            .map(|(_, w)| w.clone())
+                            .collect();
+                        let raw_text = Document::track_text(&raw_track);
+                        (raw_track, raw_words, raw_text)
+                    } else {
+                        (source.track, source.recording.words, source.text)
+                    }
                 };
                 let aligned = crate::application::align_with_typography(
                     &source_track,
@@ -6268,13 +6651,16 @@ impl Studio {
             let cancelled = cancel.load(Ordering::Acquire);
             let result = if cancelled {
                 Err("已取消文稿对齐".into())
-            } else if before != input.snapshot() {
+            } else if !has_staged && before != input.snapshot() {
                 Err("字幕已更改，请重新对齐".into())
             } else {
                 result
             };
             match result {
                 Ok(([(exact, exact_meta), (corrected, corrected_meta)], rebuilt_words)) => {
+                    if has_staged {
+                        self.staged_align_asr.replace(None);
+                    }
                     let (changed_cues, opt_note) = if origin == Alignment::Model {
                         let (changed, note) = optimize_completion_summary(&before.track, &exact);
                         (changed, Some(note))
@@ -6293,7 +6679,17 @@ impl Studio {
                     );
                     let final_len = exact.len();
                     doc.commit_track_snapshot(exact, |r| {
-                        if from_import {
+                        if let Some((file, peaks, duration, raw_file_finals, has_ts)) = staged_meta
+                        {
+                            *r = Recording {
+                                file,
+                                peaks,
+                                duration,
+                                raw_file_finals,
+                                has_alignment_timestamps: has_ts,
+                                ..Recording::default()
+                            };
+                        } else if from_import {
                             *r = before.recording;
                             r.subtitle_file = None;
                         }
@@ -6332,12 +6728,25 @@ impl Studio {
                     if origin != Alignment::Manual {
                         self.remember(status_kind, String::new());
                     }
-                    self.message.set(e)
+                    let notice = if has_staged {
+                        if cancelled {
+                            "已取消文稿对齐，识别结果已保留，可直接重新对齐".into()
+                        } else {
+                            format!("{e}；识别结果已保留，可直接重新对齐")
+                        }
+                    } else {
+                        e
+                    };
+                    self.message.set(notice)
                 }
             }
         });
     }
     pub fn adjust_captions(self, action:crate::rules::Adjustment) {
+        if self.page_locked_untracked(Page::Captions) {
+            self.message.set("请先结束当前任务".into());
+            return;
+        }
         if !self.finish_caption(){return}
         let doc=self.caption_document(self.tab.get_untracked());
         let mut cues=doc.track();
@@ -6396,10 +6805,7 @@ impl Studio {
             .await
             .map_err(|e| e.to_string())
             .and_then(|v| v);
-            if self.busy.get_untracked().is_some()
-                || self.file_busy.get_untracked() == Some(Page::Captions)
-                || doc.snapshot() != before
-            {
+            if self.page_locked_untracked(Page::Captions) || doc.snapshot() != before {
                 self.message.set("字幕正在处理或已更改，请重新关联".into());
                 return;
             }
@@ -6443,9 +6849,7 @@ impl Studio {
                 .set("正在迁移或重置数据目录，请等待完成后再试".into());
             return;
         }
-        if self.busy.get_untracked().is_some()
-            || self.file_busy.get_untracked() == Some(Page::Captions)
-        {
+        if self.page_locked_untracked(Page::Captions) {
             self.message.set("请先结束当前任务".into());
             return;
         }
@@ -6468,10 +6872,7 @@ impl Studio {
             .await
             .map_err(|e| e.to_string())
             .and_then(|v| v);
-            if self.busy.get_untracked().is_some()
-                || self.file_busy.get_untracked() == Some(Page::Captions)
-                || self.imported.snapshot() != before
-            {
+            if self.page_locked_untracked(Page::Captions) || self.imported.snapshot() != before {
                 self.message.set("字幕正在处理或已更改，请重新导入".into());
                 return;
             }
@@ -6492,6 +6893,10 @@ impl Studio {
     }
 
     pub fn select_media(self, page: Page, path: std::path::PathBuf) {
+        if page != Page::Models && self.page_locked_untracked(page) {
+            self.message.set("请先结束当前任务".into());
+            return;
+        }
         if !crate::engine::cloud::is_supported_media_extension(&path) {
             self.message
                 .set("不支持的文件格式，请选择常见音频或视频文件".into());
@@ -6512,27 +6917,33 @@ impl Studio {
                     .set("正在迁移或重置数据目录，请等待完成后再试".into());
                 return;
             }
-            if self.busy.get_untracked().is_some() {
+            if self.page_locked_untracked(Page::Models) {
                 return;
             }
             self.comparison.clear();
         } else {
-            let model_id = self.prefs.with_untracked(|p| {
-                p.online_asr(Recognition::File)
-                    .ok()
-                    .flatten()
-                    .map(|c| c.id)
-            });
+            let model_id = self.prefs.with_untracked(builtin_file_limit_model);
             if let Some(issue) =
                 crate::engine::cloud::file_recognition_issue(&path, model_id.as_deref())
             {
                 self.message.set(issue);
+            }
+            if page == Page::Captions
+                && self
+                    .staged_align_asr
+                    .with(|slot| slot.as_ref().is_some_and(|c| c.file.as_deref() != Some(path.as_path())))
+            {
+                self.staged_align_asr.replace(None);
             }
         }
         self.media(page).set(Some(path))
     }
 
     pub fn file(self, page: Page) {
+        if page != Page::Models && self.page_locked_untracked(page) {
+            self.message.set("请先结束当前任务".into());
+            return;
+        }
         self.spawn_app(async move {
             let dialog = nsh_core::file_dialog::OpenDialog::files().filter(
                 nsh_core::file_dialog::FileFilter::new(
@@ -6579,10 +6990,10 @@ impl Studio {
         };
         let doc = self.imported;
         let text = doc.text.get_untracked();
-        let data = match doc
-            .track
-            .with_untracked(|cues| crate::application::export_text(cues, &text, format))
-        {
+        let speaker_names = doc.recording.with_untracked(|r| r.speaker_names.clone());
+        let data = match doc.track.with_untracked(|cues| {
+            crate::application::export_text_with_speakers(cues, &text, format, &speaker_names)
+        }) {
             Ok(v) if !v.is_empty() => v,
             Ok(_) => {
                 self.message.set("没有可保存的字幕内容".into());
@@ -6665,26 +7076,34 @@ impl Studio {
             Page::Captions => {
                 let imported_stem = (tab == 2)
                     .then(|| {
-                        self.imported
-                            .recording
-                            .with_untracked(|r| r.subtitle_file.clone())
+                        self.imported.recording.with_untracked(|r| {
+                            r.subtitle_file.clone().or_else(|| r.file.clone())
+                        })
                     })
                     .flatten()
                     .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
                 imported_stem.or_else(|| {
-                    let media_sig = if is_pro_align {
-                        self.align_media
+                    let doc = if is_pro_align {
+                        self.align_captions
                     } else {
-                        self.transcript_media
+                        self.captions
                     };
-                    media_sig
-                        .get_untracked()
+                    let doc_file = doc.recording.with_untracked(|r| r.file.clone());
+                    let fallback = if is_pro_align {
+                        self.align_media.get_untracked()
+                    } else {
+                        self.transcript_media.get_untracked()
+                    };
+                    doc_file
+                        .or(fallback)
                         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
                 })
             }
             Page::Transcript => self
-                .transcript_media
-                .get_untracked()
+                .transcript
+                .recording
+                .with_untracked(|r| r.file.clone())
+                .or_else(|| self.transcript_media.get_untracked())
                 .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())),
             _ => None,
         }
@@ -6725,10 +7144,12 @@ impl Studio {
         }
         let doc = self.document(page);
         let text = doc.text.get_untracked();
+        let speaker_names = doc.recording.with_untracked(|r| r.speaker_names.clone());
         let track = doc.track;
         let data = {
-            match track.with_untracked(|cues| crate::application::export_text(cues, &text, format))
-            {
+            match track.with_untracked(|cues| {
+                crate::application::export_text_with_speakers(cues, &text, format, &speaker_names)
+            }) {
                 Ok(v) => v,
                 Err(e) => {
                     self.message.set(e);
@@ -6744,7 +7165,10 @@ impl Studio {
     }
     pub fn save_text(self, name: String, data: String) {
         self.spawn_app(async move {
-            let dialog = nsh_core::file_dialog::SaveDialog::new().file_name(name);
+            let mut dialog = nsh_core::file_dialog::SaveDialog::new().file_name(name.clone());
+            if let Some((label, ext)) = save_dialog_filter_spec(&name) {
+                dialog = dialog.filter(nsh_core::file_dialog::FileFilter::new(label, [ext]));
+            }
             match pick_save_path(dialog).await {
                 Ok(Some(path)) => {
                     match nsh_core::element::blocking(move || std::fs::write(path, data)).await {
@@ -6757,6 +7181,22 @@ impl Studio {
                 Err(e) => self.message.set(e),
             }
         });
+    }
+}
+
+fn save_dialog_filter_spec(name: &str) -> Option<(&'static str, &'static str)> {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "srt" => Some(("SRT 字幕", "srt")),
+        "vtt" => Some(("WebVTT 字幕", "vtt")),
+        "lrc" => Some(("LRC 歌词", "lrc")),
+        "md" => Some(("Markdown 文档", "md")),
+        "txt" => Some(("纯文本", "txt")),
+        "json" => Some(("JSON 文件", "json")),
+        _ => None,
     }
 }
 
@@ -6795,6 +7235,8 @@ fn emergency_exit_cleanup() {
     #[cfg(target_os = "macos")]
     crate::release_macos_instance_lock();
     crate::system_mute::restore_system_mute_if_active();
+    #[cfg(windows)]
+    crate::texture::shutdown();
     crate::history_db::release_cached_connection();
     crate::engine::cloud::acp_shutdown_daemon();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -8211,5 +8653,568 @@ mod tests {
             assert_eq!(doc.track(), edited);
         });
         owner.dispose();
+    }
+
+    #[test]
+    fn comparison_failure_is_not_masked_as_cancel_and_stop_enters_processing() {
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[component]
+        fn CompareProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            s.prefs.update(|p| {
+                p.comparison.slots = vec![Some("model-a".into()), Some("model-b".into())];
+            });
+
+            // 1. 录音对比点击停止录音后立即切入 Processing，使按钮变为「停止对比」可中止收尾。
+            s.busy.set(Some((Page::Models, Activity::Mic)));
+            s.stop();
+            assert_eq!(
+                s.busy.get_untracked(),
+                Some((Page::Models, Activity::Processing))
+            );
+            assert!(s.task.with(|t| t.stop.requested()));
+            assert!(!s.cancelled());
+
+            // 2. 运行时失败（仅 stop 被请求而 cancel 为 false）不得当成取消。
+            s.receive(Update::Complete(Err("没有可用的识别模型".into())));
+            assert_eq!(
+                s.comparison.global_error.get_untracked(),
+                "没有可用的识别模型"
+            );
+            assert_eq!(s.message.get_untracked(), "没有可用的识别模型");
+
+            // 3. 主动 cancel_active 后收到的错误按取消处理，不写入全局错误。
+            s.comparison.clear();
+            s.message.set(String::new());
+            s.task.replace(ActiveTask::default());
+            s.busy.set(Some((Page::Models, Activity::Processing)));
+            s.cancel_active();
+            assert!(s.cancelled());
+            s.receive(Update::Complete(Err("已取消对比".into())));
+            assert!(s.comparison.global_error.get_untracked().is_empty());
+
+            FINISHED.store(true, Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<CompareProbe>(|| ()));
+        core.commit().expect("模型对比状态与报错验证");
+        assert!(FINISHED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn staged_alignment_keeps_doc_clean_on_error_and_file_busy_locks_media_and_reflow() {
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[component]
+        fn StagedAlignProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            let old_cue = Cue {
+                start: 0,
+                end: 1000,
+                text: "旧字幕".into(),
+                speaker: None,
+            };
+            s.captions.replace_track(vec![old_cue.clone()]);
+
+            // 对齐模式下原始识别结果仅暂存，不提前污染 doc.track；识别失败后旧字幕保持不变。
+            s.file_job_tab.replace(0);
+            s.file_align.replace(Some(("目标文稿".into(), false)));
+            s.file_busy.set(Some(Page::Captions));
+            let raw_cue = Cue {
+                start: 0,
+                end: 1500,
+                text: "未对齐识别".into(),
+                speaker: None,
+            };
+            s.receive_file_event(
+                Page::Captions,
+                Update::RawFileFinals(vec![(raw_cue.clone(), Vec::new())]),
+            );
+            s.receive_file_event(Page::Captions, Update::Sentence(raw_cue, Vec::new()));
+            assert_eq!(s.captions.track(), vec![old_cue.clone()]);
+
+            // 后台转写期间禁止换文件与重排。
+            s.select_media(Page::Captions, std::path::PathBuf::from("new.mp3"));
+            assert_eq!(s.message.get_untracked(), "请先结束当前任务");
+            assert_eq!(s.media(Page::Captions).get_untracked(), None);
+
+            s.receive_file_event(Page::Captions, Update::Complete(Err("网络中断".into())));
+            assert_eq!(s.captions.track(), vec![old_cue]);
+            assert!(s.file_busy.get_untracked().is_none());
+
+            // 实时字幕预览关闭仅在非直播态生效；清空旧实时字幕后不再残留导出入口。
+            s.floating.set(true);
+            s.stop_caption_preview_if_idle();
+            assert!(!s.floating.get_untracked());
+
+            s.live.replace("上一轮实时字幕".into());
+            assert!(s.has_live_captions());
+            s.live.replace(String::new());
+            assert!(!s.has_live_captions());
+
+            // 导出对话框过滤器按扩展名匹配。
+            assert_eq!(
+                save_dialog_filter_spec("demo.srt"),
+                Some(("SRT 字幕", "srt"))
+            );
+            assert_eq!(
+                save_dialog_filter_spec("demo.VTT"),
+                Some(("WebVTT 字幕", "vtt"))
+            );
+            assert_eq!(
+                save_dialog_filter_spec("demo.md"),
+                Some(("Markdown 文档", "md"))
+            );
+            assert_eq!(
+                save_dialog_filter_spec("demo.lrc"),
+                Some(("LRC 歌词", "lrc"))
+            );
+
+            FINISHED.store(true, Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<StagedAlignProbe>(|| ()));
+        core.commit().expect("暂存对齐与导出过滤验证");
+        assert!(FINISHED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn plugin_file_model_skips_builtin_file_limit_check() {
+        let dir = std::env::temp_dir().join(format!("sayit-plugin-limit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let huge_mp3 = dir.join("over-10mb.mp3");
+        let f = std::fs::File::create(&huge_mp3).unwrap();
+        f.set_len(12 * 1024 * 1024).unwrap();
+        drop(f);
+
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        FINISHED.store(false, Ordering::Release);
+        thread_local! {
+            static HUGE_MP3: std::cell::RefCell<std::path::PathBuf> =
+                const { std::cell::RefCell::new(std::path::PathBuf::new()) };
+        }
+        HUGE_MP3.with(|cell| *cell.borrow_mut() = huge_mp3.clone());
+        #[component]
+        fn PluginLimitProbe() -> impl IntoElement {
+            let huge_mp3 = HUGE_MP3.with(|cell| cell.borrow().clone());
+            let s = Studio::new(false);
+            let mut prefs = crate::application::Preferences::default();
+            prefs.execution = crate::application::ExecutionMode::Cloud;
+            prefs.asr_keys.insert("llm-mimo".into());
+            prefs
+                .selection
+                .online_asr
+                .insert(Recognition::File, "mimo-v2.5-asr".into());
+            assert_eq!(
+                builtin_file_limit_model(&prefs).as_deref(),
+                Some("mimo-v2.5-asr")
+            );
+            s.prefs.set(prefs.clone());
+            s.select_media(Page::Captions, huge_mp3.clone());
+            assert!(
+                s.media_file_issue(Page::Captions).is_some(),
+                "内置模型超限时必须提示文件限制"
+            );
+            assert!(
+                !s.message.get_untracked().is_empty(),
+                "select_media 对内置模型超限必须提示"
+            );
+
+            // 同名 model_id 放在插件扩展下时，必须跳过内置限制检查。
+            let mut plugin_prefs = crate::application::Preferences::default();
+            plugin_prefs.execution = crate::application::ExecutionMode::Cloud;
+            plugin_prefs.extensions.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "com.example.asr",
+                    "digest": "digest-1",
+                    "name": "Example Plugin",
+                    "provider": "example-plugin",
+                    "credential_provider": "example-plugin",
+                    "models": [{
+                        "id": "mimo-v2.5-asr",
+                        "label": "Plugin MiMo",
+                        "category": "file",
+                        "scenes": ["file"],
+                        "supports_alignment_timestamps": true
+                    }]
+                }))
+                .expect("construct plugin extension"),
+            );
+            let ext = &plugin_prefs.extensions[0];
+            if let Some(acc) = ext.account() {
+                plugin_prefs.asr_keys.insert(acc);
+            }
+            let plugin_choice_id = format!("plugin:{}:{}:mimo-v2.5-asr", ext.id, ext.digest);
+            plugin_prefs
+                .selection
+                .online_asr
+                .insert(Recognition::File, plugin_choice_id);
+            assert_eq!(builtin_file_limit_model(&plugin_prefs), None);
+
+            s.message.set(String::new());
+            s.prefs.set(plugin_prefs);
+            s.select_media(Page::Captions, huge_mp3);
+            assert_eq!(s.media_file_issue(Page::Captions), None);
+            assert!(
+                s.message.get_untracked().is_empty(),
+                "插件模型不得触发内置模型文件大小限制"
+            );
+
+            FINISHED.store(true, Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<PluginLimitProbe>(|| ()));
+        core.commit().expect("插件模型文件限制跳过验证");
+        assert!(FINISHED.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_alignment_reuses_cached_asr_on_retry_and_reports_plain_text_error() {
+        let _serial = crate::settings_ext::test_data_root_lock();
+        struct RootRestore(Option<std::path::PathBuf>, std::path::PathBuf);
+        impl Drop for RootRestore {
+            fn drop(&mut self) {
+                let _ = crate::settings_ext::swap_active_root_for_test(self.0.take());
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("sayit-align-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev_root = crate::settings_ext::swap_active_root_for_test(Some(dir.clone()));
+        let _guard = RootRestore(prev_root, dir.clone());
+        let media_a = dir.join("sample-a.wav");
+        let media_b = dir.join("sample-b.wav");
+        std::fs::write(&media_a, b"fake-wav-a").unwrap();
+        std::fs::write(&media_b, b"fake-wav-b").unwrap();
+
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        FINISHED.store(false, Ordering::Release);
+        thread_local! {
+            static MEDIA_PAIR: std::cell::RefCell<(std::path::PathBuf, std::path::PathBuf)> =
+                const { std::cell::RefCell::new((std::path::PathBuf::new(), std::path::PathBuf::new())) };
+        }
+        MEDIA_PAIR.with(|cell| *cell.borrow_mut() = (media_a.clone(), media_b.clone()));
+        #[component]
+        fn AlignCacheProbe() -> impl IntoElement {
+            let (media_a, media_b) = MEDIA_PAIR.with(|cell| cell.borrow().clone());
+            let s = Studio::new(true);
+            s.can_save.set(false);
+            s.prefs.set(crate::application::Preferences::default());
+            s.layout.set(Layout::Split);
+            s.tab.set(0);
+            let old_cue = Cue {
+                start: 0,
+                end: 1000,
+                text: "已有旧字幕".into(),
+                speaker: None,
+            };
+            s.captions.replace_track(vec![old_cue.clone()]);
+            s.script.set("第一句目标文稿".into());
+
+            // 1. 识别阶段完成带时间戳结果后，缓存保留在内存中；模拟对齐失败后重新对齐不再次发起识别。
+            s.file_job_tab.replace(0);
+            s.file_source.replace(Some(media_a.clone()));
+            s.file_align.replace(Some(("第一句目标文稿".into(), false)));
+            s.file_busy.set(Some(Page::Captions));
+            let raw_cue = Cue {
+                start: 0,
+                end: 1200,
+                text: "第一句识别".into(),
+                speaker: None,
+            };
+            s.receive_file_event(
+                Page::Captions,
+                Update::RawFileFinals(vec![(raw_cue.clone(), Vec::new())]),
+            );
+            s.receive_file_event(Page::Captions, Update::Sentence(raw_cue, Vec::new()));
+            s.receive_file_event(Page::Captions, Update::Complete(Ok("第一句识别".into())));
+            assert!(s.staged_align_asr.with(|v| v.is_some()));
+            assert_eq!(s.captions.track(), vec![old_cue.clone()]);
+
+            // 模拟上一轮对齐失败结束后重试：同一文件、同一模型再次 start，file_gen 不递增（未再调识别服务），直接进对齐。
+            s.file_busy.set(None);
+            s.file_status.set(String::new());
+            let gen_before = s.file_gen.get();
+            s.script.set("修改后的目标文稿".into());
+            s.start(Page::Captions, Source::File(media_a.clone(), Recognition::File));
+            assert_eq!(
+                s.file_gen.get(),
+                gen_before,
+                "同文件同模型重试对齐不得再次发起识别服务"
+            );
+            assert_eq!(s.file_busy.get_untracked(), Some(Page::Captions));
+            assert_eq!(s.file_status.get_untracked(), "正在对齐文稿…");
+
+            // 2. 换文件后必须清空缓存。
+            s.file_busy.set(None);
+            s.select_media(Page::Captions, media_b);
+            assert!(s.staged_align_asr.with(|v| v.is_none()));
+
+            // 3. 对齐模式仅返回纯文本（无分句时间戳）时，不污染字幕、保留结果并给明确错误，再次重试也不重复识别。
+            s.message.set(String::new());
+            s.file_source.replace(Some(media_a.clone()));
+            s.file_align.replace(Some(("修改后的目标文稿".into(), false)));
+            s.file_busy.set(Some(Page::Captions));
+            s.receive_file_event(Page::Captions, Update::Complete(Ok("纯文本识别结果".into())));
+            assert!(s.file_busy.get_untracked().is_none());
+            assert_eq!(s.captions.track(), vec![old_cue]);
+            let err_msg = s.message.get_untracked();
+            assert!(err_msg.contains("纯文本") && err_msg.contains("识别结果已保留"));
+            assert!(s.staged_align_asr.with(|c| c.as_ref().is_some_and(|v| v.plain_text == "纯文本识别结果")));
+
+            let gen_plain = s.file_gen.get();
+            s.message.set(String::new());
+            s.start(Page::Captions, Source::File(media_a.clone(), Recognition::File));
+            assert_eq!(s.file_gen.get(), gen_plain);
+            assert!(s.message.get_untracked().contains("纯文本"));
+
+            // 4. 换识别模型后，缓存键变化且不会误复用旧缓存。
+            let prev_key = s.prefs.with_untracked(file_asr_cache_key);
+            s.prefs.update(|p| {
+                p.selection
+                    .recognition
+                    .insert(Recognition::File, crate::application::SpeechModel::FunAsr);
+            });
+            let next_key = s.prefs.with_untracked(file_asr_cache_key);
+            assert_ne!(prev_key, next_key);
+            assert!(
+                !s.try_reuse_staged_align_asr(
+                    Page::Captions,
+                    0,
+                    &media_a,
+                    Some(("修改后的目标文稿".into(), false)),
+                    &next_key,
+                ),
+                "更换识别模型后不得复用旧缓存"
+            );
+            assert!(s.staged_align_asr.with(|v| v.is_none()));
+
+            if let Some(root) = crate::settings_ext::cached_effective_data_dir() {
+                crate::history_db::wal_checkpoint_truncate(&root);
+            }
+            FINISHED.store(true, Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<AlignCacheProbe>(|| ()));
+        core.commit().expect("文稿对齐缓存与纯文本报错验证");
+        assert!(FINISHED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dictation_wav_and_history_lifecycle_stay_in_sync() {
+        let _serial = crate::settings_ext::test_data_root_lock();
+        struct RootRestore(Option<std::path::PathBuf>, std::path::PathBuf);
+        impl Drop for RootRestore {
+            fn drop(&mut self) {
+                let _ = crate::settings_ext::swap_active_root_for_test(self.0.take());
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let temp_root =
+            std::env::temp_dir().join(format!("sayit-wav-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let prev_root = crate::settings_ext::swap_active_root_for_test(Some(temp_root.clone()));
+        let _guard = RootRestore(prev_root, temp_root.clone());
+
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        FINISHED.store(false, Ordering::Release);
+        thread_local! {
+            static TEMP_ROOT: std::cell::RefCell<std::path::PathBuf> =
+                const { std::cell::RefCell::new(std::path::PathBuf::new()) };
+        }
+        TEMP_ROOT.with(|cell| *cell.borrow_mut() = temp_root.clone());
+        #[component]
+        fn WavSyncProbe() -> impl IntoElement {
+            let temp_root = TEMP_ROOT.with(|cell| cell.borrow().clone());
+            let audio_dir = temp_root.join("history-audio");
+            let count_wavs = || {
+                std::fs::read_dir(&audio_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "wav"))
+                    .count()
+            };
+
+            // 1. 只读历史库：普通听写完成（开启 save_audio）写库失败不得留下孤儿 WAV；
+            //    而失败且无文字的唯一恢复录音必须保留并提示用户。
+            let s_ro = Studio::new(false);
+            assert!(!s_ro.history.is_writable_untracked());
+            s_ro.save_record.replace(true);
+            s_ro.task_name.replace(Page::Dictation.name());
+            s_ro.prefs.update(|p| {
+                p.history = true;
+                p.save_history = true;
+                p.history_prefs.save_audio = true;
+            });
+            s_ro.pending_dictation_audio.replace(vec![120i16; 320]);
+            assert!(
+                s_ro.remember_with_app("已完成", "正常文本".into(), String::new(), Vec::new(), false, None)
+                    .is_none()
+            );
+            assert_eq!(count_wavs(), 0, "只读态普通归档不得遗留孤儿 WAV");
+
+            s_ro.message.set(String::new());
+            s_ro.pending_dictation_audio.replace(vec![180i16; 320]);
+            assert!(
+                s_ro.remember_with_app(
+                    "失败",
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    false,
+                    Some("识别超时".into()),
+                )
+                .is_none()
+            );
+            assert_eq!(count_wavs(), 1, "只读态失败无文字时必须保留唯一恢复录音");
+            assert!(
+                s_ro.message.get_untracked().contains("本次录音已保留"),
+                "保留唯一恢复录音时必须明确提示用户"
+            );
+            let _ = std::fs::remove_dir_all(&audio_dir);
+
+            // 2. 敏感会话：即使内存中没有历史记录，也必须删掉磁盘上的会话录音 WAV。
+            let orphan_id = uuid::Uuid::new_v4();
+            let orphan_wav =
+                crate::history::save_history_wav(orphan_id, &[200i16; 160]).expect("orphan wav");
+            assert_eq!(count_wavs(), 1);
+            s_ro.session_history_id.replace(Some(orphan_id));
+            s_ro.session_staged_wav.replace(Some(orphan_wav));
+            s_ro.session_sensitive.replace(true);
+            assert!(
+                s_ro.remember_with_app("已完成", "密码123".into(), String::new(), Vec::new(), false, None)
+                    .is_none()
+            );
+            assert_eq!(count_wavs(), 0, "敏感会话录音无论如何都必须删除");
+
+            // 3. 可写临时历史库：中途关闭历史、排除应用、空闲自动结束均须清掉暂存记录和临时录音。
+            let s = Studio::new(true);
+            s.can_save.set(false);
+            assert!(s.history.is_writable_untracked());
+            s.save_record.replace(true);
+            s.task_name.replace(Page::Dictation.name());
+            s.prefs.update(|p| {
+                p.history = true;
+                p.save_history = true;
+                p.history_prefs.save_audio = false;
+                p.history_prefs.excluded_apps.clear();
+            });
+
+            // 3a. 中途关闭历史
+            s.persist_audio_checkpoint(&[100i16; 320]);
+            assert_eq!(count_wavs(), 1);
+            assert_eq!(s.history.items.with_untracked(Vec::len), 1);
+            s.prefs.update(|p| p.history = false);
+            assert!(
+                s.remember_with_app("已完成", "关闭历史".into(), String::new(), Vec::new(), false, None)
+                    .is_none()
+            );
+            assert_eq!(count_wavs(), 0, "中途关闭历史必须删除临时录音");
+            assert_eq!(s.history.items.with_untracked(Vec::len), 0);
+
+            // 3b. 中途排除目标应用
+            s.prefs.update(|p| {
+                p.history = true;
+                p.history_prefs.excluded_apps.clear();
+            });
+            s.persist_audio_checkpoint(&[110i16; 320]);
+            assert_eq!(count_wavs(), 1);
+            assert_eq!(s.history.items.with_untracked(Vec::len), 1);
+            s.prefs.update(|p| {
+                p.history_prefs.excluded_apps = vec!["secret.exe".into()];
+            });
+            assert!(
+                s.remember_with_app(
+                    "已完成",
+                    "排除应用".into(),
+                    "secret.exe".into(),
+                    vec!["secret.exe".into()],
+                    true,
+                    None,
+                )
+                .is_none()
+            );
+            assert_eq!(count_wavs(), 0, "排除应用必须删除暂存临时录音");
+            assert_eq!(s.history.items.with_untracked(Vec::len), 0);
+
+            // 3c. 空闲自动结束（无文字）：清掉暂存记录与临时录音
+            s.prefs.update(|p| p.history_prefs.excluded_apps.clear());
+            s.persist_audio_checkpoint(&[130i16; 320]);
+            assert_eq!(count_wavs(), 1);
+            assert_eq!(s.history.items.with_untracked(Vec::len), 1);
+            s.busy.set(Some((Page::Dictation, Activity::Mic)));
+            s.receive(Update::IdleStopped {
+                text: String::new(),
+            });
+            assert_eq!(count_wavs(), 0, "空闲无文字自动结束必须清掉临时录音");
+            assert_eq!(s.history.items.with_untracked(Vec::len), 0);
+
+            // 3d. 空闲自动结束（有文字且关闭录音归档）：保存文字并清理临时恢复录音
+            s.persist_audio_checkpoint(&[140i16; 320]);
+            assert_eq!(count_wavs(), 1);
+            s.busy.set(Some((Page::Dictation, Activity::Mic)));
+            s.receive(Update::IdleStopped {
+                text: "空闲前识别到的文字".into(),
+            });
+            assert_eq!(count_wavs(), 0, "空闲有文字自动结束且关闭归档时必须删除临时恢复 WAV");
+            assert_eq!(s.history.items.with_untracked(Vec::len), 1);
+
+            crate::history_db::wal_checkpoint_truncate(&temp_root);
+            FINISHED.store(true, Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<WavSyncProbe>(|| ()));
+        core.commit().expect("录音与历史同生同灭验证");
+        assert!(FINISHED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn page_interaction_locked_scopes_locks_to_conflicting_pages() {
+        // 录音转写后台文件任务只锁 Transcript，不锁 Captions 字幕编辑或 Models。
+        assert!(page_interaction_locked(
+            Page::Transcript,
+            None,
+            Some(Page::Transcript)
+        ));
+        assert!(!page_interaction_locked(
+            Page::Captions,
+            None,
+            Some(Page::Transcript)
+        ));
+        assert!(!page_interaction_locked(
+            Page::Models,
+            None,
+            Some(Page::Transcript)
+        ));
+
+        // 实时字幕运行时锁 Captions 与 Models，但不锁 Transcript 选文件/拖入。
+        let live_captions = Some((Page::Captions, Activity::Mic));
+        assert!(page_interaction_locked(Page::Captions, live_captions, None));
+        assert!(page_interaction_locked(Page::Models, live_captions, None));
+        assert!(!page_interaction_locked(Page::Transcript, live_captions, None));
+
+        // Captions 后台文件任务只锁 Captions，不锁 Transcript 或 Models。
+        assert!(page_interaction_locked(
+            Page::Captions,
+            None,
+            Some(Page::Captions)
+        ));
+        assert!(!page_interaction_locked(
+            Page::Transcript,
+            None,
+            Some(Page::Captions)
+        ));
+        assert!(!page_interaction_locked(
+            Page::Models,
+            None,
+            Some(Page::Captions)
+        ));
     }
 }

@@ -219,7 +219,11 @@ pub(crate) fn format(
             .text
             .chars()
             .filter(|c| c.is_alphanumeric())
-            .eq(text.chars().filter(|c| c.is_alphanumeric()))
+            .flat_map(char::to_lowercase)
+            .eq(text
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase))
         {
             timing.clear()
         }
@@ -288,21 +292,6 @@ pub(crate) fn detect_audio_pause_ranges(
         }
     }
     pauses
-}
-
-#[cfg(test)]
-pub(crate) fn annotated(
-    track: &[Cue],
-    timing: &[Vec<Cue>],
-    edited: &str,
-    peaks: &[f32],
-    duration_ms: u64,
-    offset_ms: i64,
-) -> Result<String, String> {
-    if !timing.iter().any(|v| !v.is_empty()) {
-        return Err("当前转写结果缺少逐字时间戳，无法执行字幕 AI 优化".into());
-    }
-    annotated_optional(track, timing, edited, peaks, duration_ms, offset_ms)
 }
 
 /// 缺少逐字时间的条目直接输出原文而不插入 `[停顿]` 标记，避免二次优化或编辑后整体报错。
@@ -848,5 +837,55 @@ mod tests {
             (rebuilt_refined[1][1].end, rebuilt_refined[1][2].start),
             (1200, 1600)
         );
+    }
+
+    #[test]
+    fn format_case_normalization_preserves_word_timing() {
+        let cue = Cue {
+            start: 0,
+            end: 3000,
+            text: "use ai and github today".into(),
+            speaker: None,
+        };
+        let timing = vec![
+            Cue {
+                start: 0,
+                end: 400,
+                text: "use".into(),
+                speaker: None,
+            },
+            Cue {
+                start: 400,
+                end: 1000,
+                text: "ai".into(),
+                speaker: None,
+            },
+            Cue {
+                start: 1000,
+                end: 1400,
+                text: "and".into(),
+                speaker: None,
+            },
+            Cue {
+                start: 1400,
+                end: 2300,
+                text: "github".into(),
+                speaker: None,
+            },
+            Cue {
+                start: 2300,
+                end: 3000,
+                text: "today".into(),
+                speaker: None,
+            },
+        ];
+        let filter = super::super::local_rules_schema::SubtitleFilterConfig::default();
+        let typo = super::super::Typography::new("");
+        let lines = format(cue, timing, &filter, Some(&typo), 22).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].0.text, "use AI and GitHub today");
+        assert_eq!(lines[0].1.len(), 5);
+        assert_eq!((lines[0].1[1].start, lines[0].1[1].end), (400, 1000));
+        assert_eq!((lines[0].1[3].start, lines[0].1[3].end), (1400, 2300));
     }
 }

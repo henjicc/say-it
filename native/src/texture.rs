@@ -10,6 +10,10 @@ use crate::native_win::{RECREATE_TARGET, d2d, rgba, system_dpi};
 #[path = "../../src-tauri/src/desktop/native_win/spout.rs"]
 mod spout;
 
+pub fn shutdown() {
+    spout::shutdown();
+}
+
 pub fn start(appearance: Memo<CaptionStyle>) {
     spout::ensure_started();
     cleanup(spout::shutdown);

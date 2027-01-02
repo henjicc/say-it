@@ -72,6 +72,41 @@ async fn import() -> Result<Option<String>, String> {
         .map(Some)
 }
 
+pub(crate) fn import_path(s: Studio, path: std::path::PathBuf) {
+    if s.preview {
+        return;
+    }
+    if s.page_locked_untracked(Page::Captions) {
+        s.message.set("请先结束当前任务".into());
+        return;
+    }
+    let Some(data) = nsh_core::element::data_dir() else {
+        s.message.set("找不到应用数据目录".into());
+        return;
+    };
+    let before = s.script.get_untracked();
+    s.spawn_app(async move {
+        let result = nsh_core::element::blocking(move || read(&path, &data))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|v| v);
+        match result {
+            Ok(text)
+                if s.script.try_get() == Some(before)
+                    && s.page_locked_try(Page::Captions) == Some(false) =>
+            {
+                let _ = s.script.try_set(text);
+            }
+            Ok(_) => {
+                let _ = s.message.try_set("文稿已更改或正在处理，请重试".into());
+            }
+            Err(e) => {
+                let _ = s.message.try_set(e);
+            }
+        }
+    });
+}
+
 pub fn load_row(s: Studio) -> View {
     let t = theme();
     row(
@@ -93,14 +128,14 @@ pub fn load_row(s: Studio) -> View {
                 .child(
                     action(&label, move || s.modal.set(Some((Page::Captions, 7))))
                         .gap(px(6.))
-                        .disabled(move || unavailable || s.busy.get().is_some())
+                        .disabled(move || unavailable || s.page_locked(Page::Captions))
                         .child(glyph(panels::EDIT, color, 14.))
                         .child(line(label, 13., color)),
                 )
                 .when(count > 0, |v| {
                     v.child(
                         tool("清空文稿", CLOSE, move || s.script.set(String::new()))
-                            .disabled(move || s.busy.get().is_some()),
+                            .disabled(move || s.page_locked(Page::Captions)),
                     )
                 })
         }),
@@ -130,9 +165,9 @@ pub fn disabled(s: Studio) -> bool {
 pub fn form(s: Studio, modal: bool) -> View {
     let t = theme();
     let error = signal(String::new());
-    let locked = move || s.busy.get().is_some();
+    let locked = move || s.page_locked(Page::Captions);
     let load = move |paste: bool| {
-        if s.preview || s.busy.get_untracked().is_some() {
+        if s.preview || s.page_locked_untracked(Page::Captions) {
             return;
         }
         let before = s.script.get_untracked();
@@ -154,7 +189,7 @@ pub fn form(s: Studio, modal: bool) -> View {
             match result {
                 Ok(Some(text))
                     if s.script.try_get() == Some(before)
-                        && s.busy.try_get().flatten().is_none() =>
+                        && s.page_locked_try(Page::Captions) == Some(false) =>
                 {
                     let _ = s.script.try_set(text);
                 }
@@ -212,6 +247,7 @@ pub fn form(s: Studio, modal: bool) -> View {
                     move || {
                         s.media(Page::Captions).with(Option::is_some)
                             || s.busy.get().is_some_and(|v| v.0 == Page::Captions)
+                            || s.file_busy.get() == Some(Page::Captions)
                     },
                     move || {
                         view()

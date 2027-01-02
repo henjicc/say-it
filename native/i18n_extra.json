@@ -6350,5 +6350,21 @@
   "自定义提示音文件不能超过 20 MB": [
     "自訂提示音檔案不能超過 20 MB",
     "Custom cue sound file cannot exceed 20 MB"
+  ],
+  "当前页面不支持导入字幕文件，请切换到「按文稿对齐」或简单模式「字幕编辑」": [
+    "目前頁面不支援匯入字幕檔，請切換到「按文稿對齊」或簡單模式「字幕編輯」",
+    "Subtitle import is not supported on this tab. Switch to Script Alignment or Simple mode Subtitle Editor."
+  ],
+  "已取消文稿对齐，识别结果已保留，可直接重新对齐": [
+    "已取消文稿對齊，辨識結果已保留，可直接重新對齊",
+    "Script alignment cancelled. Recognition results were kept so you can align again directly."
+  ],
+  "当前识别模型仅返回了纯文本，缺少时间戳无法完成文稿对齐；识别结果已保留，请切换支持时间戳的模型后重试": [
+    "目前辨識模型僅回傳了純文字，缺少時間戳無法完成文稿對齊；辨識結果已保留，請切換支援時間戳的模型後重試",
+    "The selected recognition model returned plain text without timestamps and cannot align the script. Recognition results were kept; switch to a timestamp-capable model and retry."
+  ],
+  "未识别到可用于对齐的语音内容": [
+    "未辨識到可用於對齊的語音內容",
+    "No speech content was recognized for alignment"
   ]
 }

@@ -718,6 +718,12 @@ pub(crate) fn commit_active_root(next_active: PathBuf) {
     *guard = Some(next_active);
 }
 
+#[cfg(test)]
+pub(crate) fn swap_active_root_for_test(next: Option<PathBuf>) -> Option<PathBuf> {
+    let mut guard = root_slot().write().unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *guard, next)
+}
+
 pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
@@ -2327,8 +2333,44 @@ fn now_millis_u64() -> u64 {
         .unwrap_or(0)
 }
 
+static DIAG_VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_diagnostics_verbose(enabled: bool) {
+    DIAG_VERBOSE.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn diagnostics_verbose_enabled() -> bool {
+    DIAG_VERBOSE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn diag_event_level(_tag: &str, meta: &str) -> &'static str {
+    let lower = meta.to_ascii_lowercase();
+    if meta.contains("status=失败")
+        || meta.contains("status=已取消")
+        || meta.contains("err=")
+        || lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("fallback")
+        || lower.contains("idle_auto_stop")
+        || meta == "complete"
+        || meta.starts_with("complete ")
+    {
+        "info"
+    } else {
+        "debug"
+    }
+}
+
+fn should_write_disk_diag(level: &str, verbose: bool) -> bool {
+    level != "debug" || verbose
+}
+
 /// 后台非 UI 线程记录单条脱敏结构化运行诊断日志。
 pub(crate) fn record_bg_diag(tag: &str, meta: &str) {
+    let level = diag_event_level(tag, meta);
+    if !should_write_disk_diag(level, diagnostics_verbose_enabled()) {
+        return;
+    }
     let Some(root) = cached_effective_data_dir() else {
         return;
     };
@@ -2337,7 +2379,7 @@ pub(crate) fn record_bg_diag(tag: &str, meta: &str) {
     };
     let record = serde_json::json!({
         "timestampMs": now_millis_u64(),
-        "level": "info",
+        "level": level,
         "event": tag,
         "version": app_version(),
         "platform": std::env::consts::OS,
@@ -2354,6 +2396,7 @@ pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str
     let stamp = chrono::Local::now().format("%H:%M:%S");
     let entry = redact_diag_line(&format!("[{stamp}] [{tag}] {meta}"));
     let verbose = s.prefs.with_untracked(|p| p.diagnostics_verbose);
+    set_diagnostics_verbose(verbose);
     if s.developer.get_untracked() || verbose {
         s.diag_log.update(|lines| {
             lines.push(entry.clone());
@@ -2363,6 +2406,8 @@ pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str
             }
         });
     }
+    let level = diag_event_level(tag, meta);
+    let write_meta = should_write_disk_diag(level, verbose);
     let content_allowed = s
         .content_diag_until
         .get_untracked()
@@ -2375,6 +2420,9 @@ pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str
     } else {
         None
     };
+    if !write_meta && content_body.is_none() {
+        return;
+    }
     let tag_owned = tag.to_owned();
     let meta_owned = meta.to_owned();
     if effective_data_dir().is_some() {
@@ -2387,15 +2435,17 @@ pub(crate) fn record_diag(s: Studio, tag: &str, meta: &str, content: Option<&str
                     return;
                 };
                 let ts = now_millis_u64();
-                let record = serde_json::json!({
-                    "timestampMs": ts,
-                    "level": "info",
-                    "event": tag_owned,
-                    "version": app_version(),
-                    "platform": std::env::consts::OS,
-                    "metadata": sanitize_diag_value(serde_json::json!({ "summary": meta_owned })),
-                });
-                append_jsonl_line(&root, false, &record);
+                if write_meta {
+                    let record = serde_json::json!({
+                        "timestampMs": ts,
+                        "level": level,
+                        "event": tag_owned,
+                        "version": app_version(),
+                        "platform": std::env::consts::OS,
+                        "metadata": sanitize_diag_value(serde_json::json!({ "summary": meta_owned })),
+                    });
+                    append_jsonl_line(&root, false, &record);
+                }
                 if let Some(body) = content_body {
                     let sanitized_body =
                         redact_diag_line(&crate::context::redact_sensitive_text(&body));
@@ -6198,8 +6248,12 @@ pub fn diagnostics_panel(s: Studio) -> View {
                     "详细元数据日志",
                     move || s.prefs.with(|p| p.diagnostics_verbose),
                     move || {
-                        s.prefs
-                            .update(|p| p.diagnostics_verbose = !p.diagnostics_verbose)
+                        let mut next = false;
+                        s.prefs.update(|p| {
+                            p.diagnostics_verbose = !p.diagnostics_verbose;
+                            next = p.diagnostics_verbose;
+                        });
+                        set_diagnostics_verbose(next);
                     },
                 ))
                 .child(
@@ -7117,60 +7171,13 @@ pub fn reset_data_dialog(s: Studio) -> View {
                                         }
                                         let reset_storage_res =
                                             crate::settings::reset_storage_for_factory_reset();
-                                        if let Err(ref err) = reset_storage_res {
-                                            crate::dlog!("[reset] reset storage failed: {err}");
-                                        }
-                                        s.history.reset_all();
-                                        // 先清空内存中的初始化错误与旧偏好再解除只读保护，避免解冻瞬间触发的 effect 将旧配置回写磁盘。
-                                        s.init_error.replace(None);
-                                        s.upgrade_notice.set(false);
-                                        s.prefs.set(fresh.clone());
-                                        crate::settings::set_storage_corrupt_readonly(false);
-                                        s.can_save.set(true);
-                                        let _ = crate::settings::storage_remove_item(
-                                            "formal_pending_plugin_routes_v1",
-                                        );
-                                        let save_res = reset_storage_res
-                                            .and_then(|()| crate::settings::save(&fresh));
-                                        let models = engine::Models::detect(&fresh);
-                                        crate::lexicon_panel::invalidate_binding(s, true);
-                                        s.plugins.rescan();
-                                        s.plugins.refresh_catalog(s);
-                                        s.downloads.refresh_extra();
-                                        s.installed.set(models);
-                                        let keep_dev = cfg!(debug_assertions);
-                                        s.developer.set(keep_dev);
-                                        s.tools.deactivate_dev_mode();
-                                        s.tools.clear();
-                                        if keep_dev {
-                                            s.tools.activate_dev_mode();
-                                        }
-                                        s.diag_log.set(Vec::new());
-                                        s.diag_include_content.set(false);
-                                        s.content_diag_until.set(None);
-                                        s.update_gen.with(|g| *g = g.wrapping_add(1));
-                                        s.update_check.set(UpdateSnapshot::default());
-                                        s.lexicon.proposal.set(None);
-                                        s.resetting.set(false);
-                                        if let Some(v) = s.data_root_rev.try_get() {
-                                            let _ = s.data_root_rev.try_set(v.wrapping_add(1));
-                                        }
-                                        s.resume_mcp(true);
-                                        s.finish_exit();
-                                        if let Err(storage_err) = save_res {
-                                            err_msg.try_set(format!(
-                                                "磁盘数据已清理，但重置偏好写入失败：{storage_err}"
-                                            ));
-                                        } else {
-                                            s.modal.set(Some(crate::onboarding::DIALOG));
-                                            s.message.set(
-                                                if crate::identity::IS_BETA {
-                                                    "测试版本地数据已重置"
-                                                } else {
-                                                    "本地数据已重置"
-                                                }
-                                                .into(),
-                                            );
+                                        if let Err(msg) = apply_factory_reset_after_disk_cleanup(
+                                            s,
+                                            fresh,
+                                            reset_storage_res,
+                                            crate::settings::save,
+                                        ) {
+                                            err_msg.try_set(msg);
                                         }
                                     }
                                     Err(err) => {
@@ -7192,6 +7199,87 @@ pub fn reset_data_dialog(s: Studio) -> View {
                         .disabled(move || s.resetting.get()),
                 ),
         )
+}
+
+fn apply_factory_reset_after_disk_cleanup(
+    s: Studio,
+    fresh: crate::application::Preferences,
+    reset_storage_res: Result<(), String>,
+    save_fresh: impl FnOnce(&crate::application::Preferences) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Err(err) = reset_storage_res {
+        crate::dlog!("[reset] reset storage failed: {err}");
+        s.resetting.set(false);
+        s.resume_mcp(false);
+        s.finish_exit();
+        return Err(format!("重置未完成：本地设置文件重置失败（{err}），已保持只读保护"));
+    }
+    // 存储已安全重置后，先清空内存中的初始化错误与旧偏好再解除只读保护，避免解冻瞬间触发的 effect 回写旧配置；
+    // 随后再清理历史存储键并按真实文件清理结果决定是否恢复历史可写状态。
+    s.init_error.replace(None);
+    s.upgrade_notice.set(false);
+    s.prefs.set(fresh.clone());
+    set_diagnostics_verbose(fresh.diagnostics_verbose);
+    crate::settings::set_storage_corrupt_readonly(false);
+    let history_reset_res = s.history.reset_all();
+    s.floating.set(false);
+    s.live_caption.set(String::new());
+    s.translated.set(String::new());
+    s.ctx_debug_open.set(false);
+    crate::subtitle_overlay::hide();
+    crate::recorder_overlay::hide();
+    crate::indicator::finish(None);
+    s.can_save.set(true);
+    let _ = crate::settings::storage_remove_item("formal_pending_plugin_routes_v1");
+    let save_res = save_fresh(&fresh);
+    let models = engine::Models::detect(&fresh);
+    crate::lexicon_panel::invalidate_binding(s, true);
+    s.plugins.rescan();
+    s.plugins.refresh_catalog(s);
+    s.downloads.refresh_extra();
+    s.installed.set(models);
+    let keep_dev = cfg!(debug_assertions);
+    s.developer.set(keep_dev);
+    s.tools.deactivate_dev_mode();
+    s.tools.clear();
+    if keep_dev {
+        s.tools.activate_dev_mode();
+    }
+    s.diag_log.set(Vec::new());
+    s.diag_include_content.set(false);
+    s.content_diag_until.set(None);
+    s.update_gen.with(|g| *g = g.wrapping_add(1));
+    s.update_check.set(UpdateSnapshot::default());
+    s.lexicon.proposal.set(None);
+    s.resetting.set(false);
+    if let Some(v) = s.data_root_rev.try_get() {
+        let _ = s.data_root_rev.try_set(v.wrapping_add(1));
+    }
+    s.resume_mcp(true);
+    s.finish_exit();
+    match (save_res, history_reset_res) {
+        (Err(storage_err), Err(hist_err)) => Err(format!(
+            "重置未完成：重置偏好写入失败（{storage_err}），且历史数据清理失败（{hist_err}）"
+        )),
+        (Err(storage_err), Ok(())) => {
+            Err(format!("磁盘数据已清理，但重置偏好写入失败：{storage_err}"))
+        }
+        (Ok(()), Err(hist_err)) => {
+            Err(format!("本地设置已重置，但历史数据重置失败：{hist_err}"))
+        }
+        (Ok(()), Ok(())) => {
+            s.modal.set(Some(crate::onboarding::DIALOG));
+            s.message.set(
+                if crate::identity::IS_BETA {
+                    "测试版本地数据已重置"
+                } else {
+                    "本地数据已重置"
+                }
+                .into(),
+            );
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -8242,5 +8330,75 @@ mod tests {
             strip_inline_markdown("保留 `a**b**c` 与 **粗体 `code`**"),
             "保留 a**b**c 与 粗体 code"
         );
+    }
+
+    #[test]
+    fn diagnostics_verbose_gates_debug_disk_events_while_keeping_info() {
+        assert_eq!(diag_event_level("task", "start page=听写 activity=Mic"), "debug");
+        assert_eq!(
+            diag_event_level("file_asr", "waveform duration_ms=1000 peaks=10 elapsed_ms=5"),
+            "debug"
+        );
+        assert_eq!(diag_event_level("task", "complete page=听写 chars=12"), "info");
+        assert_eq!(diag_event_level("meeting", "end status=失败 err=无设备"), "info");
+        assert_eq!(
+            diag_event_level("delivery", "clipboard_fallback reason=uia"),
+            "info"
+        );
+
+        assert!(!should_write_disk_diag("debug", false));
+        assert!(should_write_disk_diag("debug", true));
+        assert!(should_write_disk_diag("info", false));
+        assert!(should_write_disk_diag("info", true));
+    }
+
+    #[test]
+    fn factory_reset_aborts_and_keeps_readonly_protection_when_storage_reset_fails() {
+        let _serial = test_data_root_lock();
+        struct CorruptGuard(bool);
+        impl Drop for CorruptGuard {
+            fn drop(&mut self) {
+                crate::settings::set_storage_corrupt_readonly(self.0);
+            }
+        }
+        let prev_corrupt = crate::settings::is_storage_corrupt_readonly();
+        let _corrupt_guard = CorruptGuard(prev_corrupt);
+
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        FINISHED.store(false, std::sync::atomic::Ordering::Release);
+        #[component]
+        fn ResetAbortProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            crate::settings::set_storage_corrupt_readonly(true);
+            s.init_error
+                .replace(Some("本地设置文件已损坏，已进入只读保护".into()));
+            s.can_save.set(false);
+            s.resetting.set(true);
+            let mut save_called = false;
+            let err = apply_factory_reset_after_disk_cleanup(
+                s,
+                crate::application::Preferences::default(),
+                Err("storage.json 被占用".into()),
+                |_| {
+                    save_called = true;
+                    Ok(())
+                },
+            )
+            .expect_err("存储重置失败时必须中止并返回错误");
+            assert!(err.contains("只读保护"));
+            assert!(err.contains("storage.json 被占用"));
+            assert!(!save_called);
+            assert!(!s.resetting.get_untracked());
+            assert!(!s.can_save.get_untracked());
+            assert!(s.init_error.with(|e| e.is_some()));
+            assert!(crate::settings::is_storage_corrupt_readonly());
+            assert!(!s.history.is_writable_untracked());
+            FINISHED.store(true, std::sync::atomic::Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<ResetAbortProbe>(|| ()));
+        core.commit().expect("存储重置失败保护验证");
+        assert!(FINISHED.load(std::sync::atomic::Ordering::Acquire));
     }
 }

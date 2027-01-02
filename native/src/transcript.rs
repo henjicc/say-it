@@ -1130,12 +1130,13 @@ fn export_menu(
                 doc.recording.with_untracked(|r| r.summary.clone()),
             )
         } else {
+            let track = doc.track();
             match application::transcript_text(
                 &title,
-                &doc.track(),
+                &track,
                 &doc.text.get_untracked(),
                 md,
-                timestamp.get_untracked(),
+                timestamp.get_untracked() && !track.is_empty(),
                 include_speaker.get_untracked(),
                 &speaker_names,
             ) {
@@ -1165,7 +1166,9 @@ fn export_menu(
             if !opened.get() || outgoing() {
                 return view().into_element();
             }
-            let has_speakers = !application::speaker_keys(&doc.track()).is_empty();
+            let track = doc.track();
+            let has_track = !track.is_empty();
+            let has_speakers = !application::speaker_keys(&track).is_empty();
             let item = move |name: &'static str, extension: &'static str, md| {
                 action(name, move || export(md))
                     .px(px(8.))
@@ -1184,7 +1187,7 @@ fn export_menu(
                 .child(line("导出格式", 11., t.subtle).ml(px(8.)).my(px(4.)))
                 .child(item("Markdown", ".md", true))
                 .child(item("纯文本", ".txt", false))
-                .when(!summary.get(), |v| {
+                .when(!summary.get() && has_track, |v| {
                     v.child(view().h(px(1.)).my(px(6.)).bg(rgb(t.line)))
                         .child(line("导出选项", 11., t.subtle).ml(px(8.)).my(px(4.)))
                         .child(
@@ -1399,37 +1402,6 @@ fn render_summary_with_timestamps(summary: &str, player: Option<Transport>) -> V
     view().gap(px(6.)).children(lines)
 }
 
-fn merge_same_speaker_cues(cues: Vec<application::Cue>) -> Vec<application::Cue> {
-    let mut merged: Vec<application::Cue> = Vec::with_capacity(cues.len());
-    for cue in cues {
-        let should_merge = merged.last().is_some_and(|prev| {
-            prev.speaker == cue.speaker
-                && cue.start.saturating_sub(prev.end) < 3_000
-                && prev.text.chars().count() + cue.text.chars().count() < 180
-        });
-        if should_merge
-            && let Some(prev) = merged.last_mut()
-        {
-            let needs_space = prev.text.chars().last().is_some_and(|c| {
-                c.is_ascii_alphanumeric()
-                    || matches!(c, ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']')
-            }) && cue
-                .text
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '(' | '[' | '"'));
-            if needs_space {
-                prev.text.push(' ');
-            }
-            prev.text.push_str(&cue.text);
-            prev.end = prev.end.max(cue.end);
-        } else {
-            merged.push(cue);
-        }
-    }
-    merged
-}
-
 pub(crate) fn trigger_summary(s: Studio) {
     let doc = s.transcript;
     let speaker_names = doc.recording.with_untracked(|r| r.speaker_names.clone());
@@ -1560,7 +1532,7 @@ fn dialogue_rows(s: Studio, query: Signal<String>, player: Option<Transport>) ->
     let visible = computed(move || {
         let filter = query.get().trim().to_lowercase();
         let name_map = names.get();
-        let mut cues = merge_same_speaker_cues(rows.get());
+        let mut cues = application::merge_same_speaker_cues(rows.get());
         cues.retain(|cue| {
             let star_ok = !only.get() || stars.with(|set| set.contains(&cue.start));
             if !star_ok {
@@ -1835,11 +1807,15 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
     let player = Transport::new(s, doc);
     let query = signal(String::new());
     let summary = signal(
-        s.busy.get_untracked() == Some((Page::Transcript, Activity::Processing))
+        s.summary_busy.get_untracked()
+            || s.busy.get_untracked() == Some((Page::Transcript, Activity::Processing))
             || doc.recording.with_untracked(|r| !r.summary.is_empty()),
     );
-    let editing =
-        signal(application::edited_track(&doc.track(), &doc.text.get_untracked()).is_err());
+    let plain_only = computed(move || doc.track.with(Vec::is_empty));
+    let editing = signal(
+        doc.track.with_untracked(Vec::is_empty)
+            || application::edited_track(&doc.track(), &doc.text.get_untracked()).is_err(),
+    );
     effect(move || {
         if s.page.get() != Page::Transcript
             || editing.get()
@@ -1882,6 +1858,7 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                 move |i| {
                     if i == 1
                         && editing.get_untracked()
+                        && !plain_only.get_untracked()
                         && let Err(e) =
                             application::edited_track(&doc.track(), &doc.text.get_untracked())
                     {
@@ -1891,6 +1868,8 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                     summary.set(i == 1);
                     if i == 1 {
                         editing.set(false);
+                    } else if plain_only.get_untracked() {
+                        editing.set(true);
                     }
                 },
             )
@@ -1931,7 +1910,7 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                         )
                 }))
                 .child(when(
-                    move || !summary.get() && s.layout.get() == Layout::Pro,
+                    move || !summary.get() && !plain_only.get() && s.layout.get() == Layout::Pro,
                     move || {
                         dynamic(move || {
                             let edit = editing.get();
@@ -1990,12 +1969,13 @@ pub fn dialogue(s: Studio, inline: bool) -> View {
                                     .to_owned();
                                 (title, r.speaker_names.clone())
                             });
+                            let track = doc.track();
                             application::transcript_text(
                                 &title,
-                                &doc.track(),
+                                &track,
                                 &doc.text.get_untracked(),
                                 false,
-                                export_timestamp.get_untracked(),
+                                export_timestamp.get_untracked() && !track.is_empty(),
                                 export_speaker.get_untracked(),
                                 &names,
                             )

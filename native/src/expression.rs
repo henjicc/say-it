@@ -120,7 +120,7 @@ impl Profile {
         prefs: Signal<crate::application::Preferences>,
         message: Signal<String>,
         initial_draft: String,
-        writable: bool,
+        writable: Signal<bool>,
     ) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let profile = Self {
@@ -141,7 +141,9 @@ impl Profile {
                 }
                 match result {
                     Ok(summary) => {
-                        if writable && let Some(dir) = super::history_dir() {
+                        if writable.try_get() == Some(true)
+                            && let Some(dir) = super::history_dir()
+                        {
                             let _ = crate::history_db::save_expression_draft(&dir, &summary);
                         }
                         profile.draft.set(summary);
@@ -285,7 +287,9 @@ pub(super) fn panel(s: Studio) -> View {
             .child(
                 button("确认生效", true, move || {
                     if save_expression(s, draft.clone()) {
-                        if s.history.writable && let Some(dir) = super::history_dir() {
+                        if s.history.is_writable_untracked()
+                            && let Some(dir) = super::history_dir()
+                        {
                             let _ = crate::history_db::save_expression_draft(&dir, "");
                         }
                         profile.draft.set(String::new());

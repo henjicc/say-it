@@ -829,7 +829,7 @@ pub struct History {
     pub(crate) retranscribing: Signal<Option<Uuid>>,
     prefs: Signal<crate::application::Preferences>,
     profile: expression::Profile,
-    writable: bool,
+    writable_state: Signal<bool>,
 }
 
 #[cfg(test)]
@@ -1042,6 +1042,7 @@ impl History {
         let learned = signal(learned);
         let totals = signal(totals);
         let recovery_notice = signal(recovery_notice);
+        let writable_state = signal(writable);
         let history = Self {
             items,
             learned,
@@ -1056,15 +1057,18 @@ impl History {
                 prefs,
                 message,
                 expression_draft,
-                writable,
+                writable_state,
             ),
-            writable,
+            writable_state,
         };
-        if persist && writable {
+        if persist {
             // 每 24 小时自动清理过期历史与过期学习规则（对齐主分支）。
             spawn(async move {
                 loop {
                     timer(std::time::Duration::from_secs(24 * 3600)).await;
+                    if !history.is_writable_untracked() {
+                        continue;
+                    }
                     let Some((ret, lret)) = prefs.try_get().map(|p| {
                         (
                             p.history_prefs.retention_days,
@@ -1080,6 +1084,12 @@ impl History {
         }
         history
     }
+    pub fn is_writable(self) -> bool {
+        self.writable_state.get()
+    }
+    pub fn is_writable_untracked(self) -> bool {
+        self.writable_state.get_untracked()
+    }
     pub(super) fn evidence_untracked(self, retention_days: u32) -> expression::Evidence {
         self.items.with_untracked(|v| {
             self.learned
@@ -1094,7 +1104,7 @@ impl History {
     }
     fn save_learned(&self, rules: &[LearnedRule], write: bool, message: Signal<String>) -> bool {
         if write {
-            if !self.writable {
+            if !self.is_writable_untracked() {
                 message.set("学习记忆不可写，未修改已有规则".into());
                 return false;
             }
@@ -1113,7 +1123,7 @@ impl History {
         if !self.profile.draft.with_untracked(String::is_empty) {
             self.profile.draft.set(String::new());
         }
-        if self.writable && let Some(dir) = history_dir() {
+        if self.is_writable_untracked() && let Some(dir) = history_dir() {
             let _ = crate::history_db::save_expression_draft(&dir, "");
         }
     }
@@ -1127,7 +1137,7 @@ impl History {
         message: Signal<String>,
     ) -> bool {
         if write_disk {
-            if !self.writable {
+            if !self.is_writable_untracked() {
                 message.set("听写历史或学习记忆不可写，未修改已有数据".into());
                 return false;
             }
@@ -1182,7 +1192,7 @@ impl History {
     }
     fn commit(&self, items: Vec<Record>, write: bool, message: Signal<String>) -> bool {
         if write {
-            if !self.writable {
+            if !self.is_writable_untracked() {
                 message.set("听写历史不可写，未修改已有记录".into());
                 return false;
             }
@@ -1211,7 +1221,7 @@ impl History {
             let Some(entry) = upsert_entry else {
                 return false;
             };
-            if !self.writable {
+            if !self.is_writable_untracked() {
                 message.set("听写历史不可写，未修改已有记录".into());
                 return false;
             }
@@ -1226,7 +1236,7 @@ impl History {
             self.commit_items_in_memory(items);
             return true;
         }
-        if !self.writable {
+        if !self.is_writable_untracked() {
             message.set("听写历史不可写，未修改已有记录".into());
             return false;
         }
@@ -1249,7 +1259,7 @@ impl History {
         }
         let mut next = self.totals.get_untracked();
         next.add(text, spoken_ms);
-        if persist && self.writable {
+        if persist && self.is_writable_untracked() {
             if let Some(dir) = history_dir() {
                 let _ = crate::history_db::save_totals(&dir, next);
             }
@@ -1264,10 +1274,18 @@ impl History {
     }
     pub fn upsert_record(
         self,
-        mut entry: Record,
+        entry: Record,
         persist: bool,
         message: Signal<String>,
     ) -> Uuid {
+        self.upsert_record_with_status(entry, persist, message).0
+    }
+    pub(crate) fn upsert_record_with_status(
+        self,
+        mut entry: Record,
+        persist: bool,
+        message: Signal<String>,
+    ) -> (Uuid, bool) {
         let id = entry.id;
         let existing_pos = self
             .items
@@ -1276,49 +1294,56 @@ impl History {
             let days = self
                 .prefs
                 .with_untracked(|p| p.history_prefs.retention_days);
-            return self.insert_with_retention(entry, persist, days, message);
+            return self.insert_with_retention_with_status(entry, persist, days, message);
         };
         entry.transient = !persist;
         let mut items = self.items.get_untracked();
         entry.created_at = items[pos].created_at;
         let entry_for_db = entry.clone();
         items[pos] = entry;
-        if persist && self.writable {
-            if let Some(dir) = history_dir() {
-                if let Err(e) = crate::history_db::upsert_record(&dir, &entry_for_db) {
-                    message.set(format!("历史保存失败：{e}"));
-                    return id;
-                }
+        if persist && self.is_writable_untracked() {
+            let Some(dir) = history_dir() else {
+                message.set("找不到历史数据目录".into());
+                return (id, false);
+            };
+            if let Err(e) = crate::history_db::upsert_record(&dir, &entry_for_db) {
+                message.set(format!("历史保存失败：{e}"));
+                return (id, false);
             }
             self.items.set(items);
-        } else {
-            let _ = self.commit(items, persist, message);
+            return (id, true);
         }
-        id
+        let ok = self.commit(items, persist, message);
+        (id, ok)
     }
     pub fn insert_with_retention(
+        self,
+        entry: Record,
+        persist: bool,
+        retention_days: u32,
+        message: Signal<String>,
+    ) -> Uuid {
+        self.insert_with_retention_with_status(entry, persist, retention_days, message)
+            .0
+    }
+    pub(crate) fn insert_with_retention_with_status(
         self,
         mut entry: Record,
         persist: bool,
         retention_days: u32,
         message: Signal<String>,
-    ) -> Uuid {
+    ) -> (Uuid, bool) {
         let id = entry.id;
         entry.transient = !persist;
         let mut items = self.items.get_untracked();
         let entry_for_db = entry.clone();
         items.insert(0, entry);
-        if persist {
-            let _ = self.commit_with_expired_cleanup(
-                items,
-                retention_days,
-                Some(&entry_for_db),
-                message,
-            );
+        let ok = if persist {
+            self.commit_with_expired_cleanup(items, retention_days, Some(&entry_for_db), message)
         } else {
-            let _ = self.commit(items, false, message);
-        }
-        id
+            self.commit(items, false, message)
+        };
+        (id, ok)
     }
     pub fn prune_expired(self, retention_days: u32, message: Signal<String>) {
         let items = self.items.get_untracked();
@@ -1731,7 +1756,7 @@ impl History {
         }
     }
     pub fn clear_usage_stats(self, message: Signal<String>) -> bool {
-        if !self.writable {
+        if !self.is_writable_untracked() {
             message.set("使用统计不可写，未清空统计".into());
             return false;
         }
@@ -1778,7 +1803,8 @@ impl History {
                 }
             }
         }
-        let write_disk = write || !self.learned.with_untracked(Vec::is_empty) || self.writable;
+        let write_disk =
+            write || !self.learned.with_untracked(Vec::is_empty) || self.is_writable_untracked();
         if !self.commit_atomic(items, Some(Vec::new()), None, &upserts, write_disk, message) {
             return false;
         }
@@ -1790,7 +1816,7 @@ impl History {
         if let Some(entry) = items.iter_mut().find(|e| e.id == id) {
             f(entry);
             let save = !entry.transient;
-            if save && self.writable {
+            if save && self.is_writable_untracked() {
                 if let Some(dir) = history_dir() {
                     if let Err(e) = crate::history_db::upsert_record(&dir, entry) {
                         message.set(format!("历史保存失败：{e}"));
@@ -1850,9 +1876,9 @@ impl History {
 
     pub fn clear_all_history(self, message: Signal<String>) -> bool {
         let items = self.items.get_untracked();
-        let write = items.iter().any(|e| !e.transient) || self.writable;
+        let write = items.iter().any(|e| !e.transient) || self.is_writable_untracked();
         if write {
-            if !self.writable {
+            if !self.is_writable_untracked() {
                 message.set("听写历史或学习记忆不可写，未修改已有数据".into());
                 return false;
             }
@@ -1874,22 +1900,47 @@ impl History {
         crate::delivery::cancel_draft_observer_for(None);
         true
     }
-    pub fn reset_all(self) {
+    pub fn reset_all(self) -> Result<(), String> {
         stop_history_playback();
         let _ = self.playing_audio.try_set(None);
+        let dir = history_dir().ok_or_else(|| "找不到历史数据目录".to_owned())?;
+        reset_history_files(&dir)?;
         let _ = crate::settings::storage_remove_item(KEY);
         let _ = crate::settings::storage_remove_item(USAGE_KEY);
         let _ = crate::settings::storage_remove_item(LEARNING_KEY);
-        if let Some(dir) = history_dir() {
-            crate::history_db::reset_files(&dir);
-        }
         clear_all_history_wavs();
         crate::delivery::cancel_draft_observer_for(None);
+        self.writable_state.set(true);
         self.recovery_notice.set(None);
         self.profile.draft.set(String::new());
         self.learned.set(Vec::new());
         self.totals.set(UsageTotals::default());
         self.items.set(Vec::new());
+        Ok(())
+    }
+}
+
+/// 删除历史 SQLite 及恢复提示文件：文件本就不存在算成功，任一文件删除失败返回真实错误，避免旧库残留却误标可写。
+fn reset_history_files(dir: &std::path::Path) -> Result<(), String> {
+    crate::history_db::wal_checkpoint_truncate(dir);
+    let mut errors = Vec::new();
+    for name in [
+        crate::history_db::HISTORY_DB_FILE,
+        crate::history_db::HISTORY_DB_WAL_FILE,
+        crate::history_db::HISTORY_DB_SHM_FILE,
+        crate::history_db::RECOVERY_NOTICE_FILE,
+    ] {
+        let path = dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("清理历史库文件失败（{}）", errors.join("；")))
     }
 }
 
@@ -2237,7 +2288,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
     );
     let excluded_dirty = std::rc::Rc::new(std::cell::Cell::new(false));
     let cloud_confirm = signal(false);
-    let writable = s.history.writable || s.preview;
+    let writable = move || s.history.is_writable() || s.preview;
     let enabled = move || s.prefs.with(|p| p.history && p.save_history);
     let commit_excluded = {
         let excluded_dirty = excluded_dirty.clone();
@@ -2289,7 +2340,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                         });
                     },
                 )
-                .disabled(move || !writable),
+                .disabled(move || !writable()),
             )
             .tooltip(tip("关闭后新任务不再写入，已有记录不会自动删除。")),
         )
@@ -2304,7 +2355,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                             .update(|p| p.history_prefs.save_audio = !p.history_prefs.save_audio)
                     },
                 )
-                .disabled(move || !writable || !enabled()),
+                .disabled(move || !writable() || !enabled()),
             )
             .tooltip(tip("开启后同时保存单次语音输入的 WAV 录音文件（实时模式最长 5 分钟），可在历史页直接回放以诊断收音；删除记录或到期时自动清理。")),
         )
@@ -2320,7 +2371,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                         })
                     },
                 )
-                .disabled(move || !writable || !enabled()),
+                .disabled(move || !writable() || !enabled()),
             )
             .tooltip(tip("同时保存每次智能处理发给模型的完整内容（含屏幕识别出的文字）和模型原始输出，用于以后训练本地模型。屏幕文字较多时，每条记录会明显变大。")),
         )
@@ -2394,7 +2445,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                         cloud_confirm.set(false);
                     },
                 )
-                .disabled(move || !writable || !enabled()),
+                .disabled(move || !writable() || !enabled()),
             )
             .tooltip(tip("仅限本次语音输入对应输入框，最长观察 120 秒；不会常驻采集键盘或其他文本。")),
         )
@@ -2414,7 +2465,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                     },
                 )
                 .disabled(move || {
-                    !writable || !enabled() || !s.prefs.with(|p| p.history_prefs.observe_edits)
+                    !writable() || !enabled() || !s.prefs.with(|p| p.history_prefs.observe_edits)
                 }),
             )
             .tooltip(tip("同一处纠正重复两次或经你确认后，才会用于以后的自动纠错。")),
@@ -2435,7 +2486,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
                     },
                 )
                 .disabled(move || {
-                    !writable
+                    !writable()
                         || !enabled()
                         || !s.prefs.with(|p| p.history_prefs.correction_learning)
                 }),
@@ -3799,5 +3850,93 @@ mod tests {
         assert_eq!(rec.original, "请发给侧试组");
         assert_eq!(rec.learning, Learning::Active);
         assert_eq!(rec.pairs, vec![("侧".into(), "测".into())]);
+    }
+
+    #[test]
+    fn history_reset_restores_writable_and_unwritable_upsert_reports_failure() {
+        let _serial = crate::settings_ext::test_data_root_lock();
+        struct RootRestore(Option<std::path::PathBuf>, std::path::PathBuf);
+        impl Drop for RootRestore {
+            fn drop(&mut self) {
+                let _ = crate::settings_ext::swap_active_root_for_test(self.0.take());
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let temp_root =
+            std::env::temp_dir().join(format!("sayit-hist-reset-{}", Uuid::new_v4()));
+        let outside_dir =
+            std::env::temp_dir().join(format!("sayit-hist-outside-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_sentinel = outside_dir.join(crate::history_db::HISTORY_DB_FILE);
+        std::fs::write(&outside_sentinel, b"outside-untouched").unwrap();
+        let prev_root = crate::settings_ext::swap_active_root_for_test(Some(temp_root.clone()));
+        let _guard = RootRestore(prev_root, temp_root.clone());
+
+        assert_eq!(history_dir().as_deref(), Some(temp_root.as_path()));
+
+        static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        FINISHED.store(false, std::sync::atomic::Ordering::Release);
+        thread_local! {
+            static RESET_PATHS: std::cell::RefCell<(std::path::PathBuf, std::path::PathBuf)> =
+                const { std::cell::RefCell::new((std::path::PathBuf::new(), std::path::PathBuf::new())) };
+        }
+        RESET_PATHS.with(|cell| *cell.borrow_mut() = (temp_root.clone(), outside_sentinel.clone()));
+        #[component]
+        fn HistoryResetProbe() -> impl IntoElement {
+            let (temp_root, outside_sentinel) = RESET_PATHS.with(|cell| cell.borrow().clone());
+            let prefs = signal(crate::application::Preferences::default());
+            let message = signal(String::new());
+            let history = History::new(false, prefs, message);
+            history
+                .recovery_notice
+                .set(Some("历史库已损坏，进入只读保护".into()));
+            assert!(!history.is_writable_untracked());
+
+            // 处于只读保护态时写入应明确返回 false，以便调用方保留临时恢复录音。
+            let rec = Record::new("语音输入", "已完成", "测试文本".into());
+            let (_, saved_ok) = history.insert_with_retention_with_status(rec, true, 30, message);
+            assert!(!saved_ok);
+
+            // 放一份编造的录音与无法删除的库占位目录：reset_all 必须返回失败、保持只读且不清恢复提示与录音。
+            let audio_dir = temp_root.join("history-audio");
+            std::fs::create_dir_all(&audio_dir).unwrap();
+            let wav_name =
+                save_history_wav_in_dir(&audio_dir, Uuid::new_v4(), &[120i16; 160]).unwrap();
+            let wav_path = audio_dir.join(&wav_name);
+            let db_blocker = temp_root.join(crate::history_db::HISTORY_DB_FILE);
+            std::fs::create_dir(&db_blocker).unwrap();
+
+            assert!(history.reset_all().is_err());
+            assert!(!history.is_writable_untracked());
+            assert!(history.recovery_notice.get_untracked().is_some());
+            assert!(wav_path.is_file());
+
+            // 移除占位目录，放回编造的历史库与恢复提示文件（-shm 刻意不创建以验证 NotFound 算成功）。
+            std::fs::remove_dir(&db_blocker).unwrap();
+            let fake_db = temp_root.join(crate::history_db::HISTORY_DB_FILE);
+            let fake_wal = temp_root.join(crate::history_db::HISTORY_DB_WAL_FILE);
+            let fake_notice = temp_root.join(crate::history_db::RECOVERY_NOTICE_FILE);
+            std::fs::write(&fake_db, b"fake-sqlite").unwrap();
+            std::fs::write(&fake_wal, b"fake-wal").unwrap();
+            std::fs::write(&fake_notice, b"{}").unwrap();
+
+            assert!(history.reset_all().is_ok());
+            assert!(history.is_writable_untracked());
+            assert!(history.recovery_notice.get_untracked().is_none());
+            assert!(!fake_db.exists());
+            assert!(!fake_wal.exists());
+            assert!(!fake_notice.exists());
+            assert!(!wav_path.exists());
+            assert!(outside_sentinel.is_file());
+
+            FINISHED.store(true, std::sync::atomic::Ordering::Release);
+            view()
+        }
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(1060.), px(720.)));
+        core.mount_root(&nsh_core::element::Root::new::<HistoryResetProbe>(|| ()));
+        core.commit().expect("历史重置可写性验证");
+        assert!(FINISHED.load(std::sync::atomic::Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 }

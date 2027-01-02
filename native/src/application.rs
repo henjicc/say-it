@@ -2224,6 +2224,37 @@ pub fn speaker_label(
         .unwrap_or_else(|| format!("说话人 {key}"))
 }
 
+pub fn merge_same_speaker_cues(cues: Vec<Cue>) -> Vec<Cue> {
+    let mut merged: Vec<Cue> = Vec::with_capacity(cues.len());
+    for cue in cues {
+        let should_merge = merged.last().is_some_and(|prev| {
+            prev.speaker == cue.speaker
+                && cue.start.saturating_sub(prev.end) < 3_000
+                && prev.text.chars().count() + cue.text.chars().count() < 180
+        });
+        if should_merge
+            && let Some(prev) = merged.last_mut()
+        {
+            let needs_space = prev.text.chars().last().is_some_and(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']')
+            }) && cue
+                .text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '(' | '[' | '"'));
+            if needs_space {
+                prev.text.push(' ');
+            }
+            prev.text.push_str(&cue.text);
+            prev.end = prev.end.max(cue.end);
+        } else {
+            merged.push(cue);
+        }
+    }
+    merged
+}
+
 pub fn transcript_plain_with_speakers(
     cues: &[Cue],
     edited: &str,
@@ -2235,7 +2266,7 @@ pub fn transcript_plain_with_speakers(
     let Ok(track) = edited_track(cues, edited) else {
         return edited.to_owned();
     };
-    track
+    merge_same_speaker_cues(track)
         .iter()
         .map(|cue| {
             let body = cue.text.replace('\u{2028}', "\n");
@@ -2769,11 +2800,13 @@ pub fn transcript_text(
     };
     let has_speakers = include_speakers && !speaker_keys(cues).is_empty();
     if timestamps || has_speakers {
-        let track = edited_track(cues, edited).map_err(|_| match (timestamps, has_speakers) {
-            (true, true) => "请保留每个识别片段一行，或取消包含时间戳与说话人",
-            (true, false) => "请保留每个识别片段一行，或取消包含时间戳",
-            _ => "请保留每个识别片段一行，或取消包含说话人",
-        })?;
+        let track = merge_same_speaker_cues(edited_track(cues, edited).map_err(|_| {
+            match (timestamps, has_speakers) {
+                (true, true) => "请保留每个识别片段一行，或取消包含时间戳与说话人",
+                (true, false) => "请保留每个识别片段一行，或取消包含时间戳",
+                _ => "请保留每个识别片段一行，或取消包含说话人",
+            }
+        })?);
         for (i, cue) in track.iter().enumerate() {
             if i > 0 {
                 out.push_str("\n\n")
@@ -2794,6 +2827,17 @@ pub fn transcript_text(
                 (_, None, None) => out.push_str(&body),
             }
         }
+    } else if !cues.is_empty()
+        && let Ok(track) = edited_track(cues, edited)
+    {
+        let merged = merge_same_speaker_cues(track);
+        out.push_str(
+            &merged
+                .iter()
+                .map(|cue| cue.text.replace('\u{2028}', "\n"))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
     } else {
         out.push_str(
             &edited
@@ -2992,19 +3036,37 @@ pub enum Export {
 }
 
 pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String, String> {
+    export_text_with_speakers(cues, edited, format, &std::collections::BTreeMap::new())
+}
+
+pub fn export_text_with_speakers(
+    cues: &[Cue],
+    edited: &str,
+    format: Export,
+    speaker_names: &std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
     if format == Export::Text {
         return Ok(edited.replace('\u{2028}', "\n"));
     }
     let track = edited_track(cues, edited)?;
+    let speaker_prefix = |cue: &Cue| {
+        cue.speaker
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|key| format!("{}：", speaker_label(key, speaker_names)))
+            .unwrap_or_default()
+    };
     if format == Export::Lrc {
         return Ok(track
             .iter()
             .map(|cue| {
                 format!(
-                    "[{:02}:{:02}.{:02}]{}",
+                    "[{:02}:{:02}.{:02}]{}{}",
                     cue.start / 60000,
                     cue.start / 1000 % 60,
                     cue.start / 10 % 100,
+                    speaker_prefix(cue),
                     cue.text.replace('\u{2028}', " ")
                 )
             })
@@ -3027,10 +3089,11 @@ pub fn export_text(cues: &[Cue], edited: &str, format: Export) -> Result<String,
     }
     out.extend(track.iter().enumerate().map(|(i, cue)| {
         format!(
-            "{}\r\n{} --> {}\r\n{}\r\n\r\n",
+            "{}\r\n{} --> {}\r\n{}{}\r\n\r\n",
             i + 1,
             stamp(cue.start),
             stamp(cue.end),
+            speaker_prefix(cue),
             cue.text.replace('\u{2028}', "\r\n")
         )
     }));
@@ -3489,14 +3552,17 @@ mod tests {
         let track = [cue(100, 900, "例句")];
         let words = [vec![cue(100, 260, "例"), cue(500, 900, "句")]];
         assert_eq!(
-            subtitle_lines::annotated(&track, &words, "例句", &[], 0, 0).unwrap(),
+            subtitle_lines::annotated_optional(&track, &words, "例句", &[], 0, 0).unwrap(),
             "例 [停顿] 句"
         );
         assert_eq!(
-            subtitle_lines::annotated(&track, &words, "改稿", &[], 0, 0).unwrap(),
+            subtitle_lines::annotated_optional(&track, &words, "改稿", &[], 0, 0).unwrap(),
             "改稿"
         );
-        assert!(subtitle_lines::annotated(&track, &[], "例句", &[], 0, 0).is_err());
+        assert_eq!(
+            subtitle_lines::annotated_optional(&track, &[], "例句", &[], 0, 0).unwrap(),
+            "例句"
+        );
     }
     #[test]
     fn masking_precedes_line_breaks_and_drops_unfiltered_word_times() {
@@ -3843,5 +3909,88 @@ mod tests {
         )
         .unwrap();
         assert!(engine_fallback.word_timing());
+    }
+
+    #[test]
+    fn export_text_with_speakers_prefixes_srt_vtt_and_lrc_only_when_speaker_present() {
+        let cues = vec![
+            Cue {
+                start: 1000,
+                end: 3000,
+                text: "大家好".into(),
+                speaker: Some("1".into()),
+            },
+            Cue {
+                start: 3500,
+                end: 5000,
+                text: "欢迎参加".into(),
+                speaker: Some("2".into()),
+            },
+            Cue {
+                start: 5500,
+                end: 7000,
+                text: "无说话人句".into(),
+                speaker: None,
+            },
+        ];
+        let edited = "大家好\n欢迎参加\n无说话人句";
+        let mut names = std::collections::BTreeMap::new();
+        names.insert("1".into(), "张总".into());
+
+        let srt = export_text_with_speakers(&cues, edited, Export::Srt, &names).unwrap();
+        assert!(srt.contains("00:00:01,000 --> 00:00:03,000\r\n张总：大家好"));
+        assert!(srt.contains("00:00:03,500 --> 00:00:05,000\r\n说话人 2：欢迎参加"));
+        assert!(srt.contains("00:00:05,500 --> 00:00:07,000\r\n无说话人句\r\n"));
+
+        let vtt = export_text_with_speakers(&cues, edited, Export::Vtt, &names).unwrap();
+        assert!(vtt.starts_with("WEBVTT\r\n\r\n"));
+        assert!(vtt.contains("00:00:01.000 --> 00:00:03.000\r\n张总：大家好"));
+        assert!(vtt.contains("00:00:05.500 --> 00:00:07.000\r\n无说话人句\r\n"));
+
+        let lrc = export_text_with_speakers(&cues, edited, Export::Lrc, &names).unwrap();
+        assert_eq!(
+            lrc,
+            "[00:01.00]张总：大家好\n[00:03.50]说话人 2：欢迎参加\n[00:05.50]无说话人句"
+        );
+    }
+
+    #[test]
+    fn transcript_text_and_plain_merge_adjacent_same_speaker_cues() {
+        let cues = vec![
+            Cue {
+                start: 1000,
+                end: 2000,
+                text: "第一句".into(),
+                speaker: Some("1".into()),
+            },
+            Cue {
+                start: 2800,
+                end: 4000,
+                text: "紧接第二句".into(),
+                speaker: Some("1".into()),
+            },
+            Cue {
+                start: 4500,
+                end: 6000,
+                text: "换人发言".into(),
+                speaker: Some("2".into()),
+            },
+        ];
+        let edited = "第一句\n紧接第二句\n换人发言";
+        let mut names = std::collections::BTreeMap::new();
+        names.insert("1".into(), "李工".into());
+
+        let md = transcript_text("评审", &cues, edited, true, true, true, &names).unwrap();
+        assert_eq!(
+            md,
+            "# 评审\n\n**李工** `00:01`\n第一句紧接第二句\n\n**说话人 2** `00:04`\n换人发言\n"
+        );
+        let txt_plain =
+            transcript_text("评审", &cues, edited, false, false, false, &names).unwrap();
+        assert_eq!(txt_plain, "第一句紧接第二句\n\n换人发言\n");
+        assert_eq!(
+            transcript_plain_with_speakers(&cues, edited, &names),
+            "李工：第一句紧接第二句\n\n说话人 2：换人发言"
+        );
     }
 }

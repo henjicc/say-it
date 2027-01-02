@@ -1461,8 +1461,10 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
     let t = theme();
     let path = s.media(page);
     let hover = signal(false);
+    let locked = move || s.page_locked(page);
+    let locked_untracked = move || s.page_locked_untracked(page);
     let pick = move || {
-        if page == Page::Models && s.busy.get_untracked().is_some() {
+        if locked_untracked() {
             return;
         }
         if edit {
@@ -1473,7 +1475,7 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
     };
     view()
         .on_file_drag_enter(move |e: &FileDragEvent| {
-            if crate::workspace::has_sayit_uri(&e.uris) {
+            if locked_untracked() || crate::workspace::has_sayit_uri(&e.uris) {
                 return;
             }
             hover.set(true);
@@ -1486,7 +1488,10 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                 crate::workspace::enqueue_sayit_drop(s, sayit_paths);
                 return;
             }
-            if page == Page::Models && s.busy.get_untracked().is_some() {
+            if locked_untracked() {
+                if page != Page::Models {
+                    s.message.set("请先结束当前任务".into());
+                }
                 return;
             }
             if let Some(file) = e
@@ -1513,6 +1518,7 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                         .to_ascii_uppercase();
                     let count = s.imported.track().len();
                     return action("导入字幕文件", pick)
+                        .disabled(locked)
                         .px(px(14.))
                         .h(px(64.))
                         .gap(px(10.))
@@ -1606,7 +1612,7 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                             )
                             .when(!meta.is_empty(), |v| v.child(line(meta, 11.5, t.subtle))),
                     )
-                    .child(secondary("更换", pick).disabled(move || s.busy.get().is_some()));
+                    .child(secondary("更换", pick).disabled(locked));
             }
             let title = if edit {
                 "导入已有字幕文件"
@@ -1618,6 +1624,7 @@ pub fn dropzone(s: Studio, page: Page, edit: bool) -> View {
                 "选择或拖入音视频文件"
             };
             action(title, pick)
+                .disabled(locked)
                 .h(px(if s.layout.get_untracked() == Layout::Pro {
                     176.
                 } else {
@@ -2028,6 +2035,7 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                         move || {
                             s.media(page).with(Option::is_some)
                                 || s.busy.get().is_some_and(|v| v.0 == page)
+                                || s.file_busy.get() == Some(page)
                         },
                         move || view().mt(px(10.)).items_end().child(primary(s, page, 0)),
                     ))
@@ -2061,7 +2069,8 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
         (Page::Captions, 7) => crate::script::form(s, !pro),
         (Page::Captions, _) => {
             let doc = s.imported;
-            let disabled = move || s.busy.get().is_some() || doc.text.with(String::is_empty);
+            let locked = move || s.page_locked(Page::Captions);
+            let disabled = move || locked() || doc.text.with(String::is_empty);
             body.child(dropzone(s, page, true))
                 .child(group("配对与批量调整"))
                 .child(row(
@@ -2090,11 +2099,11 @@ pub fn controls(s: Studio, page: Page, tab: usize, pro: bool) -> View {
                                             r.duration = 0;
                                         })
                                     })
-                                    .disabled(move || s.busy.get().is_some()),
+                                    .disabled(locked),
                                 )
                         } else {
                             button("选择文件", false, move || s.link_media())
-                                .disabled(move || s.busy.get().is_some())
+                                .disabled(locked)
                         }
                     }),
                 ))
@@ -2810,7 +2819,7 @@ pub fn primary(s: Studio, page: Page, tab: usize) -> AnyElement {
             page,
             tab == 7 || tab == 0 && matches!(page, Page::Captions | Page::Transcript),
         );
-        if page != Page::Assistant && !editing && s.prefs.with(|p| p.online_asr(usage).is_err()) {
+        if primary_requires_asr(page, tab) && s.prefs.with(|p| p.online_asr(usage).is_err()) {
             return primary_face(action("配置识别模型", move || {
                 if s.try_go(Page::Models) {
                     s.tab.set(0)
@@ -3916,9 +3925,26 @@ fn color_picker(s: Studio, name: &'static str, key: ColorSetting, small: bool) -
         }))
 }
 
+fn primary_requires_asr(page: Page, tab: usize) -> bool {
+    let editing = page == Page::Captions && tab == 2;
+    let meeting = page == Page::Transcript && tab == 1;
+    page != Page::Assistant && !editing && !meeting
+}
+
 #[cfg(test)]
 mod tests {
-    use super::slider_accessibility_value;
+    use super::{primary_requires_asr, slider_accessibility_value};
+    use crate::application::Page;
+
+    #[test]
+    fn meeting_recording_primary_button_never_requires_asr_model() {
+        assert!(!primary_requires_asr(Page::Transcript, 1));
+        assert!(primary_requires_asr(Page::Transcript, 0));
+        assert!(primary_requires_asr(Page::Captions, 0));
+        assert!(!primary_requires_asr(Page::Captions, 2));
+        assert!(!primary_requires_asr(Page::Assistant, 0));
+        assert!(primary_requires_asr(Page::Dictation, 0));
+    }
 
     #[test]
     fn slider_accessibility_value_scales_units_and_clamps_range() {

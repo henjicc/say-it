@@ -707,7 +707,7 @@ pub fn optimize(s:Studio, doc:crate::state::Document)->View{
     let t=theme();
     let shown=signal(s.preview && std::env::args().nth(11).as_deref()==Some("presets"));
     let close=move||shown.set(false);
-    let disabled=move||s.busy.get().is_some() || doc.track.with(Vec::is_empty);
+    let disabled=move||s.page_locked(Page::Captions) || doc.track.with(Vec::is_empty);
     let main=move||{
         if disabled() { return }
         if s.prefs.with_untracked(|p|!p.substitutions.trim().is_empty() || p.rule_table.iter().any(|r|r.enabled)){

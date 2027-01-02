@@ -1036,7 +1036,8 @@ fn studio_window(s: Studio) {
         })
         .on_close_press(move |_| {
             // 关闭主窗口仅收起到托盘，绝不中断正在进行的实时字幕、会议录音或语音听写，
-            // 同时复位快捷键录制态避免钩子继续吞键。
+            // 同时复位快捷键录制态与仅预览态的桌面字幕条。
+            s.stop_caption_preview_if_idle();
             #[cfg(windows)]
             crate::win_hotkey::set_capturing(false);
             #[cfg(target_os = "macos")]
@@ -1057,11 +1058,13 @@ fn studio_window(s: Studio) {
                 s.foreground
                     .set(visible && state.as_ref().is_some_and(|w| w.focused));
                 if was_visible.swap(visible, std::sync::atomic::Ordering::AcqRel) && !visible {
+                    s.stop_caption_preview_if_idle();
                     idle_reclaim(s);
                 }
             });
             cleanup(move || {
                 s.foreground.try_set(false);
+                s.stop_caption_preview_if_idle();
                 if was_visible_cleanup.swap(false, std::sync::atomic::Ordering::AcqRel) {
                     idle_reclaim(s);
                 }
@@ -1735,7 +1738,10 @@ fn desktop_app() -> AnyElement {
         crate::engine::cloud::acp_shutdown_daemon();
         crate::engine::release_local_llm(None);
         #[cfg(windows)]
-        crate::context::probe::shutdown();
+        {
+            crate::context::probe::shutdown();
+            crate::texture::shutdown();
+        }
         indicator::finish(None);
         orb::shutdown();
         subtitle_overlay::hide();
