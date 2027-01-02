@@ -652,6 +652,10 @@ pub(crate) struct ExtraDictationShortcut {
     pub(crate) caps_lock: bool,
     #[serde(default)]
     pub(crate) trigger_mode: ShortcutTriggerMode,
+    #[serde(default)]
+    pub(crate) short_press_passthrough: bool,
+    #[serde(default = "default_short_press_ms")]
+    pub(crate) short_press_ms: u32,
 }
 
 impl ExtraDictationShortcut {
@@ -686,10 +690,19 @@ pub(crate) struct DictationSettings {
     pub(crate) inject_method: String,
     #[serde(default)]
     pub(crate) press_hold_mode: bool,
+    /// 长按模式下短按鼠标侧键 X1/X2：取消本次听写并补发该侧键原本的鼠标功能。
+    #[serde(default)]
+    pub(crate) short_press_passthrough: bool,
+    #[serde(default = "default_short_press_ms")]
+    pub(crate) short_press_ms: u32,
     #[serde(default)]
     pub(crate) extra_shortcuts: Vec<ExtraDictationShortcut>,
     #[serde(default)]
     pub(crate) profiles: Vec<DictationProfile>,
+}
+
+fn default_short_press_ms() -> u32 {
+    500
 }
 
 impl Default for DictationSettings {
@@ -703,6 +716,8 @@ impl Default for DictationSettings {
             caps_lock: false,
             inject_method: default_inject_method(),
             press_hold_mode: false,
+            short_press_passthrough: false,
+            short_press_ms: default_short_press_ms(),
             extra_shortcuts: Vec::new(),
             profiles: Vec::new(),
         }
@@ -745,8 +760,21 @@ pub(crate) fn hotkey_mods(
     mods
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn short_press_ms(enabled: bool, ms: u32) -> u32 {
+    if enabled {
+        ms.clamp(200, 1200)
+    } else {
+        0
+    }
+}
+
 /// 应用语音输入热键；key_code 为空表示未设置，直接清除即可。
 pub(crate) fn apply_dictation_hotkey(settings: &DictationSettings) -> Result<(), String> {
+    hotkey::set_hotkeys(&dictation_bindings(settings)?)
+}
+
+fn dictation_bindings(settings: &DictationSettings) -> Result<Vec<hotkey::HotkeyBinding>, String> {
     let mut bindings = Vec::with_capacity(
         1 + MAX_DICTATION_EXTRA_SHORTCUTS + MAX_DICTATION_SHORTCUT_PROFILES,
     );
@@ -758,6 +786,11 @@ pub(crate) fn apply_dictation_hotkey(settings: &DictationSettings) -> Result<(),
             mods: dictation_mods(settings),
             profile_id: None,
             press_hold_mode: settings.press_hold_mode,
+            #[cfg(any(windows, target_os = "macos"))]
+            short_press_ms: short_press_ms(
+                settings.press_hold_mode && settings.short_press_passthrough,
+                settings.short_press_ms,
+            ),
         });
     }
     for extra in settings
@@ -772,6 +805,11 @@ pub(crate) fn apply_dictation_hotkey(settings: &DictationSettings) -> Result<(),
             mods: extra.mods(),
             profile_id: None,
             press_hold_mode: extra.press_hold_mode(),
+            #[cfg(any(windows, target_os = "macos"))]
+            short_press_ms: short_press_ms(
+                extra.press_hold_mode() && extra.short_press_passthrough,
+                extra.short_press_ms,
+            ),
         });
     }
     for profile in settings
@@ -786,9 +824,11 @@ pub(crate) fn apply_dictation_hotkey(settings: &DictationSettings) -> Result<(),
             mods: profile.mods(),
             profile_id: Some(profile.id.clone()),
             press_hold_mode: profile.press_hold_mode(),
+            #[cfg(any(windows, target_os = "macos"))]
+            short_press_ms: 0,
         });
     }
-    hotkey::set_hotkeys(&bindings)
+    Ok(bindings)
 }
 
 #[cfg(test)]
@@ -815,6 +855,53 @@ mod dictation_settings_tests {
         .unwrap();
         assert_eq!(settings.key_code, "CapsLock");
         assert!(settings.profiles.is_empty());
+        assert!(!settings.short_press_passthrough);
+        assert_eq!(settings.short_press_ms, 500);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn side_button_settings_are_independent_after_reload() {
+        let mut settings: DictationSettings = serde_json::from_value(json!({
+            "key_code": "MouseX1", "press_hold_mode": true, "short_press_passthrough": true,
+            "extra_shortcuts": [{"id":"x2", "keyCode":"MouseX2", "triggerMode":"pressHold"}]
+        })).unwrap();
+        let thresholds = |settings: &DictationSettings| {
+            dictation_bindings(settings).unwrap().into_iter()
+                .map(|binding| binding.short_press_ms).collect::<Vec<_>>()
+        };
+        assert_eq!(thresholds(&settings), [500, 0]);
+        assert_eq!(settings.extra_shortcuts[0].short_press_ms, 500);
+        settings.extra_shortcuts[0].short_press_passthrough = true;
+        settings.extra_shortcuts[0].short_press_ms = 800;
+        let saved = serde_json::to_value(settings).unwrap();
+        assert_eq!(saved["extra_shortcuts"][0]["shortPressMs"], 800);
+        let mut restored: DictationSettings = serde_json::from_value(saved).unwrap();
+        assert_eq!(thresholds(&restored), [500, 800]);
+        restored.short_press_passthrough = false;
+        assert_eq!(thresholds(&restored), [0, 800]);
+        restored.extra_shortcuts[0].trigger_mode = ShortcutTriggerMode::Toggle;
+        assert_eq!(thresholds(&restored), [0, 0]);
+        restored.extra_shortcuts[0].trigger_mode = ShortcutTriggerMode::PressHold;
+        restored.key_code.clear();
+        assert_eq!(thresholds(&restored), [800]);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn short_press_threshold_round_trips_and_is_bounded() {
+        let mut settings = DictationSettings::default();
+        settings.press_hold_mode = true;
+        assert_eq!(dictation_bindings(&settings).unwrap()[0].short_press_ms, 0);
+        settings.short_press_passthrough = true;
+        settings.short_press_ms = 650;
+        let mut restored: DictationSettings =
+            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert_eq!(dictation_bindings(&restored).unwrap()[0].short_press_ms, 650);
+        restored.short_press_ms = 0;
+        assert_eq!(dictation_bindings(&restored).unwrap()[0].short_press_ms, 200);
+        restored.short_press_ms = u32::MAX;
+        assert_eq!(dictation_bindings(&restored).unwrap()[0].short_press_ms, 1200);
     }
 
     #[test]

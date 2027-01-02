@@ -59,6 +59,8 @@ export interface DictationProfile extends ShortcutCombo {
 }
 
 export interface ExtraDictationShortcut extends ShortcutCombo {
+  shortPressPassthrough: boolean;
+  shortPressMs: number;
   id: string;
   triggerMode: ShortcutTriggerMode;
 }
@@ -79,6 +81,9 @@ let mainShortcut: ShortcutCombo = {
 };
 let dictInjectMethod: "paste" | "type" = "paste";
 let dictPressHoldMode = false;
+export const SHORT_PRESS_MS = { min: 200, max: 1200, step: 50, defaultValue: 500 };
+let dictShortPressMs = SHORT_PRESS_MS.defaultValue;
+let dictShortPressPassthrough = false;
 let dictExtraShortcuts: ExtraDictationShortcut[] = [];
 let dictProfiles: DictationProfile[] = [];
 let settingsMutationRevision = 0;
@@ -87,6 +92,8 @@ interface DictationSettingsSnapshot {
   mainShortcut: ShortcutCombo;
   injectMethod: "paste" | "type";
   pressHoldMode: boolean;
+  shortPressPassthrough: boolean;
+  shortPressMs: number;
   extraShortcuts: ExtraDictationShortcut[];
   profiles: DictationProfile[];
 }
@@ -215,6 +222,8 @@ function publishSettingsState() {
     profiles: dictProfiles.map(cloneProfile),
     injectMethod: dictInjectMethod,
     pressHoldMode: dictPressHoldMode,
+    shortPressPassthrough: dictShortPressPassthrough,
+    shortPressMs: dictShortPressMs,
   });
 }
 
@@ -223,6 +232,8 @@ function settingsSnapshot(): DictationSettingsSnapshot {
     mainShortcut: { ...mainShortcut },
     injectMethod: dictInjectMethod,
     pressHoldMode: dictPressHoldMode,
+    shortPressPassthrough: dictShortPressPassthrough,
+    shortPressMs: dictShortPressMs,
     extraShortcuts: dictExtraShortcuts.map(cloneExtraShortcut),
     profiles: dictProfiles.map(cloneProfile),
   };
@@ -232,6 +243,8 @@ function applySettingsSnapshot(snapshot: DictationSettingsSnapshot) {
   mainShortcut = { ...snapshot.mainShortcut };
   dictInjectMethod = snapshot.injectMethod;
   dictPressHoldMode = snapshot.pressHoldMode;
+  dictShortPressPassthrough = snapshot.shortPressPassthrough;
+  dictShortPressMs = snapshot.shortPressMs;
   dictExtraShortcuts = snapshot.extraShortcuts.map(cloneExtraShortcut);
   dictProfiles = snapshot.profiles.map(cloneProfile);
   publishSettingsState();
@@ -248,6 +261,8 @@ async function sendDictationSettings(snapshot: DictationSettingsSnapshot) {
       caps_lock: Boolean(snapshot.mainShortcut.capsLock),
       inject_method: snapshot.injectMethod,
       press_hold_mode: snapshot.pressHoldMode,
+      short_press_passthrough: snapshot.shortPressPassthrough,
+      short_press_ms: snapshot.shortPressMs,
       extra_shortcuts: snapshot.extraShortcuts.map((item) => ({
         ...item,
         capsLock: Boolean(item.capsLock),
@@ -657,6 +672,27 @@ export async function setPressHoldMode(enabled: boolean) {
   }
 }
 
+export async function setShortPressSettings(patch: { enabled?: boolean; ms?: number }, extraId?: string) {
+  if (extraId !== undefined) {
+    if (!dictExtraShortcuts.some((item) => item.id === extraId)) return;
+    return updateExtraShortcuts(dictExtraShortcuts.map((item) => item.id !== extraId ? item : {
+      ...item,
+      shortPressPassthrough: patch.enabled ?? item.shortPressPassthrough,
+      shortPressMs: patch.ms ?? item.shortPressMs,
+    }));
+  }
+  dictShortPressPassthrough = patch.enabled ?? dictShortPressPassthrough;
+  dictShortPressMs = patch.ms ?? dictShortPressMs;
+  publishSettingsState();
+  try {
+    await persistCurrentSettings();
+    hooks.setStatus("");
+  } catch (error) {
+    if (!reportShortcutConflict(error)) hooks.setStatus(t("dictation.common.saveFailed", { error: String(error) }), "err");
+    throw error;
+  }
+}
+
 export async function updateExtraShortcuts(next: ExtraDictationShortcut[]) {
   dictExtraShortcuts = next.slice(0, MAX_DICTATION_EXTRA_SHORTCUTS).map(cloneExtraShortcut);
   publishSettingsState();
@@ -764,6 +800,8 @@ function normalizeExtraShortcut(value: Partial<ExtraDictationShortcut>): ExtraDi
     meta: value.meta === true,
     capsLock: value.capsLock === true,
     triggerMode: value.triggerMode === "pressHold" ? "pressHold" : "toggle",
+    shortPressPassthrough: value.shortPressPassthrough === true,
+    shortPressMs: value.shortPressMs ?? SHORT_PRESS_MS.defaultValue,
   };
 }
 
@@ -778,6 +816,8 @@ export async function loadDictationSettings() {
       caps_lock?: boolean;
       inject_method?: "paste" | "type";
       press_hold_mode?: boolean;
+      short_press_passthrough?: boolean;
+      short_press_ms?: number;
       extra_shortcuts?: Partial<ExtraDictationShortcut>[];
       profiles?: Partial<DictationProfile>[];
     }>(CMD.getDictationSettings);
@@ -791,6 +831,8 @@ export async function loadDictationSettings() {
     };
     dictInjectMethod = d.inject_method === "type" ? "type" : "paste";
     dictPressHoldMode = d.press_hold_mode === true;
+    dictShortPressPassthrough = d.short_press_passthrough === true;
+    dictShortPressMs = d.short_press_ms ?? SHORT_PRESS_MS.defaultValue;
     dictExtraShortcuts = (d.extra_shortcuts ?? [])
       .map(normalizeExtraShortcut)
       .filter((item): item is ExtraDictationShortcut => item !== null)

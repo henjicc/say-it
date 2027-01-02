@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { useT } from "@/i18n";
 import { CircleAlert, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
@@ -23,10 +23,12 @@ import {
 } from "@/features/dictation/controller";
 import {
   EMPTY_SHORTCUT,
+  SHORT_PRESS_MS,
   MAX_DICTATION_EXTRA_SHORTCUTS,
   type ExtraDictationShortcut,
   type ShortcutTriggerMode,
 } from "@/features/dictation/hotkeys";
+import { ShortPressRows, supportsShortPress } from "@/views/dictation/ShortPressRows";
 import { ShortcutRecorder } from "@/features/dictation/ShortcutRecorder";
 import { isMacOS, isWindows } from "@/lib/platform";
 import { useCustomizationStore } from "@/store/useCustomizationStore";
@@ -53,13 +55,18 @@ export function ShortcutRows() {
   const t = useT();
   const shortcut = useDictationStore((s) => s.shortcut);
   const pressHoldMode = useDictationStore((s) => s.pressHoldMode);
+  const profiles = useDictationStore((s) => s.profiles);
   const extraShortcuts = useDictationStore((s) => s.extraShortcuts);
   const capsHoldUnsupported = isMacOS && shortcut.keyCode === "CapsLock";
+  const mainBinding = { ...shortcut, triggerMode: pressHoldMode ? "pressHold" as const : "toggle" as const };
+  const bindings = [mainBinding, ...extraShortcuts, ...profiles];
 
   const addExtra = () => {
     if (extraShortcuts.length >= MAX_DICTATION_EXTRA_SHORTCUTS) return;
     const next: ExtraDictationShortcut = {
       ...EMPTY_SHORTCUT,
+      shortPressPassthrough: false,
+      shortPressMs: SHORT_PRESS_MS.defaultValue,
       id: typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `extra-${Date.now()}`,
       triggerMode: pressHoldMode ? "pressHold" : "toggle",
     };
@@ -114,6 +121,7 @@ export function ShortcutRows() {
           onChange={(key) => { void setPressHoldMode(key === "hold").catch(() => {}); }}
         />
       </Row>
+      {supportsShortPress(mainBinding, bindings) && <ShortPressRows />}
       <Row
         label={t("dictation.sections.extraShortcuts")}
         hint={t("dictation.sections.extraShortcutsHint", { max: MAX_DICTATION_EXTRA_SHORTCUTS })}
@@ -130,49 +138,51 @@ export function ShortcutRows() {
       {extraShortcuts.length > 0 && (
         <SubRows>
           {extraShortcuts.map((extra, index) => (
-            <div
-              key={extra.id}
-              className="-mx-2 flex min-h-[42px] items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 py-1 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]"
-            >
-              <span className="shrink-0 whitespace-nowrap text-[13.5px] text-[var(--color-fg-muted)]">
-                {t("dictation.sections.extraLabel", { index: index + 1 })}
-              </span>
-              <div data-row-controls className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
-                <Select
-                  className="w-auto shrink-0"
-                  aria-label={t("dictation.sections.extraTriggerAria", { index: index + 1 })}
-                  value={extra.triggerMode}
-                  onChange={(e) =>
-                    patchExtra(extra.id, { triggerMode: e.target.value as ShortcutTriggerMode })
-                  }
-                >
-                  <option value="toggle">{t("dictation.sections.triggerToggle")}</option>
-                  <option
-                    value="pressHold"
-                    disabled={isMacOS && extra.keyCode === "CapsLock"}
+            <Fragment key={extra.id}>
+              <div
+                className="-mx-2 flex min-h-[42px] items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 py-1 transition-colors duration-[var(--dur-fast)] hover:bg-[var(--color-row-hover)]"
+              >
+                <span className="shrink-0 whitespace-nowrap text-[13.5px] text-[var(--color-fg-muted)]">
+                  {t("dictation.sections.extraLabel", { index: index + 1 })}
+                </span>
+                <div data-row-controls className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
+                  <Select
+                    className="w-auto shrink-0"
+                    aria-label={t("dictation.sections.extraTriggerAria", { index: index + 1 })}
+                    value={extra.triggerMode}
+                    onChange={(e) =>
+                      patchExtra(extra.id, { triggerMode: e.target.value as ShortcutTriggerMode })
+                    }
                   >
-                    {t("dictation.sections.triggerHold")}
-                  </option>
-                </Select>
-                <div className="min-w-0 flex-initial">
-                  <ShortcutRecorder
-                    value={extra}
-                    ariaLabel={t("dictation.sections.extraRecorderAria", { index: index + 1 })}
-                    onChange={(combo) => patchExtra(extra.id, combo)}
-                    onClear={() => patchExtra(extra.id, { ...EMPTY_SHORTCUT })}
-                  />
+                    <option value="toggle">{t("dictation.sections.triggerToggle")}</option>
+                    <option
+                      value="pressHold"
+                      disabled={isMacOS && extra.keyCode === "CapsLock"}
+                    >
+                      {t("dictation.sections.triggerHold")}
+                    </option>
+                  </Select>
+                  <div className="min-w-0 flex-initial">
+                    <ShortcutRecorder
+                      value={extra}
+                      ariaLabel={t("dictation.sections.extraRecorderAria", { index: index + 1 })}
+                      onChange={(combo) => patchExtra(extra.id, combo)}
+                      onClear={() => patchExtra(extra.id, { ...EMPTY_SHORTCUT })}
+                    />
+                  </div>
+                  <IconButton
+                    size="sm"
+                    variant="dangerText"
+                    className="shrink-0"
+                    label={t("dictation.sections.deleteExtraAria", { index: index + 1 })}
+                    onClick={() => removeExtra(extra.id)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
+                  </IconButton>
                 </div>
-                <IconButton
-                  size="sm"
-                  variant="dangerText"
-                  className="shrink-0"
-                  label={t("dictation.sections.deleteExtraAria", { index: index + 1 })}
-                  onClick={() => removeExtra(extra.id)}
-                >
-                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden />
-                </IconButton>
               </div>
-            </div>
+              {supportsShortPress(extra, bindings) && <ShortPressRows extraId={extra.id} />}
+            </Fragment>
           ))}
         </SubRows>
       )}

@@ -57,6 +57,8 @@ const dictationState = {
   shortcut: { keyCode: "CapsLock", ctrl: false, shift: false, alt: false, meta: false },
   shortcutLabel: "Caps Lock",
   pressHoldMode: false,
+  extraShortcuts: [],
+  profiles: [],
 };
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
