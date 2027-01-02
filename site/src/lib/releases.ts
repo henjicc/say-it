@@ -21,10 +21,6 @@ const GITHUB_LATEST_DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/lates
 const WINDOWS_ALIAS_ASSET = "SayIt-x64-setup.exe";
 const MAC_ARM_ALIAS_ASSET = "SayIt-arm64.dmg";
 const LATEST_SCRIPT_TIMEOUT_MS = 6_000;
-export const LEGACY_VERSION = "2.2.12";
-const LEGACY_TAG = `v${LEGACY_VERSION}`;
-const LEGACY_WINDOWS_ASSET = `SayIt_${LEGACY_VERSION}_x64-setup.exe`;
-const LEGACY_MAC_ARM_ASSET = `SayIt_${LEGACY_VERSION}_arm64.dmg`;
 
 export const REPO_LINKS = {
   authorHome: "https://henjicc.com/",
@@ -44,17 +40,6 @@ export const DOWNLOAD_LINKS: DownloadLinks = {
   macArm: {
     primaryUrl: `${CNB_DOWNLOAD_PREFIX}latest/${MAC_ARM_ALIAS_ASSET}`,
     githubUrl: `${GITHUB_LATEST_DOWNLOAD_PREFIX}${MAC_ARM_ALIAS_ASSET}`,
-  },
-};
-
-export const LEGACY_DOWNLOAD_LINKS: DownloadLinks = {
-  windows: {
-    primaryUrl: `${CNB_DOWNLOAD_PREFIX}${LEGACY_TAG}/${LEGACY_WINDOWS_ASSET}`,
-    githubUrl: `${GITHUB_DOWNLOAD_PREFIX}${LEGACY_TAG}/${LEGACY_WINDOWS_ASSET}`,
-  },
-  macArm: {
-    primaryUrl: `${CNB_DOWNLOAD_PREFIX}${LEGACY_TAG}/${LEGACY_MAC_ARM_ASSET}`,
-    githubUrl: `${GITHUB_DOWNLOAD_PREFIX}${LEGACY_TAG}/${LEGACY_MAC_ARM_ASSET}`,
   },
 };
 
