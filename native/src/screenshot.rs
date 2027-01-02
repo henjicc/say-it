@@ -61,6 +61,7 @@ pub fn popup(s: Studio, kind: picker::Picker) -> bool {
         FilterMask => "filtermask",
         Ignored(..) => "intentpicker",
         PolishTemplate => "polishtemplate",
+        CueTone => "cuetone",
         CueHold => "hold",
         MicHold => "keepalive",
         Motion => "motion",
@@ -228,19 +229,25 @@ fn Preview() -> impl IntoElement {
     }
     s.go(page);
     let dark = args.next().as_deref() == Some("dark");
-    let tab = args
+    let raw_tab = args
         .next()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let tab = if !pro && page == Page::Models && tab == 3 {
-        crate::plugins::TAB
+    let (page, tab) = if !pro && page == Page::Settings && raw_tab == panels::SIMPLE_SETTINGS_MODELS {
+        s.go(Page::Models);
+        (Page::Models, 0)
+    } else if !pro && page == Page::Models && raw_tab == 3 {
+        (page, crate::plugins::TAB)
     } else if pro || page == Page::Models {
-        panels::sections(page)
-            .get(tab)
-            .map(|v| v.0)
-            .unwrap_or_default()
+        (
+            page,
+            panels::sections(page)
+                .get(raw_tab)
+                .map(|v| v.0)
+                .unwrap_or_default(),
+        )
     } else {
-        tab.min(panels::tabs(page).len() - 1)
+        (page, raw_tab.min(panels::tabs(page).len() - 1))
     };
     s.tab.set(tab);
     if page == Page::Models && matches!(scenario_tag.as_deref(), Some("download" | "catalog")) {
@@ -430,7 +437,6 @@ fn Preview() -> impl IntoElement {
             p.colors.background = Some(if dark { 0x161323 } else { 0xfff8ef })
         }),
         Some("cues") => s.modal.set(Some((Page::Settings, 2))),
-        Some("sound") => s.modal.set(Some((Page::Settings, 3))),
         Some("about") => s.modal.set(Some((Page::Settings, 0))),
         Some("environment") => s.modal.set(Some((Page::Settings, 1))),
         Some("developer") => s.developer.set(true),

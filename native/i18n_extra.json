@@ -6366,5 +6366,9 @@
   "未识别到可用于对齐的语音内容": [
     "未辨識到可用於對齊的語音內容",
     "No speech content was recognized for alignment"
+  ],
+  "声音": [
+    "聲音",
+    "Sound"
   ]
 }

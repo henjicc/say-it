@@ -4,11 +4,35 @@ use std::time::{Duration, Instant};
 
 const PROJECT: &str = "https://github.com/henjicc/say-it";
 
+fn diagnostics_row(s: Studio, feedback: Option<Signal<String>>) -> View {
+    let t = theme();
+    row(
+        "诊断信息",
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                action("复制摘要", move || {
+                    crate::settings_ext::copy_diagnostic_summary(s, feedback);
+                })
+                .px(px(8.))
+                .h(px(28.))
+                .child(line("复制摘要", 12.5, t.muted)),
+            )
+            .child(secondary("导出诊断包", move || {
+                crate::settings_ext::export_diagnostic_bundle_dialog(s, false, feedback);
+            })),
+    )
+    .tooltip(tip("仅包含软硬件配置与性能耗时，不含输入内容、热词或密钥，适合附在 Issue 或邮件中反馈问题。"))
+}
+
 fn about_info_rows(
     s: Studio,
     info: Signal<String>,
     icon: ElementRef,
     include_update_row: bool,
+    include_diagnostics_row: bool,
 ) -> View {
     let t = theme();
     let open = move |url: &'static str| {
@@ -96,27 +120,9 @@ fn about_info_rows(
                     })),
             )
         })
-        .child(
-            row(
-                "诊断信息",
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        action("复制摘要", move || {
-                            crate::settings_ext::copy_diagnostic_summary(s, Some(info));
-                        })
-                        .px(px(8.))
-                        .h(px(28.))
-                        .child(line("复制摘要", 12.5, t.muted)),
-                    )
-                    .child(secondary("导出诊断包", move || {
-                        crate::settings_ext::export_diagnostic_bundle_dialog(s, false, Some(info));
-                    })),
-            )
-            .tooltip(tip("仅包含软硬件配置与性能耗时，不含输入内容、热词或密钥，适合附在 Issue 或邮件中反馈问题。")),
-        )
+        .when(include_diagnostics_row, |v| {
+            v.child(diagnostics_row(s, Some(info)))
+        })
         .child(when(
             move || !cfg!(debug_assertions) && s.developer.get(),
             move || {
@@ -235,16 +241,51 @@ pub fn about(s: Studio) -> View {
                 .min_h(px(18.))
                 .child(dynamic(move || line(info.get(), 12., t.subtle))),
         )
-        .child(about_info_rows(s, info, icon, true).mt(px(12.)))
+        .child(about_info_rows(s, info, icon, true, true).mt(px(12.)))
 }
 
-/// 平铺嵌入简易模式设置页「关于与引导」的软件信息区块，对齐正式版 v2.2.8+ 内联布局。
-pub fn about_info_section(s: Studio) -> View {
+/// 简易模式设置页「关于」内容：首组无标题（新手引导、运行环境状态、诊断信息），其下为「软件信息」组。
+pub fn simple_about_panel(s: Studio) -> View {
     let t = theme();
     let info = signal(String::new());
     let last = stored(None::<(Instant, u8)>);
     let icon = element_ref();
+    let launch = move || s.modal.set(Some((Page::Settings, 1)));
     view()
+        .child(row(
+            "新手引导",
+            secondary("重新运行", move || {
+                s.modal.set(Some(crate::onboarding::DIALOG))
+            }),
+        ))
+        .child(dynamic(move || {
+            if s.mic_status.get().is_none() {
+                return view().child(row("运行环境状态", line("正在检查环境…", 13., t.muted)));
+            }
+            let list = checks(s);
+            let ready = list.iter().all(|item| item.ok);
+            let color = if ready { t.success } else { t.warn };
+            let detail = summary(&list);
+            view()
+                .child(row(
+                    "运行环境状态",
+                    view()
+                        .flex_row()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            view()
+                                .bg(rgba((color << 8) | 0x22))
+                                .rounded(px(4.))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .child(line(if ready { "全部可用" } else { "待处理" }, 11., color)),
+                        )
+                        .child(secondary("查看详情", launch)),
+                ))
+                .when(!ready, |v| v.child(line(detail, 12., t.muted)))
+        }))
+        .child(diagnostics_row(s, None))
         .child(group("软件信息").pt(px(22.)).pb(px(6.)))
         .child(
             view()
@@ -272,37 +313,7 @@ pub fn about_info_section(s: Studio) -> View {
                     view()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    line("说吧!", 15., t.fg)
-                                        .font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(line(
-                                    format!("版本 {}", crate::identity::DISPLAY_VERSION),
-                                    12.,
-                                    t.muted,
-                                ))
-                                .when(
-                                    crate::identity::is_prerelease_version(
-                                        crate::identity::DISPLAY_VERSION,
-                                    ),
-                                    |v| {
-                                        v.child(
-                                            view()
-                                                .rounded(px(4.))
-                                                .bg(t.hover_bg())
-                                                .px(px(6.))
-                                                .py(px(1.))
-                                                .child(line("测试版", 11., t.muted)),
-                                        )
-                                    },
-                                ),
-                        )
+                        .child(line("说吧!", 15., t.fg).font_weight(FontWeight::SEMIBOLD))
                         .child(dynamic(move || {
                             let msg = info.get();
                             if msg.is_empty() {
@@ -313,7 +324,7 @@ pub fn about_info_section(s: Studio) -> View {
                         })),
                 ),
         )
-        .child(about_info_rows(s, info, icon, false))
+        .child(about_info_rows(s, info, icon, false, false))
 }
 
 #[derive(Clone, PartialEq)]
@@ -898,61 +909,19 @@ pub fn environment(s: Studio) -> View {
             }))
         }))
 }
-pub fn guide(s: Studio, pro: bool) -> View {
-    let t = theme();
+pub fn guide(s: Studio) -> View {
     let launch = move || s.modal.set(Some((Page::Settings, 1)));
-    if pro {
-        return view().mt(px(24.)).child(row(
-            "使用引导",
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .child(secondary("环境状态", launch))
-                .child(secondary("重新运行使用引导", move || {
-                    s.modal.set(Some(crate::onboarding::DIALOG))
-                })),
-        ));
-    }
-    view()
-        .child(group("环境与引导"))
-        .child(dynamic(move || {
-            if s.mic_status.get().is_none() {
-                return view().child(line("正在检查环境…", 13., t.muted));
-            }
-            let list = checks(s);
-            let ready = list.iter().all(|item| item.ok);
-            let color = if ready { t.success } else { t.warn };
-            let detail = if ready {
-                "麦克风、快捷键与运行环境均正常".to_owned()
-            } else {
-                summary(&list)
-            };
-            view()
-                .child(row(
-                    "运行环境状态",
-                    view()
-                        .flex_row()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(
-                            view()
-                                .bg(rgba((color << 8) | 0x22))
-                                .rounded(px(4.))
-                                .px(px(6.))
-                                .py(px(2.))
-                                .child(line(if ready { "全部可用" } else { "待处理" }, 11., color)),
-                        )
-                        .child(secondary("查看详情", launch)),
-                ))
-                .child(line(detail, 12., t.muted))
-        }))
-        .child(row(
-            "新手引导",
-            secondary("重新运行使用引导", move || {
+    view().mt(px(24.)).child(row(
+        "使用引导",
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(secondary("环境状态", launch))
+            .child(secondary("重新运行使用引导", move || {
                 s.modal.set(Some(crate::onboarding::DIALOG))
-            }),
-        ))
+            })),
+    ))
 }
 
 #[cfg(test)]

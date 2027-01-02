@@ -1338,7 +1338,7 @@ impl CaptionBuffer {
     }
 }
 
-// 两种模式的分区编号只在各自目录内有效，例如设置中的「引导与关于」和「诊断与数据」。
+// 两种模式的分区编号只在各自目录内有效，例如简易设置与专业设置各自独立记忆。
 fn visit(
     memory: &mut std::collections::HashMap<(Page, bool), usize>,
     from: (Page, bool),
@@ -1354,7 +1354,11 @@ fn visit(
     memory
         .get(&key(to))
         .copied()
-        .filter(|&tab| to != (Page::Models, false) || tab != 3)
+        .filter(|&tab| {
+            (to != (Page::Models, false) || tab != 3)
+                && (to != (Page::Settings, false)
+                    || crate::panels::SimpleSettingsTab::is_valid_settings_tab(tab))
+        })
         .unwrap_or_else(|| usize::from(to == (Page::Captions, true)))
 }
 enum McpSyncJob {
@@ -7573,10 +7577,19 @@ mod tests {
         let mut memory = Default::default();
         let simple = (Page::Settings, false);
         let pro = (Page::Settings, true);
-        assert_eq!(visit(&mut memory, simple, 2, pro), 0);
-        assert_eq!(visit(&mut memory, pro, 4, simple), 2);
-        assert_eq!(visit(&mut memory, simple, 1, pro), 4);
-        assert_eq!(visit(&mut memory, pro, 0, simple), 1);
+        assert_eq!(visit(&mut memory, simple, crate::panels::SIMPLE_SETTINGS_ABOUT, pro), 0);
+        assert_eq!(
+            visit(&mut memory, pro, 4, simple),
+            crate::panels::SIMPLE_SETTINGS_ABOUT
+        );
+        assert_eq!(visit(&mut memory, simple, crate::panels::SIMPLE_SETTINGS_SOUND, pro), 4);
+        assert_eq!(
+            visit(&mut memory, pro, 0, simple),
+            crate::panels::SIMPLE_SETTINGS_SOUND
+        );
+        // 简易模式下无对应页面的编号（如模型页占位的 2）不复用，回落到通用(0)。
+        memory.insert(simple, crate::panels::SIMPLE_SETTINGS_MODELS);
+        assert_eq!(visit(&mut memory, pro, 1, simple), 0);
     }
     #[test]
     fn delayed_translation_only_pairs_with_visible_originals() {

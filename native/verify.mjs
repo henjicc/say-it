@@ -13,7 +13,7 @@ const scenes = {
   rules: ["pro", "dictation", 4, "none", "light", "expanded"],
   audio: ["pro", "settings", 1, "meter", "dark"],
   settings: ["simple", "settings"],
-  simpleaudio: ["simple", "settings", 1, "meter"],
+  simpleaudio: ["simple", "settings", 3, "meter"],
   historysettings: ["simple", "settings", 0, "historysettings"],
   captions: ["simple", "captions"],
   live: ["simple", "captions", 1],

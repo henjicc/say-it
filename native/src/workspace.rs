@@ -97,7 +97,7 @@ fn is_settings_directory(page: Page) -> bool {
 }
 
 fn workspace_nav_page(mode: Layout, page: Page) -> Page {
-    if mode == Layout::Split && is_settings_directory(page) {
+    if mode != Layout::Pro && is_settings_directory(page) {
         Settings
     } else {
         page
@@ -106,38 +106,30 @@ fn workspace_nav_page(mode: Layout, page: Page) -> Page {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsPane {
-    General,
-    Models,
-    Audio,
-    About,
+    Category(panels::SimpleSettingsTab),
     Other(Page),
 }
 
 impl SettingsPane {
     fn from_state(page: Page, tab: usize) -> Self {
-        match page {
-            Settings => match tab {
-                1 => Self::Audio,
-                2 => Self::About,
-                _ => Self::General,
-            },
-            Models => Self::Models,
-            other => Self::Other(other),
-        }
+        panels::SimpleSettingsTab::from_state(page, tab)
+            .map_or(Self::Other(page), Self::Category)
     }
 
     fn rank(self) -> usize {
         match self {
-            Self::General => 0,
-            Self::Models => 1,
-            Self::Audio => 2,
-            Self::About => 3,
-            Self::Other(_) => 4,
+            Self::Category(cat) => cat.index(),
+            Self::Other(_) => panels::SIMPLE_SETTINGS.len(),
         }
     }
 
-    fn motion(last: Self, next: Self) -> SlideMotion {
-        SlideMotion::Vertical(next.rank() > last.rank())
+    fn motion(last: Self, next: Self, compact: bool) -> SlideMotion {
+        let forward = next.rank() > last.rank();
+        if compact {
+            SlideMotion::Horizontal(forward)
+        } else {
+            SlideMotion::Vertical(forward)
+        }
     }
 }
 
@@ -466,8 +458,8 @@ pub fn workspace(s: Studio) -> View {
                                                 && !detail
                                             {
                                                 panels::more(s)
-                                            } else if mode == Layout::Split && page == Settings {
-                                                settings_shell(s, split)
+                                            } else if mode != Layout::Pro && page == Settings {
+                                                settings_shell(s, mode, split)
                                             } else {
                                                 workspace_body(s, page, mode, split, None)
                                             };
@@ -576,59 +568,83 @@ pub(super) fn select_tab(s: Studio, tab: usize) {
     }
     s.tab.set(tab);
 }
-// 桌面分栏模式下的设置外框：左侧导航栏常驻不动，右侧内容区按侧边栏顺序做上下过渡。
-fn settings_shell(s: Studio, split: Signal<f32>) -> View {
+fn select_simple_settings(s: Studio, cat: panels::SimpleSettingsTab) {
+    let item = cat.item();
+    nsh_core::element::batch(|| {
+        if s.try_go(item.page) && item.page != Models {
+            select_tab(s, item.section_tab);
+        }
+    });
+}
+
+// 简易模式设置外框（宽窗口左侧目录 + 窄窗口顶部六标签，共用 panels::SIMPLE_SETTINGS）。
+fn settings_shell(s: Studio, mode: Layout, split: Signal<f32>) -> View {
     let t = theme();
+    let compact = mode == Layout::Single;
     let last_pane = stored(SettingsPane::from_state(
         s.page.get_untracked(),
         s.tab.get_untracked(),
     ));
     let pane = computed(move || {
         let page = s.page.get();
-        if s.layout.get() == Layout::Split && is_settings_directory(page) {
+        if s.layout.get() == mode && is_settings_directory(page) {
             last_pane.replace(SettingsPane::from_state(page, s.tab.get()));
         }
         last_pane.get()
     });
+    let body = view()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .flex_col()
+        .overflow_hidden()
+        .child(cross_slide(
+            true,
+            move || pane.get(),
+            move |last, next| SettingsPane::motion(last, next, compact),
+            move |selected| {
+                let page_body = match selected {
+                    SettingsPane::Category(panels::SimpleSettingsTab::Models) => {
+                        workspace_body(s, Models, mode, split, None)
+                    }
+                    SettingsPane::Category(cat) => {
+                        workspace_body(s, Settings, mode, split, Some(cat.item().section_tab))
+                    }
+                    SettingsPane::Other(p) => workspace_body(s, p, mode, split, None),
+                };
+                page_body.bg(t.canvas_bg())
+            },
+        ));
+    if compact {
+        return view()
+            .flex_1()
+            .flex_col()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(
+                view()
+                    .flex_none()
+                    .px(px(18.))
+                    .pt(px(20.))
+                    .pb(px(4.))
+                    .child(heading("设置").mb(px(12.)))
+                    .child(segments(
+                        &panels::SIMPLE_SETTINGS_LABELS,
+                        move || pane.get().rank().min(panels::SIMPLE_SETTINGS.len() - 1),
+                        move |i| {
+                            select_simple_settings(s, panels::SimpleSettingsTab::from_index(i))
+                        },
+                    )),
+            )
+            .child(body);
+    }
     view()
         .flex_1()
         .flex_row()
         .min_h(px(0.))
         .overflow_hidden()
         .child(settings_nav(s, pane))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .min_h(px(0.))
-                .flex_col()
-                .overflow_hidden()
-                .child(cross_slide(
-                    true,
-                    move || pane.get(),
-                    SettingsPane::motion,
-                    move |selected| {
-                        let body = match selected {
-                            SettingsPane::General => {
-                                workspace_body(s, Settings, Layout::Split, split, Some(0))
-                            }
-                            SettingsPane::Audio => {
-                                workspace_body(s, Settings, Layout::Split, split, Some(1))
-                            }
-                            SettingsPane::About => {
-                                workspace_body(s, Settings, Layout::Split, split, Some(2))
-                            }
-                            SettingsPane::Models => {
-                                workspace_body(s, Models, Layout::Split, split, None)
-                            }
-                            SettingsPane::Other(p) => {
-                                workspace_body(s, p, Layout::Split, split, None)
-                            }
-                        };
-                        body.bg(t.canvas_bg())
-                    },
-                )),
-        )
+        .child(body)
 }
 
 fn workspace_body(
@@ -702,6 +718,7 @@ fn workspace_body(
     };
 
     let available = signal(640f32);
+    let in_simple_settings = !pro && matches!(page, Settings | Models);
     let form = view()
         .w_full()
         .when(!dual, |v| {
@@ -715,7 +732,13 @@ fn workspace_body(
         })
         .flex_col()
         .px(px(pad))
-        .pt(px(if directory && !model_directory { 24. } else { 20. }))
+        .pt(px(if compact && in_simple_settings {
+            4.
+        } else if directory && !model_directory {
+            24.
+        } else {
+            20.
+        }))
         .pb(px(if master_detail { 40. } else { 24. }))
         .when(directory && !model_directory, |v| {
             v.child(dynamic(move || {
@@ -724,22 +747,23 @@ fn workspace_body(
                 } else {
                     page.name()
                 })
+                .mb(px(10.))
             }))
         })
-        .when(compact && !work, |v| {
+        .when(compact && !work && page != Settings, |v| {
             v.child(
                 view()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .mb(px(18.))
+                    .mb(px(if model_directory { 12. } else { 18. }))
                     .child(if model_directory {
                         button(page.name(), false, move || show_directory.set(true))
                             .child(glyph(DOWN, t.muted, 14.))
                     } else {
                         view().child(heading(page.name()))
                     })
-                    .when(compact && matches!(page, Lexicon | Models), |v| {
+                    .when(compact && page == Lexicon, |v| {
                         v.child(button("返回设置", false, move || s.go(Settings)))
                     }),
             )
@@ -747,8 +771,8 @@ fn workspace_body(
         .when(
             !master_detail
                 && page != Assistant
-                && tabs(page).len() > 1
-                && !(directory && page == Settings),
+                && page != Settings
+                && tabs(page).len() > 1,
             |v| {
                 v.child(
                     segmented(
@@ -2374,7 +2398,12 @@ fn system_alert_modal(s: Studio, alerts: AlertState) -> AnyElement {
                         .child(subtle_text_link("反馈与诊断", move || {
                             close_alert();
                             if s.try_go(Page::Settings) {
-                                s.tab.set(2);
+                                let tab = if s.layout.get_untracked() == Layout::Pro {
+                                    2
+                                } else {
+                                    panels::SIMPLE_SETTINGS_ABOUT
+                                };
+                                s.tab.set(tab);
                             } else {
                                 s.modal.set(Some((Page::Settings, 0)));
                             }
@@ -2722,8 +2751,9 @@ fn pro_mode_tip(
                                     .child(
                                         action("去设置", move || {
                                             dismiss();
-                                            let _ = s.try_go(Settings);
-                                            s.tab.set(0);
+                                            if s.try_go(Settings) {
+                                                s.tab.set(panels::SIMPLE_SETTINGS_APPEARANCE);
+                                            }
                                         })
                                         .h(px(26.))
                                         .px(px(8.))
@@ -4086,7 +4116,10 @@ fn nodes(
 fn settings_nav(s: Studio, pane: Memo<SettingsPane>) -> View {
     let t = theme();
     // 三栏并排时给右侧表单留出可用宽度，保留完整的模型来源列表。
-    let icons = computed(move || pane.get() == SettingsPane::Models && s.width.get() < 900.);
+    let icons = computed(move || {
+        pane.get() == SettingsPane::Category(panels::SimpleSettingsTab::Models)
+            && s.width.get() < 900.
+    });
     view()
         .w(move || Length::from(px(if icons.get() { 62. } else { 196. })))
         .flex_none()
@@ -4097,22 +4130,14 @@ fn settings_nav(s: Studio, pane: Memo<SettingsPane>) -> View {
         .child(
             scroll().flex_1().child(
                 view().flex_col().children(
-                    [
-                        (SettingsPane::General, Settings, 0, "通用与外观", GRID),
-                        (SettingsPane::Models, Models, 0, "模型与服务", icon_path(Models)),
-                        (SettingsPane::Audio, Settings, 1, "麦克风与提示音", VOLUME),
-                        (SettingsPane::About, Settings, 2, "引导与关于", INFO),
-                    ]
-                    .map(|(target_pane, to, i, name, art)| {
+                    panels::SIMPLE_SETTINGS.iter().map(|item| {
+                        let target_pane = SettingsPane::Category(item.tab);
+                        let cat = item.tab;
+                        let name = item.label;
+                        let art = item.icon;
                         dynamic(move || {
                             let active = pane.get() == target_pane;
-                            let go = move || {
-                                nsh_core::element::batch(|| {
-                                    if s.try_go(to) && to != Models {
-                                        select_tab(s, i);
-                                    }
-                                });
-                            };
+                            let go = move || select_simple_settings(s, cat);
                             let icon = glyph(art, if active { t.accent } else { t.muted }, 16.);
                             if icons.get() {
                                 node_button(name, active, go)
@@ -4758,7 +4783,11 @@ mod tests {
 
     #[test]
     fn settings_directory_keeps_sidebar_anchored_and_slides_vertically() {
-        // 分栏模式下，设置与模型服务归属同一个顶层壳，外层切页不触发横向重绘
+        use crate::panels::{
+            SIMPLE_SETTINGS_ABOUT, SIMPLE_SETTINGS_APPEARANCE, SIMPLE_SETTINGS_GENERAL,
+            SIMPLE_SETTINGS_SOUND, SIMPLE_SETTINGS_UPDATE, SimpleSettingsTab,
+        };
+        // 简易模式窄宽窗口下，设置与模型服务都归属同一个设置壳
         assert_eq!(
             workspace_nav_page(Layout::Split, Page::Settings),
             Page::Settings
@@ -4768,30 +4797,47 @@ mod tests {
             Page::Settings
         );
         assert_eq!(
+            workspace_nav_page(Layout::Single, Page::Models),
+            Page::Settings
+        );
+        assert_eq!(
             workspace_nav_page(Layout::Pro, Page::Models),
             Page::Models
         );
-        assert_eq!(
-            workspace_nav_page(Layout::Single, Page::Models),
-            Page::Models
-        );
 
-        // 左侧选项栏顺序：通用与外观(0) -> 模型与服务(1) -> 麦克风与提示音(2) -> 引导与关于(3)
+        // 六类映射与顺序：通用(0) -> 外观(1) -> 模型(2) -> 声音(3) -> 更新(4) -> 关于(5)
+        let general = SettingsPane::from_state(Page::Settings, SIMPLE_SETTINGS_GENERAL);
+        let appearance = SettingsPane::from_state(Page::Settings, SIMPLE_SETTINGS_APPEARANCE);
+        let models = SettingsPane::from_state(Page::Models, 1);
+        let sound = SettingsPane::from_state(Page::Settings, SIMPLE_SETTINGS_SOUND);
+        let update = SettingsPane::from_state(Page::Settings, SIMPLE_SETTINGS_UPDATE);
+        let about = SettingsPane::from_state(Page::Settings, SIMPLE_SETTINGS_ABOUT);
+        assert_eq!(general, SettingsPane::Category(SimpleSettingsTab::General));
+        assert_eq!(appearance, SettingsPane::Category(SimpleSettingsTab::Appearance));
+        assert_eq!(models, SettingsPane::Category(SimpleSettingsTab::Models));
+        assert_eq!(sound, SettingsPane::Category(SimpleSettingsTab::Sound));
+        assert_eq!(update, SettingsPane::Category(SimpleSettingsTab::Update));
+        assert_eq!(about, SettingsPane::Category(SimpleSettingsTab::About));
+
         assert_eq!(
-            SettingsPane::motion(SettingsPane::General, SettingsPane::Models),
+            SettingsPane::motion(general, appearance, false),
             SlideMotion::Vertical(true)
         );
         assert_eq!(
-            SettingsPane::motion(SettingsPane::Models, SettingsPane::Audio),
+            SettingsPane::motion(appearance, models, false),
             SlideMotion::Vertical(true)
         );
         assert_eq!(
-            SettingsPane::motion(SettingsPane::Audio, SettingsPane::Models),
-            SlideMotion::Vertical(false)
+            SettingsPane::motion(models, sound, false),
+            SlideMotion::Vertical(true)
         );
         assert_eq!(
-            SettingsPane::motion(SettingsPane::About, SettingsPane::General),
-            SlideMotion::Vertical(false)
+            SettingsPane::motion(sound, update, true),
+            SlideMotion::Horizontal(true)
+        );
+        assert_eq!(
+            SettingsPane::motion(about, general, true),
+            SlideMotion::Horizontal(false)
         );
     }
 
@@ -5056,7 +5102,6 @@ pub fn dialog(s: Studio) -> AnyElement {
         let title = match (page, tab) {
             (Settings, 1) => "环境状态",
             (Settings, 2) => "选择提示音",
-            (Settings, 3) => "音频与提示音设置",
             crate::history::SETTINGS_DIALOG => "历史设置",
             crate::settings_ext::UPDATE_DIALOG => "检查更新",
             crate::settings_ext::CONTENT_DIAG_DIALOG => "开启临时正文日志",
@@ -5214,7 +5259,6 @@ pub fn dialog(s: Studio) -> AnyElement {
                         } else if page == Settings {
                             match tab {
                                 2 => 534.,
-                                3 => 348.,
                                 10 => 600.,
                                 1 if !s.prefs.with(|p| p.polish) => 382.,
                                 _ => 446.,
@@ -5368,8 +5412,6 @@ pub fn dialog(s: Studio) -> AnyElement {
                                     }))
                                     .child(if page == Settings && tab == 2 {
                                         crate::cues::picker(s)
-                                    } else if page == Settings && tab == 3 {
-                                        crate::cues::sound(s, true)
                                     } else if (page, tab) == crate::history::SETTINGS_DIALOG {
                                         crate::history::settings(s, false)
                                     } else if page == Settings {

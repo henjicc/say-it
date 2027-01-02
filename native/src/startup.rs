@@ -220,11 +220,9 @@ pub fn panel(s: Studio, pro: bool) -> View {
     };
     view()
         .flex_col()
-        .child(
-            group(if pro { "启动设置" } else { "启动" })
-                .pt(px(if pro { 5. } else { 26. }))
-                .pb(px(10.)),
-        )
+        .when(pro, |v| {
+            v.child(group("启动设置").pt(px(5.)).pb(px(10.)))
+        })
         .child(row_hint(
             label,
             "登录系统后自动运行本程序。",
