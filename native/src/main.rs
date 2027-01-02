@@ -48,6 +48,16 @@ fn sayit_file_types() -> Vec<nsh_core::file_type::FileType> {
     ]))
 }
 
+#[cfg(any(windows, test))]
+fn startup_file_types(isolated_data_dir: bool) -> Vec<nsh_core::file_type::FileType> {
+    // 隔离数据目录模式下不向系统注册文件关联，避免覆写正式版 HKCU\Software\Classes 或共享单实例互斥量。
+    if isolated_data_dir {
+        Vec::new()
+    } else {
+        sayit_file_types()
+    }
+}
+
 #[cfg(windows)]
 fn named_mutex_exists(name: windows::core::PCWSTR) -> bool {
     use windows::Win32::{
@@ -138,10 +148,8 @@ fn main() -> std::process::ExitCode {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
-        if !sayit_nsh::identity::IS_BETA
-            && sayit_nsh::identity::cli_or_env_data_dir().is_none()
-            && legacy_webview_instance_running()
-        {
+        let isolated = sayit_nsh::identity::is_isolated_data_dir();
+        if !sayit_nsh::identity::IS_BETA && !isolated && legacy_webview_instance_running() {
             show_legacy_webview_running_warning();
             return std::process::ExitCode::SUCCESS;
         }
@@ -157,8 +165,8 @@ fn main() -> std::process::ExitCode {
                 // 可执行文件已通过 build.rs 生成的 Windows 资源嵌入 PE 图标资源 ID 1，nsh-platform-windows 会自动加载。
                 icon: None,
                 data_dir: sayit_nsh::identity::initial_data_dir(),
-                single_instance: sayit_nsh::identity::cli_or_env_data_dir().is_none(),
-                file_types: sayit_file_types(),
+                single_instance: !isolated,
+                file_types: startup_file_types(isolated),
                 size: adaptive_initial_size(),
                 limits: Limits::standalone(),
                 ..Default::default()
@@ -174,9 +182,7 @@ fn main() -> std::process::ExitCode {
             sayit_nsh::activate_running_macos_instance();
             return std::process::ExitCode::SUCCESS;
         }
-        if !sayit_nsh::identity::IS_BETA
-            && sayit_nsh::identity::cli_or_env_data_dir().is_none()
-        {
+        if !sayit_nsh::identity::IS_BETA && !sayit_nsh::identity::is_isolated_data_dir() {
             let legacy_running = sayit_nsh::has_active_legacy_webview_macos_instance()
                 || matches!(
                     sayit_nsh::start_macos_legacy_bridge_socket(),
@@ -206,6 +212,8 @@ mod tests {
         assert!(types[0].matches(Path::new("demo.sayit")));
         assert!(types[0].matches(Path::new("BUNDLE.SAYIT")));
         assert!(!types[0].matches(Path::new("notes.txt")));
+        assert!(startup_file_types(true).is_empty());
+        assert_eq!(startup_file_types(false).len(), 1);
     }
 
     #[cfg(windows)]

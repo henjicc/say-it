@@ -6,10 +6,6 @@ const AUTOSTART: &str = "--autostarted";
 const DEBUG_AUTOSTART_NOTICE: &str = "开发构建不会写入系统登录项，请使用正式安装包测试开机自启。";
 const ISOLATED_AUTOSTART_NOTICE: &str = "独立数据目录模式下不会读写系统登录项。";
 
-fn is_isolated_data_dir_mode() -> bool {
-    crate::identity::cli_or_env_data_dir().is_some()
-}
-
 fn should_skip_windows_autostart_migration(
     debug_build: bool,
     is_beta: bool,
@@ -191,7 +187,7 @@ pub(crate) fn migrate_legacy_windows_autostart() {
     if should_skip_windows_autostart_migration(
         cfg!(debug_assertions),
         crate::identity::IS_BETA,
-        is_isolated_data_dir_mode(),
+        crate::identity::is_isolated_data_dir(),
     ) {
         return;
     }
@@ -307,7 +303,10 @@ fn migrate_legacy_macos_autostart_in(
 pub(crate) fn migrate_legacy_macos_autostart() {
     static MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     // 开发态经 SayItDev.app 启动或使用隔离数据目录时，绝不改写宿主系统登录项。
-    if should_skip_macos_autostart_migration(cfg!(debug_assertions), is_isolated_data_dir_mode()) {
+    if should_skip_macos_autostart_migration(
+        cfg!(debug_assertions),
+        crate::identity::is_isolated_data_dir(),
+    ) {
         return;
     }
     if MIGRATED.set(()).is_err() {
@@ -399,7 +398,7 @@ fn launcher() -> Result<AutoLaunch, String> {
 
 pub fn panel(s: Studio, pro: bool) -> View {
     let t = theme();
-    let isolated = !s.preview && is_isolated_data_dir_mode();
+    let isolated = !s.preview && crate::identity::is_isolated_data_dir();
     let status = if s.preview {
         #[cfg(windows)]
         let enabled = std::env::args_os().nth(11).is_some_and(|a| a == "startup");
@@ -455,7 +454,7 @@ pub fn panel(s: Studio, pro: bool) -> View {
                     }
                     let next = !enabled.get_untracked();
                     let debug_build = cfg!(all(debug_assertions, not(test)));
-                    let isolated_data_dir = is_isolated_data_dir_mode();
+                    let isolated_data_dir = crate::identity::is_isolated_data_dir();
                     let result = apply_autostart(debug_build, isolated_data_dir, next, |target| {
                         launcher().and_then(|app| {
                             let write = if target { app.enable() } else { app.disable() };

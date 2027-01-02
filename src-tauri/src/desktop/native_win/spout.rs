@@ -52,7 +52,7 @@ use windows::Win32::System::Threading::{
     CreateMutexA, CreateSemaphoreA, ReleaseMutex, ReleaseSemaphore, WaitForSingleObject,
 };
 
-use super::{PRESERVE_ACTIVE_SENDER, SPOUT_SENDER_NAME};
+use super::{preserve_active_sender, spout_sender_name};
 
 const SPOUT_SENDER_NAMES_MAP: &str = "SpoutSenderNames";
 const SPOUT_ACTIVE_SENDER_MAP: &str = "ActiveSenderName";
@@ -110,7 +110,7 @@ impl Default for SpoutSubtitleStatus {
         Self {
             supported: true,
             active: false,
-            sender_name: SPOUT_SENDER_NAME.to_string(),
+            sender_name: spout_sender_name().to_string(),
             width: 0,
             height: 0,
             error: None,
@@ -424,7 +424,7 @@ impl SpoutIpc {
         };
         if let Some(mut guard) = map.lock() {
             let buf = guard.as_mut_slice();
-            if PRESERVE_ACTIVE_SENDER {
+            if preserve_active_sender() {
                 // 在同一把锁下检查和写入，避免覆盖另一个进程刚选中的发送端。
                 let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
                 if end != 0 && &buf[..end] != self.sender_name.as_bytes() {
@@ -1145,7 +1145,7 @@ fn run_worker(rx: Receiver<WorkerMsg>, status: Arc<Mutex<SpoutSubtitleStatus>>) 
             return;
         }
     };
-    let mut publisher = match SpoutPublisher::new(SPOUT_SENDER_NAME) {
+    let mut publisher = match SpoutPublisher::new(spout_sender_name()) {
         Ok(p) => p,
         Err(error) => {
             update_status(&status, |s| {

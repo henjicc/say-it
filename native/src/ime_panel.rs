@@ -86,17 +86,23 @@ pub(crate) fn ranking_label(ime: &ImeSettings) -> &'static str {
 }
 
 pub(crate) const IME_ISOLATION_BLOCK_REASON: &str = "当前 Windows TSF 输入法组件（sayit-tsf v0.1.9）硬编码了正式版 CLSID、ProgramData\\SayItIME 与通信管道，尚不具备独立测试版隔离身份。为避免覆盖或卸载正式版输入法及抢占管道，原生测试版已禁用系统注册与后台输入法服务，仅保留本地偏好配置。";
+pub(crate) const IME_DATA_DIR_ISOLATION_BLOCK_REASON: &str = "独立数据目录模式下已禁用 Windows TSF 输入法系统注册与后台输入法服务，以避免覆盖正式版输入法或抢占通信管道，仅保留本地偏好配置。";
 
-pub(crate) fn ime_isolation_block_reason_for(product_id: &str) -> Option<&'static str> {
+pub(crate) fn ime_isolation_block_reason_for(
+    product_id: &str,
+    isolated_data_dir: bool,
+) -> Option<&'static str> {
     if product_id == sayit_sdk_host::host::PRODUCT_ID_NSH_BETA {
         Some(IME_ISOLATION_BLOCK_REASON)
+    } else if isolated_data_dir {
+        Some(IME_DATA_DIR_ISOLATION_BLOCK_REASON)
     } else {
         None
     }
 }
 
 pub(crate) fn ime_isolation_block_reason() -> Option<&'static str> {
-    ime_isolation_block_reason_for(crate::ID)
+    ime_isolation_block_reason_for(crate::ID, crate::identity::is_isolated_data_dir())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1000,7 +1006,11 @@ pub fn watch(s: Studio) {
         return;
     }
     s.ime.refresh_context_snapshot(s);
-    let prod_reg = probe_host_tsf_registered();
+    let prod_reg = if crate::identity::is_isolated_data_dir() {
+        false
+    } else {
+        probe_host_tsf_registered()
+    };
     s.ime.host_prod_registered.set(prod_reg);
     if let Some(reason) = ime_isolation_block_reason()
         && matches!(
@@ -1008,7 +1018,7 @@ pub fn watch(s: Studio) {
             ImeActionPlan::Blocked(_)
         )
     {
-        // 绝不在启动时自动恢复或抢占正式版 Named Pipe，亦不把正式版注册项误报为测试版已注册。
+        // 绝不在启动时自动恢复或抢占正式版 Named Pipe，亦不把正式版注册项误报为测试版/隔离版已注册。
         s.ime.registered.set(false);
         s.ime.phase.set("blocked".into());
     } else {
@@ -1196,7 +1206,8 @@ fn ranking_status_note(
 pub fn panel(s: Studio) -> View {
     let t = theme();
 
-    let isolated_blocked = ime_isolation_block_reason().is_some();
+    let block_reason = ime_isolation_block_reason();
+    let isolated_blocked = block_reason.is_some();
 
     view()
         .gap(px(20.))
@@ -1236,13 +1247,14 @@ pub fn panel(s: Studio) -> View {
                         )
                         .disabled(move || isolated_blocked || s.ime.busy.get()),
                     )
-                    .tooltip(tip(if isolated_blocked {
-                        IME_ISOLATION_BLOCK_REASON
+                    .tooltip(tip(if let Some(reason) = block_reason {
+                        reason
                     } else {
                         "默认关闭的可选功能。开启后将下载拼音词库并请求一次 Windows 管理员授权，无需重启即可在语言栏切换；关闭后自动移除语言栏条目。"
                     })),
                 )
                 .when(isolated_blocked, |v| {
+                    let reason = block_reason.unwrap_or(IME_ISOLATION_BLOCK_REASON);
                     v.child(dynamic(move || {
                         let prod = s.ime.host_prod_registered.get();
                         let legacy_enabled = s.prefs.with(|p| p.ime.enabled);
@@ -1263,7 +1275,7 @@ pub fn panel(s: Studio) -> View {
                                 )
                             })
                             .child(
-                                line(IME_ISOLATION_BLOCK_REASON, 12., warn_fg)
+                                line(reason, 12., warn_fg)
                                     .line_height(nsh_core::LineHeight::Multiple(1.5)),
                             )
                             .when(legacy_enabled, |box_v| {
@@ -1586,23 +1598,39 @@ mod tests {
     #[test]
     fn ime_isolation_block_reason_tracks_product_id_dynamically() {
         assert_eq!(
-            ime_isolation_block_reason_for(sayit_sdk_host::host::PRODUCT_ID_NSH_BETA),
+            ime_isolation_block_reason_for(sayit_sdk_host::host::PRODUCT_ID_NSH_BETA, false),
             Some(IME_ISOLATION_BLOCK_REASON)
         );
         assert_eq!(
-            ime_isolation_block_reason_for(sayit_sdk_host::host::PRODUCT_ID_PRODUCTION),
+            ime_isolation_block_reason_for(sayit_sdk_host::host::PRODUCT_ID_PRODUCTION, true),
+            Some(IME_DATA_DIR_ISOLATION_BLOCK_REASON)
+        );
+        assert_eq!(
+            ime_isolation_block_reason_for(sayit_sdk_host::host::PRODUCT_ID_PRODUCTION, false),
             None
         );
         assert_eq!(
             ime_isolation_block_reason().is_some(),
             crate::ID == sayit_sdk_host::host::PRODUCT_ID_NSH_BETA
+                || crate::identity::is_isolated_data_dir()
         );
     }
 
     #[test]
     fn ime_lifecycle_blocks_system_registration_and_pipe_while_unisolated() {
-        let reason = ime_isolation_block_reason_for(sayit_sdk_host::host::PRODUCT_ID_NSH_BETA)
+        let reason = ime_isolation_block_reason_for(sayit_sdk_host::host::PRODUCT_ID_NSH_BETA, false)
             .expect("测试版产品 ID 必须处于隔离禁用状态");
+        let isolated_reason =
+            ime_isolation_block_reason_for(sayit_sdk_host::host::PRODUCT_ID_PRODUCTION, true)
+                .expect("独立数据目录模式必须处于隔离禁用状态");
+        assert!(matches!(
+            plan_ime_action(ImeLifecycleAction::StartupAutoRestore, isolated_reason),
+            ImeActionPlan::Blocked(_)
+        ));
+        assert!(matches!(
+            plan_ime_action(ImeLifecycleAction::Enable, isolated_reason),
+            ImeActionPlan::Blocked(_)
+        ));
 
         // 启动自动恢复、启用、重新部署全部受阻，绝不覆盖/抢占正式版。
         assert!(matches!(

@@ -3,9 +3,17 @@ use application::CaptionStyle;
 use broadcast::{copy_row, group_header};
 use std::time::Duration;
 
-// 与正式版共用绘制和 IPC 实现；发送端名与是否覆盖活跃发送端由产品身份决定。
-const PRESERVE_ACTIVE_SENDER: bool = crate::identity::SPOUT_PRESERVE_ACTIVE_SENDER;
-const SPOUT_SENDER_NAME: &str = crate::identity::SPOUT_SENDER_NAME;
+// 与正式版共用绘制和 IPC 实现；发送端名与是否覆盖活跃发送端由产品身份及隔离数据目录模式决定。
+fn preserve_active_sender() -> bool {
+    crate::identity::SPOUT_PRESERVE_ACTIVE_SENDER || crate::identity::is_isolated_data_dir()
+}
+fn spout_sender_name() -> &'static str {
+    if crate::identity::is_isolated_data_dir() {
+        "SayIt Live Captions (Isolated)"
+    } else {
+        crate::identity::SPOUT_SENDER_NAME
+    }
+}
 use crate::native_win::{RECREATE_TARGET, d2d, rgba, system_dpi};
 #[path = "../../src-tauri/src/desktop/native_win/spout.rs"]
 mod spout;

@@ -66,7 +66,13 @@ impl Default for Settings {
 }
 impl Settings {
     pub(crate) fn effective_port(&self) -> u16 {
-        self.overlay_port.filter(|&p| p >= 1024).unwrap_or(PORT)
+        self.overlay_port.filter(|&p| p >= 1024).unwrap_or_else(|| {
+            if crate::identity::is_isolated_data_dir() {
+                57322
+            } else {
+                PORT
+            }
+        })
     }
     fn account(&self) -> String {
         format!("obs:socket:{}:{}", self.host, self.port)

@@ -276,6 +276,11 @@ pub fn cli_or_env_data_dir() -> Option<PathBuf> {
     parse_cli_or_env_data_dir(std::env::args_os(), std::env::var_os("SAYIT_DATA_DIR"))
 }
 
+/// 是否处于通过 `--data-dir` 或 `SAYIT_DATA_DIR` 显式指定的隔离数据目录模式。
+pub fn is_isolated_data_dir() -> bool {
+    cli_or_env_data_dir().is_some()
+}
+
 #[cfg(windows)]
 fn windows_local_app_data_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")

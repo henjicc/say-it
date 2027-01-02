@@ -767,7 +767,8 @@ pub(crate) fn ensure_dev_api_started() -> Option<(String, String)> {
     if let Some(handle) = DEV_API_HANDLE.get() {
         return Some((handle.url.clone(), handle.token.clone()));
     }
-    let handle = start_dev_api_server(Some(DEV_API_PORT), true)?;
+    let preferred = (!crate::identity::is_isolated_data_dir()).then_some(DEV_API_PORT);
+    let handle = start_dev_api_server(preferred, true)?;
     let pair = (handle.url.clone(), handle.token.clone());
     let _ = DEV_API_HANDLE.set(handle);
     Some(pair)

@@ -511,7 +511,7 @@ fn stop_macos_legacy_bridge_socket_in(slot: &std::sync::Mutex<Option<LegacyBridg
 /// 使用 `--data-dir` / `SAYIT_DATA_DIR` 隔离模式时跳过加锁并返回 `Ok(())`。
 #[cfg(target_os = "macos")]
 pub fn acquire_macos_instance_lock() -> Result<(), ()> {
-    if identity::cli_or_env_data_dir().is_some() {
+    if identity::is_isolated_data_dir() {
         return Ok(());
     }
     acquire_macos_instance_lock_in(&macos_instance_lock_dir(), &MACOS_INSTANCE_LOCK)
@@ -521,7 +521,7 @@ pub fn acquire_macos_instance_lock() -> Result<(), ()> {
 /// 使随后误启动的旧 WebView 版被其单实例插件拦截并唤醒当前原生实例，避免双进程并发写库。
 #[cfg(target_os = "macos")]
 pub fn start_macos_legacy_bridge_socket() -> Result<(), LegacyBridgeBindError> {
-    if identity::IS_BETA || identity::cli_or_env_data_dir().is_some() {
+    if identity::IS_BETA || identity::is_isolated_data_dir() {
         return Ok(());
     }
     let tx = legacy_bridge_channel().0.clone();

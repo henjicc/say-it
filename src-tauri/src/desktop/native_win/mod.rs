@@ -24,5 +24,9 @@ pub(crate) mod spout;
 #[cfg(test)]
 pub(crate) mod subtitle;
 
-const PRESERVE_ACTIVE_SENDER: bool = false;
-const SPOUT_SENDER_NAME: &str = "SayIt Live Captions";
+fn preserve_active_sender() -> bool {
+    false
+}
+fn spout_sender_name() -> &'static str {
+    "SayIt Live Captions"
+}
