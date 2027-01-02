@@ -263,6 +263,10 @@ pub(crate) fn import_once(
             crate::services::apply_discovered_saved_keys_initial(&mut imported, &discovered);
         }
         grant_migrated_online_context(&mut imported, &state, is_first_webview_to_native);
+        grant_migrated_assistant_vision(&mut imported, &state, is_first_webview_to_native);
+        if imported != current {
+            imported.sync_vision_enabled_state();
+        }
         let pending =
             collect_pending_plugin_routes(&state, &imported, is_first_webview_to_native);
         if !pending.is_empty()
@@ -7187,6 +7191,38 @@ fn grant_migrated_online_context(
     true
 }
 
+fn formal_state_had_assistant_screen_vision(state: &Value) -> bool {
+    value_at(state, &["app_settings", "assistantPrefs"])
+        .or_else(|| value_at(state, &["assistant"]))
+        .and_then(|source| source.get("screenVisionEnabled"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// 仅在首次 WebView→Native 迁移且旧版明确开启了提问看屏截图时，将授权精确迁给迁移后当前选用的那个视觉问答模型；
+/// 旧版未开启、纯本地模式或选用模型无视觉能力时绝不授予授权。
+fn grant_migrated_assistant_vision(
+    imported: &mut Preferences,
+    state: &Value,
+    is_first_formal_import: bool,
+) -> bool {
+    if !is_first_formal_import
+        || !imported.assistant.screen_vision_enabled
+        || imported.execution == crate::application::ExecutionMode::Local
+        || !formal_state_had_assistant_screen_vision(state)
+    {
+        return false;
+    }
+    let Some(ask_svc) = imported.service(crate::engine::Task::Ask).cloned() else {
+        return false;
+    };
+    if !imported.ask_capabilities_for(&ask_svc).vision {
+        return false;
+    }
+    imported.grant_vision_consent(&ask_svc, true);
+    true
+}
+
 fn parse_unhashed_plugin_ref(raw: &str) -> Option<(String, String)> {
     let rest = raw.trim().strip_prefix("plugin:")?;
     let mut parts = rest.split(':');
@@ -11335,5 +11371,66 @@ mod tests {
         let backfilled: Preferences = serde_json::from_value(backfill_target).unwrap();
         assert!(backfilled.selection.extra_local_polish.is_empty());
         assert_eq!(backfilled.broadcast.overlay_port, None);
+    }
+
+    #[test]
+    fn migrated_assistant_vision_grants_only_active_model_when_old_enabled() {
+        use crate::application::{ExecutionMode, Service};
+        use crate::engine::Task;
+
+        let svc_v1 = Service {
+            id: "svc-gpt4o".into(),
+            endpoint: "https://api.openai.com/v1/chat/completions".into(),
+            model: "gpt-4o".into(),
+            ..Default::default()
+        };
+        let svc_v2 = Service {
+            id: "svc-claude".into(),
+            endpoint: "https://api.anthropic.com/v1/messages".into(),
+            model: "claude-sonnet-4".into(),
+            ..Default::default()
+        };
+
+        let make_imported = || {
+            let mut p = Preferences {
+                execution: ExecutionMode::Custom,
+                services: vec![svc_v1.clone(), svc_v2.clone()],
+                ..Default::default()
+            };
+            p.selection
+                .routes
+                .insert(Task::Ask.usage().into(), svc_v1.id.clone());
+            p
+        };
+
+        // 1. 旧版明确开启看屏：只授权迁移时选用的 gpt-4o，不授权其他视觉模型，重启收敛仍开启
+        let enabled_state = serde_json::json!({
+            "app_settings": { "assistantPrefs": { "screenVisionEnabled": true } }
+        });
+        let mut p1 = make_imported();
+        assert!(grant_migrated_assistant_vision(&mut p1, &enabled_state, true));
+        p1.sync_vision_enabled_state();
+        assert!(p1.assistant.screen_vision_enabled);
+        assert!(p1.active_ask_vision_authorized());
+        assert!(p1.has_vision_consent_for(&svc_v1));
+        assert!(!p1.has_vision_consent_for(&svc_v2));
+
+        // 2. 非首次 WebView->Native 迁移不补授权限
+        let mut p_repeat = make_imported();
+        assert!(!grant_migrated_assistant_vision(&mut p_repeat, &enabled_state, false));
+        p_repeat.sync_vision_enabled_state();
+        assert!(!p_repeat.assistant.screen_vision_enabled);
+
+        // 3. 旧版关闭看屏或未配置该字段：绝不授权，收敛后保持关闭
+        for state in [
+            serde_json::json!({ "app_settings": { "assistantPrefs": { "screenVisionEnabled": false } } }),
+            serde_json::json!({ "app_settings": { "assistantPrefs": {} } }),
+        ] {
+            let mut p = make_imported();
+            assert!(!grant_migrated_assistant_vision(&mut p, &state, true));
+            p.sync_vision_enabled_state();
+            assert!(!p.assistant.screen_vision_enabled);
+            assert!(!p.active_ask_vision_authorized());
+        }
     }
 }

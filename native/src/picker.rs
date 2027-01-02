@@ -599,13 +599,7 @@ impl Picker {
                         local_options(s, task)
                             .into_iter()
                             .find(|name| name == &selected)
-                            .unwrap_or_else(|| {
-                                if s.prefs.with(|p| p.execution != ExecutionMode::Local) {
-                                    services::FOLLOW.to_string()
-                                } else {
-                                    String::new()
-                                }
-                            })
+                            .unwrap_or_default()
                     })
             }
             Self::SubtitleModel => {

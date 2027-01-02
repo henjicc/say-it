@@ -6366,5 +6366,29 @@
   "未识别到可用于对齐的语音内容": [
     "未辨識到可用於對齊的語音內容",
     "No speech content was recognized for alignment"
+  ],
+  "请先配置可用的选区编辑模型。": [
+    "請先設定可用的選區編輯模型。",
+    "Please configure an available selection-edit model first."
+  ],
+  "确认恢复为内置默认规则吗？这会清空你添加的所有自定义规则（包含查找替换和正则规则），且无法撤销。": [
+    "確認恢復為內建預設規則嗎？這會清空你新增的所有自訂規則（包含尋找取代與正規表示式規則），且無法復原。",
+    "Restore the built-in default rules? All custom find-and-replace and regex rules you added will be permanently cleared."
+  ],
+  "当前选区改写来自本地模型，暂不支持向云端问答模型追问或补充。": [
+    "目前選區改寫來自本機模型，暫不支援向雲端問答模型追問或補充。",
+    "This selection edit used a local model; follow-ups to a cloud Q&A model are disabled to keep your text local."
+  ],
+  "选区编辑当前使用本地模型，请先在本地模型中下载并启用 SayIt Polish v2.2": [
+    "選區編輯目前使用本機模型，請先在本機模型中下載並啟用 SayIt Polish v2.2",
+    "Selection Edit is set to a local model. Download and enable SayIt Polish v2.2 under Local Models first."
+  ],
+  "翻译输入当前使用本地模型，请先在本地模型中下载并启用 SayIt Polish v2.2": [
+    "翻譯輸入目前使用本機模型，請先在本機模型中下載並啟用 SayIt Polish v2.2",
+    "Voice Translation is set to a local model. Download and enable SayIt Polish v2.2 under Local Models first."
+  ],
+  "无法确认当前输入框安全状态，已取消选区编辑": [
+    "無法確認目前輸入框安全狀態，已取消選區編輯",
+    "Unable to verify whether the current input field is protected; selection edit was cancelled."
   ]
 }

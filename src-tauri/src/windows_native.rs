@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use windows::core::w;
@@ -263,34 +264,79 @@ impl ClipboardSnapshot {
     }
 }
 
-/// 粘贴线程从备份到还原完成一直持有这把锁；其他要读写剪贴板的地方先调用
-/// `wait_clipboard_restored`，免得读到注入的文字，或被随后的还原覆盖。
-/// 所有粘贴在专用线程上排队，下一次粘贴备份剪贴板时，上一次的还原一定已经做完；
-/// 调用方在按下粘贴键后就返回，胶囊与结束音不必等还原。
+/// 粘贴与选区剪贴板事务共享这把锁；从备份到还原全程持有，其他要读写剪贴板的地方先等待或持锁，
+/// 防止读到瞬态内容或被迟到还原覆盖。
 static CLIPBOARD_RESTORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CLIPBOARD_OP_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn wait_clipboard_restored() {
     drop(CLIPBOARD_RESTORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+}
+
+#[allow(dead_code)]
+pub(crate) fn clipboard_op_epoch() -> u64 {
+    CLIPBOARD_OP_EPOCH.load(Ordering::Acquire)
 }
 
 // 供 native crate 通过 #[path] 复用剪贴板全格式备份/恢复；待 src-tauri 移除或统一 crate 后删除 allow。
 #[allow(dead_code)]
 pub(crate) struct ClipboardBackup(ClipboardSnapshot);
 
-// 供 native crate 通过 #[path] 复用，待统一 crate 后删除 allow。
+// Windows 剪贴板内存/GDI 句柄属于进程级对象；ClipboardBackup 独占所有权且仅在单线程内读写或释放。
+unsafe impl Send for ClipboardBackup {}
+
+/// 持有 `CLIPBOARD_RESTORE` 互斥锁的剪贴板事务：内部方法直接操作剪贴板，绝不重入加锁，避免死锁。
 #[allow(dead_code)]
-pub(crate) fn backup_clipboard_snapshot() -> Result<ClipboardBackup, String> {
-    wait_clipboard_restored();
-    let clipboard = ClipboardGuard::open(HWND::default())?;
-    ClipboardSnapshot::capture(&clipboard).map(ClipboardBackup)
+pub(crate) struct ClipboardTransaction {
+    _guard: MutexGuard<'static, ()>,
+    epoch: u64,
 }
 
-// 供 native crate 通过 #[path] 复用，待统一 crate 后删除 allow。
 #[allow(dead_code)]
-pub(crate) fn restore_clipboard_snapshot(backup: ClipboardBackup) -> Result<(), String> {
-    wait_clipboard_restored();
+impl ClipboardTransaction {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(crate) fn capture_snapshot(&self) -> Result<ClipboardBackup, String> {
+        let clipboard = ClipboardGuard::open(HWND::default())?;
+        ClipboardSnapshot::capture(&clipboard).map(ClipboardBackup)
+    }
+
+    pub(crate) fn restore_snapshot(&self, backup: ClipboardBackup) -> Result<(), String> {
+        let clipboard = ClipboardGuard::open(HWND::default())?;
+        backup.0.restore(&clipboard)
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn begin_clipboard_transaction() -> ClipboardTransaction {
+    let guard = CLIPBOARD_RESTORE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let epoch = CLIPBOARD_OP_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    ClipboardTransaction {
+        _guard: guard,
+        epoch,
+    }
+}
+
+/// 善后线程在重新获取互斥锁后，仅当本程序期间未发起其他剪贴板操作且 `verify()` 确认可安全恢复时才写回原剪贴板。
+#[allow(dead_code)]
+pub(crate) fn try_restore_clipboard_if_epoch(
+    expected_epoch: u64,
+    backup: ClipboardBackup,
+    verify: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    let _guard = CLIPBOARD_RESTORE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if CLIPBOARD_OP_EPOCH.load(Ordering::Acquire) != expected_epoch || !verify() {
+        return Ok(false);
+    }
     let clipboard = ClipboardGuard::open(HWND::default())?;
-    backup.0.restore(&clipboard)
+    backup.0.restore(&clipboard)?;
+    Ok(true)
 }
 
 /// 目标软件读到文字之前不能还原，否则它读到的是用户原来的内容，听写结果丢失。目标软件繁忙或
@@ -631,7 +677,10 @@ pub(crate) fn write_clipboard_text(text: &str) -> Check {
     if text.contains('\0') {
         return Err("待写入剪贴板的文本包含空字符".into());
     }
-    wait_clipboard_restored();
+    let _guard = CLIPBOARD_RESTORE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    CLIPBOARD_OP_EPOCH.fetch_add(1, Ordering::AcqRel);
     let _clipboard = ClipboardGuard::open(HWND::default())?;
     unsafe {
         EmptyClipboard().map_err(|error| format!("清空 Windows 剪贴板失败：{error}"))?;
@@ -815,6 +864,7 @@ fn run_paste_worker(
 
 fn process_paste_job(window: HWND, job: PasteJob) {
     let _restoring = CLIPBOARD_RESTORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    CLIPBOARD_OP_EPOCH.fetch_add(1, Ordering::AcqRel);
     // 每次粘贴各自初始化、还原后释放 OLE，不常驻单线程套间。
     let ole = unsafe { OleInitialize(None) }
         .map(|()| OleGuard)

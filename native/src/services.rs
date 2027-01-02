@@ -1083,6 +1083,22 @@ pub(crate) fn service_ask_capabilities(service: &Service, tts: bool) -> AskCapab
 pub const DICTATION_POLISH: &str = "语音输入整理";
 pub const DEFAULT_MODEL: &str = "默认大模型";
 pub const FOLLOW: &str = "跟随默认大模型";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TaskRoute<'a> {
+    Local,
+    Online(&'a Service),
+}
+
+/// 判断服务端点是否指向本机回环地址（非 ACP/插件且 host 为 localhost / 127.0.0.1 / ::1）。
+pub(crate) fn is_local_endpoint(endpoint: &str) -> bool {
+    !endpoint.starts_with("acp:")
+        && !endpoint.starts_with("plugin:")
+        && reqwest::Url::parse(endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+}
 impl Preferences {
     pub(crate) fn service_adapter_for(&self, service: &Service) -> &'static str {
         if let Some(pid) = service.provider_id.as_deref()
@@ -1506,6 +1522,7 @@ impl Preferences {
     pub(crate) fn change_models(&mut self, change: impl FnOnce(&mut Self)) -> bool {
         let before = self.caption_service_id().map(str::to_owned);
         let dictation = self.dictation_service().cloned();
+        let was_context_enabled = self.context_enabled();
         let before_ask_scope = self
             .service(Task::Ask)
             .map(|s| self.vision_consent_scope(s));
@@ -1530,17 +1547,26 @@ impl Preferences {
         if !same_dictation {
             let new_svc = self.dictation_service().cloned();
             let explicitly_approved = match (&self.read_context, new_svc.as_ref()) {
-                (crate::context::Permission::Online(approved), Some(cur)) => approved.same_target(cur),
+                (crate::context::Permission::Online(approved), Some(cur)) => {
+                    approved.same_target(cur)
+                }
                 _ => false,
             };
-            if !explicitly_approved {
-                if self.context_online_notice_dismissed && self.context_enabled() {
+            let switched_to_local = new_svc.is_none()
+                && self.dictation_route().is_none()
+                && self.execution != ExecutionMode::Cloud;
+            // 仅当回调前看屏已开启且回调未显式将其关闭（仍非 Permission::Off）时，才允许保留逻辑改写授权。
+            let keep_context =
+                was_context_enabled && self.read_context != crate::context::Permission::Off;
+            if switched_to_local {
+                self.polish_consent = None;
+                if keep_context {
+                    self.read_context = crate::context::Permission::WindowLocal;
+                }
+            } else if !explicitly_approved {
+                if self.context_online_notice_dismissed && keep_context {
                     if let Some(cur) = new_svc.clone() {
                         self.read_context = crate::context::Permission::Online(cur);
-                    } else if self.dictation_route().is_none()
-                        && self.execution != ExecutionMode::Cloud
-                    {
-                        self.read_context = crate::context::Permission::WindowLocal;
                     } else {
                         self.clear_polish_access();
                     }
@@ -1971,6 +1997,24 @@ impl Preferences {
             return None;
         }
         svc
+    }
+    /// 任务模型路由的单一事实源（快捷键、自动意图、回答窗、设置页统一遵循 `uses_service(task)`）：
+    /// 走本地时返回 `Ok(TaskRoute::Local)`，绝不改发云端；走云端时返回对应服务或报错。
+    pub(crate) fn resolve_task_route(&self, task: Task) -> Result<TaskRoute<'_>, &'static str> {
+        if !self.uses_service(task) {
+            return Ok(TaskRoute::Local);
+        }
+        if let Some(svc) = self.service(task) {
+            return Ok(TaskRoute::Online(svc));
+        }
+        if task == Task::Edit
+            && self.execution == ExecutionMode::Cloud
+            && !self.selection.routes.contains_key(Task::Edit.usage())
+            && let Some(svc) = self.service(Task::Ask)
+        {
+            return Ok(TaskRoute::Online(svc));
+        }
+        Err("请重新选择模型")
     }
     pub(crate) fn resolve_service(&self, id: &str) -> Option<&Service> {
         if id == FOLLOW {
@@ -6327,5 +6371,228 @@ pub(crate) mod tests {
 
         // 无碰撞时保持原标题不变
         assert_eq!(p.service_display_title(&solo), solo.title());
+    }
+
+    #[test]
+    fn edit_route_never_leaks_local_selection_edit_to_cloud() {
+        let ask_svc = Service {
+            id: "svc-ask".into(),
+            endpoint: "https://api.example.invalid/v1/chat/completions".into(),
+            model: "cloud-ask".into(),
+            ..Default::default()
+        };
+        let dict_svc = Service {
+            id: "svc-dict".into(),
+            endpoint: "https://api.example.invalid/v1/chat/completions".into(),
+            model: "cloud-dict".into(),
+            ..Default::default()
+        };
+        let edit_svc = Service {
+            id: "svc-edit".into(),
+            endpoint: "https://api.example.invalid/v1/chat/completions".into(),
+            model: "cloud-edit".into(),
+            ..Default::default()
+        };
+
+        // 1. 纯本地模式即使 services 列表有云端服务，也必须走本地
+        let mut local_p = Preferences {
+            execution: ExecutionMode::Local,
+            services: vec![ask_svc.clone(), dict_svc.clone()],
+            ..Default::default()
+        };
+        local_p
+            .selection
+            .routes
+            .insert(Task::Ask.usage().into(), ask_svc.id.clone());
+        assert_eq!(local_p.resolve_task_route(Task::Edit), Ok(TaskRoute::Local));
+        assert_eq!(
+            local_p.resolve_task_route(Task::Translate),
+            Ok(TaskRoute::Local)
+        );
+
+        // 2. 自定义模式：选区编辑/翻译未配置云端路由（无论是否显式写入 assistant_models），都必须走本地绝不改发云端听写模型
+        let mut custom_local = Preferences {
+            execution: ExecutionMode::Custom,
+            services: vec![ask_svc.clone(), dict_svc.clone()],
+            ..Default::default()
+        };
+        custom_local
+            .selection
+            .routes
+            .insert(Task::Ask.usage().into(), ask_svc.id.clone());
+        custom_local
+            .selection
+            .routes
+            .insert(DICTATION_POLISH.into(), dict_svc.id.clone());
+        assert_eq!(
+            custom_local.resolve_task_route(Task::Edit),
+            Ok(TaskRoute::Local)
+        );
+        assert_eq!(
+            custom_local.resolve_task_route(Task::Translate),
+            Ok(TaskRoute::Local)
+        );
+
+        // 3. 自定义模式显式指定云端服务时走对应云端服务；删掉该服务后回落本地
+        custom_local
+            .selection
+            .routes
+            .insert(Task::Edit.usage().into(), edit_svc.id.clone());
+        custom_local.services.push(edit_svc.clone());
+        assert_eq!(
+            custom_local.resolve_task_route(Task::Edit),
+            Ok(TaskRoute::Online(&edit_svc))
+        );
+        custom_local.remove_service(&edit_svc.id);
+        assert_eq!(
+            custom_local.resolve_task_route(Task::Edit),
+            Ok(TaskRoute::Local)
+        );
+
+        // 4. 纯云端模式：未指定选区编辑模型且无默认模型时可沿用问答模型；显式指定云端模型时严格使用该模型
+        let mut cloud_p = Preferences {
+            execution: ExecutionMode::Cloud,
+            services: vec![ask_svc.clone(), edit_svc.clone()],
+            ..Default::default()
+        };
+        cloud_p
+            .selection
+            .routes
+            .insert(Task::Ask.usage().into(), ask_svc.id.clone());
+        assert_eq!(
+            cloud_p.resolve_task_route(Task::Edit),
+            Ok(TaskRoute::Online(&ask_svc))
+        );
+        cloud_p
+            .selection
+            .routes
+            .insert(Task::Edit.usage().into(), edit_svc.id.clone());
+        assert_eq!(
+            cloud_p.resolve_task_route(Task::Edit),
+            Ok(TaskRoute::Online(&edit_svc))
+        );
+    }
+
+    #[test]
+    fn closing_screen_context_in_change_models_never_reopens() {
+        let svc_a = Service {
+            id: "svc-a".into(),
+            endpoint: "https://api.example.invalid/v1/chat/completions".into(),
+            model: "model-a".into(),
+            ..Default::default()
+        };
+        let svc_b = Service {
+            id: "svc-b".into(),
+            endpoint: "https://api.example.invalid/v1/chat/completions".into(),
+            model: "model-b".into(),
+            ..Default::default()
+        };
+
+        // 1. 在线 A -> 在线 B，弹窗中勾选「不再提醒」并点「关闭看屏并切换」：绝不可重新打开
+        let mut p1 = Preferences {
+            execution: ExecutionMode::Custom,
+            polish: true,
+            services: vec![svc_a.clone(), svc_b.clone()],
+            read_context: crate::context::Permission::Online(svc_a.clone()),
+            context_online_notice_dismissed: false,
+            ..Default::default()
+        };
+        p1.selection
+            .routes
+            .insert(DICTATION_POLISH.into(), svc_a.id.clone());
+        p1.change_models(|prefs| {
+            prefs.context_online_notice_dismissed = true;
+            prefs
+                .selection
+                .routes
+                .insert(DICTATION_POLISH.into(), svc_b.id.clone());
+            prefs.clear_context_access();
+        });
+        assert_eq!(p1.read_context, crate::context::Permission::Off);
+        assert!(!p1.context_enabled());
+
+        // 2. 本地 -> 在线 B，弹窗中勾选「不再提醒」并点「关闭看屏并切换」：绝不可重新打开
+        let mut p2 = Preferences {
+            execution: ExecutionMode::Custom,
+            polish: true,
+            services: vec![svc_b.clone()],
+            read_context: crate::context::Permission::WindowLocal,
+            context_online_notice_dismissed: false,
+            ..Default::default()
+        };
+        p2.change_models(|prefs| {
+            prefs.context_online_notice_dismissed = true;
+            prefs
+                .selection
+                .routes
+                .insert(DICTATION_POLISH.into(), svc_b.id.clone());
+            prefs.clear_context_access();
+        });
+        assert_eq!(p2.read_context, crate::context::Permission::Off);
+        assert!(!p2.context_enabled());
+
+        // 3. 在线 A -> 本地，回调显式关闭看屏：绝不可重新写回 WindowLocal
+        let mut p3 = Preferences {
+            execution: ExecutionMode::Custom,
+            polish: true,
+            services: vec![svc_a.clone()],
+            read_context: crate::context::Permission::Online(svc_a.clone()),
+            context_online_notice_dismissed: true,
+            ..Default::default()
+        };
+        p3.selection
+            .routes
+            .insert(DICTATION_POLISH.into(), svc_a.id.clone());
+        p3.change_models(|prefs| {
+            prefs.selection.routes.remove(DICTATION_POLISH);
+            prefs.clear_context_access();
+        });
+        assert_eq!(p3.read_context, crate::context::Permission::Off);
+        assert!(!p3.context_enabled());
+    }
+
+    #[test]
+    fn switching_dictation_polish_to_local_keeps_screen_context_and_new_online_requires_consent() {
+        let svc_a = Service {
+            id: "svc-a".into(),
+            endpoint: "https://api.example.invalid/v1/chat/completions".into(),
+            model: "model-a".into(),
+            ..Default::default()
+        };
+        let svc_b = Service {
+            id: "svc-b".into(),
+            endpoint: "https://api.example.invalid/v1/chat/completions".into(),
+            model: "model-b".into(),
+            ..Default::default()
+        };
+        let mut p = Preferences {
+            execution: ExecutionMode::Custom,
+            polish: true,
+            services: vec![svc_a.clone(), svc_b.clone()],
+            read_context: crate::context::Permission::Online(svc_a.clone()),
+            context_online_notice_dismissed: false,
+            ..Default::default()
+        };
+        p.selection
+            .routes
+            .insert(DICTATION_POLISH.into(), svc_a.id.clone());
+        assert!(p.context_enabled());
+
+        // 在线模型切回本地模型：不关闭看屏，自动切为 WindowLocal
+        p.change_models(|prefs| {
+            prefs.selection.routes.remove(DICTATION_POLISH);
+        });
+        assert!(p.context_enabled());
+        assert_eq!(p.read_context, crate::context::Permission::WindowLocal);
+
+        // 从本地切到未确认的新在线模型（未勾选不再提醒）：必须关闭看屏，不得放宽
+        p.change_models(|prefs| {
+            prefs
+                .selection
+                .routes
+                .insert(DICTATION_POLISH.into(), svc_b.id.clone());
+        });
+        assert!(!p.context_enabled());
+        assert_eq!(p.read_context, crate::context::Permission::Off);
     }
 }

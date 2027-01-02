@@ -93,9 +93,8 @@ fn reading_switch(s: Studio, label: &'static str) -> View {
     .disabled(move || {
         s.mode_locked()
             || s.prefs.with(|p| {
-                !p.polish
-                    || ((p.execution == ExecutionMode::Cloud || p.dictation_route().is_some())
-                        && p.dictation_service().is_none())
+                (p.execution == ExecutionMode::Cloud || p.dictation_route().is_some())
+                    && p.dictation_service().is_none()
             })
     })
 }
@@ -109,7 +108,7 @@ fn privacy_switch(s: Studio, label: &'static str) -> View {
             s.prefs.update(|p| p.allow_unredacted = !p.allow_unredacted);
         },
     )
-    .disabled(move || s.mode_locked() || !s.prefs.with(|p| p.polish && p.context_enabled()))
+    .disabled(move || s.mode_locked() || !s.prefs.with(Preferences::context_enabled))
 }
 
 pub fn guide_draft(
@@ -622,7 +621,9 @@ fn apply_screen_notice_choice(
                     if let Some(next_ctx) = target_context {
                         if keep_screen_context {
                             prof.screen_context = next_ctx;
-                            prof.screen_context_approved_service = if next_ctx == Some(true) {
+                            prof.screen_context_approved_service = if next_ctx == Some(true)
+                                || (next_ctx.is_none() && prof.llm_route.is_some())
+                            {
                                 target_service_id
                             } else {
                                 None
@@ -631,12 +632,14 @@ fn apply_screen_notice_choice(
                     } else {
                         prof.llm_route = route_value;
                         if keep_screen_context {
-                            prof.screen_context_approved_service = if prof.screen_context == Some(true)
-                            {
-                                target_service_id
-                            } else {
-                                None
-                            };
+                            prof.screen_context_approved_service =
+                                if prof.screen_context == Some(true)
+                                    || (prof.screen_context.is_none() && prof.llm_route.is_some())
+                                {
+                                    target_service_id
+                                } else {
+                                    None
+                                };
                         } else {
                             prof.screen_context = Some(false);
                             prof.screen_context_approved_service = None;

@@ -2893,6 +2893,9 @@ fn profile_item(
                                                     return;
                                                 }
                                                 update_profile(s, &pid.get(), |prof| {
+                                                    if prof.llm_route != next_route {
+                                                        prof.screen_context_approved_service = None;
+                                                    }
                                                     prof.llm_route = next_route;
                                                 });
                                             },

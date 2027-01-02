@@ -331,32 +331,38 @@ pub fn bind(s: Studio) {
             if s.exiting.get() || *mon_rx.borrow() != MonitorState::Active {
                 continue;
             }
-            if running.get() {
-                match platform::ensure_enabled() {
-                    Ok(()) => {
-                        if s.gesture_error.with_untracked(Option::is_some) {
-                            let _ = s.gesture_error.try_set(None);
-                        }
-                    }
-                    Err(e) => {
-                        let on_rapid = s
-                            .prefs
-                            .with_untracked(|p| p.mouse_gesture.rapid && !p.mouse_gesture.shake);
-                        let _ = s.gesture_error.try_set(Some((on_rapid, e)));
+            let want = s.prefs.with_untracked(|p| {
+                if p.needs_setup {
+                    Options::default()
+                } else {
+                    p.mouse_gesture
+                }
+            });
+            let mut is_running = running.get();
+            let poll = poll_monitor_tick(
+                &mut is_running,
+                want.active(),
+                platform::ensure_enabled,
+                platform::stop,
+                || configure(want, false, tx_mon.clone()),
+            );
+            running.replace(is_running);
+            match poll {
+                PollOutcome::Healthy => {
+                    if s.gesture_error.with_untracked(Option::is_some) {
+                        let _ = s.gesture_error.try_set(None);
                     }
                 }
-            } else {
-                let want = s.prefs.with_untracked(|p| {
-                    if p.needs_setup {
-                        Options::default()
-                    } else {
-                        p.mouse_gesture
-                    }
-                });
-                if want.active() && configure(want, false, tx_mon.clone()).is_ok() {
-                    running.replace(true);
+                PollOutcome::Recovered => {
                     let _ = s.gesture_error.try_set(None);
                 }
+                PollOutcome::Failed(e) => {
+                    let on_rapid = s
+                        .prefs
+                        .with_untracked(|p| p.mouse_gesture.rapid && !p.mouse_gesture.shake);
+                    let _ = s.gesture_error.try_set(Some((on_rapid, e)));
+                }
+                PollOutcome::Idle => {}
             }
         }
     });
@@ -365,6 +371,59 @@ pub fn bind(s: Studio) {
             handle(s, trigger).await
         }
     });
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PollOutcome {
+    Healthy,
+    Recovered,
+    Failed(String),
+    Idle,
+}
+
+pub(super) fn poll_monitor_tick(
+    running: &mut bool,
+    want_active: bool,
+    ensure: impl FnOnce() -> Result<(), String>,
+    stop: impl FnOnce(),
+    restart: impl FnOnce() -> Result<(), String>,
+) -> PollOutcome {
+    if *running {
+        match ensure() {
+            Ok(()) => PollOutcome::Healthy,
+            Err(e) => {
+                // EventTap/钩子失效时必须先停止并清除运行标记，下一轮轮询才能在重获权限后自动重建。
+                stop();
+                *running = false;
+                PollOutcome::Failed(e)
+            }
+        }
+    } else if want_active {
+        match restart() {
+            Ok(()) => {
+                *running = true;
+                PollOutcome::Recovered
+            }
+            Err(e) => PollOutcome::Failed(e),
+        }
+    } else {
+        PollOutcome::Idle
+    }
+}
+
+pub(super) fn resolve_gesture_target(
+    inline_trial: bool,
+    event_target: Option<Target>,
+    current_fg: Option<Target>,
+) -> Option<Option<Target>> {
+    if inline_trial {
+        return Some(None);
+    }
+    match event_target {
+        Some(v) => current_fg.is_some_and(|now| now.same_window(v)).then_some(Some(v)),
+        // 桌面空白处或无外部前景窗口时仍允许手势触发，以空目标走剪贴板兜底。
+        None => Some(Some(Target::empty())),
+    }
 }
 
 fn configure(
@@ -470,14 +529,10 @@ async fn handle(s: Studio, event: Trigger) {
         crate::orb::show_busy_at(s, orb_pos);
         return;
     }
-    let target = if inline_trial { None } else { event.target };
-    let available = move || match target {
-        Some(v) => Target::foreground().is_some_and(|now| now.same_window(v)),
-        None => inline_trial,
-    };
-    if !available() {
+    let Some(target) = resolve_gesture_target(inline_trial, event.target, Target::foreground())
+    else {
         return;
-    }
+    };
     let start = move || {
         if let Some(target) = target {
             delivery::start_external(s, target, event.origin)
@@ -649,4 +704,73 @@ pub fn controls(s: Studio, pro: bool) -> View {
                 }
             },
         ))
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod tests {
+    use super::runtime::{PollOutcome, poll_monitor_tick, resolve_gesture_target};
+    use crate::delivery::Target;
+
+    #[test]
+    fn gesture_target_allows_empty_desktop_and_rejects_stale_window() {
+        // 桌面空白处 / 无外部前景窗口时返回空目标走剪贴板兜底
+        assert_eq!(
+            resolve_gesture_target(false, None, None),
+            Some(Some(Target::empty()))
+        );
+        // 内联试听区走 None
+        assert_eq!(resolve_gesture_target(true, None, None), Some(None));
+        // 外部目标窗口已失焦时拒绝触发
+        let t = Target::empty();
+        assert_eq!(resolve_gesture_target(false, Some(t), None), None);
+    }
+
+    #[test]
+    fn monitor_poll_stops_failed_tap_and_recovers_after_permission_restored() {
+        let mut running = true;
+        let mut stopped = 0usize;
+        let mut restarted = 0usize;
+
+        // 权限撤销导致 ensure_enabled 失败：必须停止旧监听并清 running
+        let first = poll_monitor_tick(
+            &mut running,
+            true,
+            || Err("未授予输入监控权限".into()),
+            || stopped += 1,
+            || Ok(()),
+        );
+        assert_eq!(first, PollOutcome::Failed("未授予输入监控权限".into()));
+        assert!(!running);
+        assert_eq!(stopped, 1);
+
+        // 尚未重授权限时，轮询尝试重建仍保持未运行
+        let second = poll_monitor_tick(
+            &mut running,
+            true,
+            || Ok(()),
+            || stopped += 1,
+            || {
+                restarted += 1;
+                Err("仍无权限".into())
+            },
+        );
+        assert_eq!(second, PollOutcome::Failed("仍无权限".into()));
+        assert!(!running);
+        assert_eq!(restarted, 1);
+
+        // 权限重新授予后，下一轮 1 秒轮询自动重建恢复
+        let third = poll_monitor_tick(
+            &mut running,
+            true,
+            || Ok(()),
+            || stopped += 1,
+            || {
+                restarted += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(third, PollOutcome::Recovered);
+        assert!(running);
+        assert_eq!(restarted, 2);
+    }
 }

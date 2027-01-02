@@ -642,7 +642,6 @@ pub(crate) fn pending_summary(s: Studio) -> Option<PendingSummary> {
         && s.prefs.with(|p| {
             p.context_enabled()
                 || p.active_ask_vision_authorized()
-                || p.assistant.screen_vision_enabled
         });
     let mac_mic_denied =
         cfg!(target_os = "macos") && crate::onboarding::microphone_permission_denied();

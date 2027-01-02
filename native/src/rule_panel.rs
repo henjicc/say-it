@@ -38,8 +38,56 @@ struct List {
     target: Target,
     expanded: Signal<Option<String>>,
     bulk: Signal<Option<bool>>,
+    confirm_reset: Signal<bool>,
+    /// 整体替换规则表（恢复默认 / 批量保存）时递增，用独立原子计数脱离 signal 销毁顺序，作废未提交旧草稿。
+    revision: Stored<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     query: Signal<String>,
     limit: Signal<usize>,
+}
+
+fn commit_rule_draft_if_current(
+    captured_rev: u64,
+    current_rev: u64,
+    p: &mut application::Preferences,
+    target: Target,
+    rule_id: &str,
+    read: fn(&LocalRule) -> String,
+    write: fn(&mut LocalRule, String),
+    next: String,
+) -> Result<bool, String> {
+    if captured_rev != current_rev {
+        return Ok(false);
+    }
+    apply_rule_field_edit(p, target, rule_id, read, write, next)
+}
+
+fn apply_rule_field_edit(
+    p: &mut application::Preferences,
+    target: Target,
+    rule_id: &str,
+    read: fn(&LocalRule) -> String,
+    write: fn(&mut LocalRule, String),
+    next: String,
+) -> Result<bool, String> {
+    let Some(idx) = target.rules(p).iter().position(|r| r.id == rule_id) else {
+        return Ok(false);
+    };
+    let mut rule = target.rules(p)[idx].clone();
+    if read(&rule) == next {
+        return Ok(false);
+    }
+    write(&mut rule, next);
+    if target == Target::SubtitleFilter
+        && rule.is_find_mode()
+        && !rule.find.trim().is_empty()
+        && normalize_fuzzy_key(&rule.find).is_empty()
+    {
+        return Err("查找词至少需要包含一个有效文字或字母数字".into());
+    }
+    validate_local_rule(&rule)?;
+    target.rules_mut(p)[idx] = rule;
+    target.finish_edit(p);
+    Ok(true)
 }
 #[derive(Clone, Copy)]
 struct Item {
@@ -62,23 +110,57 @@ impl Item {
     fn field(self,name:&'static str,read:fn(&LocalRule)->String,write:fn(&mut LocalRule,String))->View{
         let draft=signal(None::<String>);
         let error=signal(String::new());
+        let revision_arc = self.list.revision.get();
+        let captured_rev = revision_arc.load(std::sync::atomic::Ordering::Acquire);
+        let revision_commit = revision_arc.clone();
+        let rule_id = self.id.get();
+        let rule_id_commit = rule_id.clone();
         let commit=move||{
             let Some(next)=draft.get_untracked() else{return};
-            let Some(mut rule)=self.list.s.prefs.with_untracked(|p|self.list.target.rules(p).get(self.i).filter(|r|self.id.with(|id|id==&r.id)).cloned()) else{
-                draft.set(None);error.set(String::new());return
-            };
-            if read(&rule)==next{draft.set(None);error.set(String::new());return}
-            write(&mut rule,next);
-            if self.list.target==Target::SubtitleFilter && rule.is_find_mode() && !rule.find.trim().is_empty() && normalize_fuzzy_key(&rule.find).is_empty() {
-                error.set("查找词至少需要包含一个有效文字或字母数字".into());return
+            let current_rev = revision_commit.load(std::sync::atomic::Ordering::Acquire);
+            let mut result = Ok(false);
+            self.list.s.prefs.update(|p| {
+                result = commit_rule_draft_if_current(
+                    captured_rev,
+                    current_rev,
+                    p,
+                    self.list.target,
+                    &rule_id_commit,
+                    read,
+                    write,
+                    next,
+                );
+            });
+            match result {
+                Ok(_) => {
+                    draft.set(None);
+                    error.set(String::new());
+                }
+                Err(e) => error.set(e),
             }
-            if let Err(e)=validate_local_rule(&rule){error.set(e);return}
-            self.change(|r|*r=rule);
-            draft.set(None);
-            error.set(String::new())
         };
+        let s_cleanup = self.list.s;
+        let target_cleanup = self.list.target;
+        cleanup(move || {
+            let current_rev = revision_arc.load(std::sync::atomic::Ordering::Acquire);
+            if let Some(Some(next)) = draft.try_get() {
+                s_cleanup.prefs.update(|p| {
+                    let _ = commit_rule_draft_if_current(
+                        captured_rev,
+                        current_rev,
+                        p,
+                        target_cleanup,
+                        &rule_id,
+                        read,
+                        write,
+                        next,
+                    );
+                });
+            }
+        });
         let is_regex = name == "正则表达式";
         let is_mono = is_regex || name == "留空 = 删除";
+        let commit_submit = commit.clone();
         view().flex_1().min_w(px(0.)).child(
             editor(name,name.to_owned(),28.,move||draft.get().unwrap_or_else(||self.read(read)),move|v|{error.set(String::new());draft.set(Some(v.into()))})
             .when(is_mono, |v| v.font_family(MONO_FONT))
@@ -89,7 +171,7 @@ impl Item {
                     rgb(if invalid { theme().err } else { theme().edge }).into()
                 })
             })
-            .text_size(px(12.)).py(px(3.)).px(px(9.)).rounded(px(6.)).on_blur(commit).on_submit(move|_:&str|commit()))
+            .text_size(px(12.)).py(px(3.)).px(px(9.)).rounded(px(6.)).on_blur(commit).on_submit(move|_:&str|commit_submit()))
         .child(when(move||!error.with(String::is_empty),move||text(move||crate::i18n::t(&error.get()).into_owned()).text_size(px(12.)).text_color(rgb(theme().err))))
     }
     fn flag(self,flag:char,title:&'static str)->View{
@@ -258,12 +340,7 @@ impl List{
             .child(control(if find{"批量文本编辑"}else{"批量编辑正则"},"M5 2h10l4 4v16H5zM8 11h8M8 15h8M8 19h5M14 2v5h5",Box::new(move||{self.bulk.set(Some(find))})))
             .when(!find && !filter_mode,|v|v.child(view().flex_1()).child(
                 action("恢复内置默认",move||{
-                    self.reset();
-                    self.s.prefs.update(|p|{
-                        if self.target == Target::Dictation {
-                            p.rule_table = CATALOG.defaults.clone();
-                        }
-                    });
+                    self.confirm_reset.set(true);
                 })
                 .h(px(28.))
                 .px(px(10.))
@@ -293,6 +370,9 @@ impl List{
                 error.set(format!("字幕过滤规则最多 {MAX_FILTER_RULES} 条（当前 {} 条），请删减后再保存。", next.len()));
                 return
             }
+            // 先递增修订号作废外层所有未提交旧草稿，防止后续卸载 cleanup 把旧值反写覆盖批量结果。
+            self.revision
+                .with(|rev| rev.fetch_add(1, std::sync::atomic::Ordering::AcqRel));
             self.reset();
             self.s.prefs.update(|p|{
                 *self.target.rules_mut(p)=next;
@@ -536,11 +616,33 @@ pub fn panel(s:Studio, dictation:bool)->View{
                 Some("rulefind")=>s.prefs.with_untracked(|p|p.rule_table.iter().find(|r|r.is_find_mode()).map(|r|r.id.clone())),
                 _=>None
             };
-            let list=List{s,target:Target::Dictation,expanded:signal(open),bulk:signal((popup.as_deref()==Some("rulebulk")).then_some(true)),query:signal(String::new()),limit:signal(50)};
+            let list=List{s,target:Target::Dictation,expanded:signal(open),bulk:signal((popup.as_deref()==Some("rulebulk")).then_some(true)),confirm_reset:signal(false),revision:stored(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))),query:signal(String::new()),limit:signal(50)};
             view().child(list.section(true)).child(list.section(false)).child(trial(s,Target::Dictation))
                 .child(dynamic(move||match list.bulk.get(){
                     Some(find)=>list.bulk_editor(find),
                     None=>view().into_element()
+                }))
+                .child(dynamic(move || {
+                    if !list.confirm_reset.get() {
+                        return view().into_element();
+                    }
+                    confirm_modal_overlay(
+                        "恢复内置默认",
+                        "确认恢复为内置默认规则吗？这会清空你添加的所有自定义规则（包含查找替换和正则规则），且无法撤销。",
+                        "恢复内置默认",
+                        true,
+                        move || {
+                            list.confirm_reset.set(false);
+                            // 先递增修订号作废所有未提交旧草稿，避免卸载 cleanup 把旧值写回刚恢复的内置默认规则。
+                            list.revision
+                                .with(|rev| rev.fetch_add(1, std::sync::atomic::Ordering::AcqRel));
+                            list.reset();
+                            list.s.prefs.update(|p| {
+                                p.rule_table = CATALOG.defaults.clone();
+                            });
+                        },
+                        move || list.confirm_reset.set(false),
+                    )
                 }))
         }))
 }
@@ -553,6 +655,8 @@ pub fn subtitle_filter(s: Studio, compact: bool) -> View {
         target: Target::SubtitleFilter,
         expanded: signal(None),
         bulk: signal((popup.as_deref() == Some("filterbulk")).then_some(true)),
+        confirm_reset: signal(false),
+        revision: stored(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))),
         query: signal(String::new()),
         limit: signal(50),
     };
@@ -768,4 +872,91 @@ pub fn optimize(s:Studio, doc:crate::state::Document)->View{
                 .child(action("管理本地规则",move||{close();s.modal.set(Some((Page::Lexicon,1)))}).justify_start().gap(px(8.)).h(px(28.))
                     .child(glyph(icon_path(Page::Settings),t.muted,14.)).child(line("管理本地规则…",12.,t.muted)))
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_field_edit_commits_valid_changes_and_rejects_invalid_regex() {
+        let mut p = application::Preferences {
+            rule_table: vec![LocalRule {
+                id: "r1".into(),
+                name: "测试正则".into(),
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                flags: "g".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // 合法编辑立即写入（供失焦与卸载 cleanup 共用）
+        assert_eq!(
+            apply_rule_field_edit(
+                &mut p,
+                Target::Dictation,
+                "r1",
+                |r| r.replacement.clone(),
+                |r, v| r.replacement = v,
+                "baz".into(),
+            ),
+            Ok(true)
+        );
+        assert_eq!(p.rule_table[0].replacement, "baz");
+
+        // 非法正则被拦截且保留原值
+        assert!(
+            apply_rule_field_edit(
+                &mut p,
+                Target::Dictation,
+                "r1",
+                |r| r.pattern.clone(),
+                |r, v| r.pattern = v,
+                "[unclosed".into(),
+            )
+            .is_err()
+        );
+        assert_eq!(p.rule_table[0].pattern, "foo");
+
+        // 恢复内置默认或批量保存递增 revision 后，旧草稿卸载回调必须作废，绝不写回覆盖
+        let rev = std::sync::atomic::AtomicU64::new(1);
+        let captured_rev = rev.load(std::sync::atomic::Ordering::Acquire);
+        // 正常关闭弹窗（revision 未变）：草稿正常保存
+        assert_eq!(
+            commit_rule_draft_if_current(
+                captured_rev,
+                rev.load(std::sync::atomic::Ordering::Acquire),
+                &mut p,
+                Target::Dictation,
+                "r1",
+                |r| r.replacement.clone(),
+                |r, v| r.replacement = v,
+                "saved-on-close".into(),
+            ),
+            Ok(true)
+        );
+        assert_eq!(p.rule_table[0].replacement, "saved-on-close");
+
+        // 模拟「恢复默认」/「批量保存」：先递增 revision 再重置规则表
+        rev.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        p.rule_table[0].replacement = "default-or-bulk".into();
+        // 随后旧行内组件卸载触发 cleanup，携带旧 captured_rev：必须作废不覆盖
+        assert_eq!(
+            commit_rule_draft_if_current(
+                captured_rev,
+                rev.load(std::sync::atomic::Ordering::Acquire),
+                &mut p,
+                Target::Dictation,
+                "r1",
+                |r| r.replacement.clone(),
+                |r, v| r.replacement = v,
+                "stale-draft".into(),
+            ),
+            Ok(false)
+        );
+        assert_eq!(p.rule_table[0].replacement, "default-or-bulk");
+    }
 }

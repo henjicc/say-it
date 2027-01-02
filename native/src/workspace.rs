@@ -1657,7 +1657,6 @@ fn init_alert_state(s: Studio) -> AlertState {
             && s.prefs.with(|p| {
                 p.context_enabled()
                     || p.active_ask_vision_authorized()
-                    || p.assistant.screen_vision_enabled
             })
     });
     let mac_blocking_missing = computed(move || {

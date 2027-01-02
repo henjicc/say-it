@@ -3305,16 +3305,16 @@ impl Job {
             && task == Task::Polish
             && p.polish;
         let dev_polish = self.page == Page::Developer && task == Task::Polish;
-        let online = if self.page == Page::Assistant && task == Task::Ask && self.ask.edit_mode {
-            Some(
-                p.service(Task::Edit)
-                    .or_else(|| p.service(Task::Ask))
-                    .ok_or("请重新选择模型")?,
-            )
-        } else if matches!(self.page, Page::Assistant | Page::Transcript | Page::Captions)
-            && p.uses_service(task)
+        let edit_via_ask =
+            self.page == Page::Assistant && task == Task::Ask && self.ask.edit_mode;
+        let effective_task = if edit_via_ask { Task::Edit } else { task };
+        let online = if edit_via_ask
+            || matches!(self.page, Page::Assistant | Page::Transcript | Page::Captions)
         {
-            Some(p.service(task).ok_or("请重新选择模型")?)
+            match p.resolve_task_route(effective_task)? {
+                crate::services::TaskRoute::Online(svc) => Some(svc),
+                crate::services::TaskRoute::Local => None,
+            }
         } else if live || dev_polish {
             p.dictation_service()
         } else {
@@ -3556,7 +3556,7 @@ impl Job {
                 }
             }
         } else {
-            self.local_text(task, text, screen, &route, intent_hit)?
+            self.local_text(effective_task, text, screen, &route, intent_hit)?
         };
         let Output::Text(output) = output else {
             return Ok(output);
@@ -3611,44 +3611,49 @@ impl Job {
             )))),
             prompt::Intent::Edit => {
                 self.send(Event::Processing(Stage::Smart))?;
-                let edited = if let Some(svc) = p.service(Task::Edit).or_else(|| p.dictation_service()) {
-                    crate::services::request_with_cancel(
-                        svc,
-                        self.credentials.clone(),
-                        Task::Edit,
-                        &selection,
-                        &spoken,
-                        p,
-                        &self.cancel,
-                    )
-                    .await?
-                } else if let Ok((spec, Model::Current)) = llm_spec_for_task(p, Some(Task::Edit))
-                    && sayit_sdk_host::local_llm::supports_intent(&spec)
-                {
-                    if selection.chars().count() > intent::SELECTION_CHARS {
-                        return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
+                let edited = match p.resolve_task_route(Task::Edit) {
+                    Ok(crate::services::TaskRoute::Online(svc)) => {
+                        crate::services::request_with_cancel(
+                            svc,
+                            self.credentials.clone(),
+                            Task::Edit,
+                            &selection,
+                            &spoken,
+                            p,
+                            &self.cancel,
+                        )
+                        .await?
                     }
-                    let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
-                    let input = sayit_sdk_host::local_llm::PolishInput::new(
-                        crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
-                        p.polish_level().tag(),
-                        &hotwords,
-                        &p.render_smart_context(),
-                        "",
-                        &spoken,
-                    )
-                    .with_intent(true, &selection, target_lang())
-                    .forcing(sayit_sdk_host::local_llm::Intent::Edit);
-                    let polished = run_on_model_runtime(&self.cancel, async move {
-                        sayit_sdk_host::local_llm::polish(&spec, &input).await
-                    })
-                    .await?;
-                    if polished.text.trim().is_empty() {
-                        return Err("本地模型未返回文本".into());
+                    Ok(crate::services::TaskRoute::Local) => {
+                        let (spec, kind) = llm_spec_for_task(p, Some(Task::Edit))
+                            .map_err(|_| "选区编辑当前使用本地模型，请先在本地模型中下载并启用 SayIt Polish v2.2".to_owned())?;
+                        if kind == Model::Legacy || !sayit_sdk_host::local_llm::supports_intent(&spec) {
+                            return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
+                        }
+                        if selection.chars().count() > intent::SELECTION_CHARS {
+                            return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
+                        }
+                        let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
+                        let input = sayit_sdk_host::local_llm::PolishInput::new(
+                            crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
+                            p.polish_level().tag(),
+                            &hotwords,
+                            &p.render_smart_context(),
+                            "",
+                            &spoken,
+                        )
+                        .with_intent(true, &selection, target_lang())
+                        .forcing(sayit_sdk_host::local_llm::Intent::Edit);
+                        let polished = run_on_model_runtime(&self.cancel, async move {
+                            sayit_sdk_host::local_llm::polish(&spec, &input).await
+                        })
+                        .await?;
+                        if polished.text.trim().is_empty() {
+                            return Err("本地模型未返回文本".into());
+                        }
+                        polished.text
                     }
-                    polished.text
-                } else {
-                    return Err("未配置可用于选区编辑的模型".into());
+                    Err(_) => return Err("未配置可用于选区编辑的模型".into()),
                 };
                 if editable {
                     Ok(Output::Text(edited))
@@ -3663,83 +3668,94 @@ impl Job {
             prompt::Intent::Translate => {
                 self.send(Event::Processing(Stage::Smart))?;
                 let translated = if has_selection {
-                    if let Some(svc) = p.service(Task::Edit).or_else(|| p.dictation_service()) {
-                        crate::services::request_with_cancel(
-                            svc,
-                            self.credentials.clone(),
-                            Task::Edit,
-                            &selection,
-                            &spoken,
-                            p,
-                            &self.cancel,
-                        )
-                        .await?
-                    } else if let Ok((spec, Model::Current)) = llm_spec_for_task(p, Some(Task::Edit))
-                        && sayit_sdk_host::local_llm::supports_intent(&spec)
-                    {
-                        if selection.chars().count() > intent::SELECTION_CHARS {
-                            return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
+                    match p.resolve_task_route(Task::Edit) {
+                        Ok(crate::services::TaskRoute::Online(svc)) => {
+                            crate::services::request_with_cancel(
+                                svc,
+                                self.credentials.clone(),
+                                Task::Edit,
+                                &selection,
+                                &spoken,
+                                p,
+                                &self.cancel,
+                            )
+                            .await?
                         }
-                        let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
-                        let input = sayit_sdk_host::local_llm::PolishInput::new(
-                            crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
-                            p.polish_level().tag(),
-                            &hotwords,
-                            &p.render_smart_context(),
-                            "",
-                            &spoken,
-                        )
-                        .with_intent(true, &selection, target_lang())
-                        .forcing(sayit_sdk_host::local_llm::Intent::Translate);
-                        let polished = run_on_model_runtime(&self.cancel, async move {
-                            sayit_sdk_host::local_llm::polish(&spec, &input).await
-                        })
-                        .await?;
-                        if polished.text.trim().is_empty() {
-                            return Err("本地模型未返回文本".into());
+                        Ok(crate::services::TaskRoute::Local) => {
+                            let (spec, kind) = llm_spec_for_task(p, Some(Task::Edit))
+                                .map_err(|_| "选区编辑当前使用本地模型，请先在本地模型中下载并启用 SayIt Polish v2.2".to_owned())?;
+                            if kind == Model::Legacy || !sayit_sdk_host::local_llm::supports_intent(&spec) {
+                                return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
+                            }
+                            if selection.chars().count() > intent::SELECTION_CHARS {
+                                return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
+                            }
+                            let hotwords = p.hotwords().take(prompt::MAX_HOTWORDS).collect::<Vec<_>>();
+                            let input = sayit_sdk_host::local_llm::PolishInput::new(
+                                crate::scene_apps::scene_tag(p.dictation_scene.unwrap_or("通用")),
+                                p.polish_level().tag(),
+                                &hotwords,
+                                &p.render_smart_context(),
+                                "",
+                                &spoken,
+                            )
+                            .with_intent(true, &selection, target_lang())
+                            .forcing(sayit_sdk_host::local_llm::Intent::Translate);
+                            let polished = run_on_model_runtime(&self.cancel, async move {
+                                sayit_sdk_host::local_llm::polish(&spec, &input).await
+                            })
+                            .await?;
+                            if polished.text.trim().is_empty() {
+                                return Err("本地模型未返回文本".into());
+                            }
+                            polished.text
                         }
-                        polished.text
-                    } else {
-                        return Err("未配置可用于翻译选区的模型".into());
+                        Err(_) => return Err("未配置可用于翻译选区的模型".into()),
                     }
                 } else if p.dedicated_translation().is_some() {
                     let translator = cloud::Translator::open(self, &self.cancel)?;
                     translator.translate(&spoken, &self.cancel)?
-                } else if let Some(svc) = p.service(Task::Translate).or_else(|| p.dictation_service()) {
-                    crate::services::request_with_cancel(
-                        svc,
-                        self.credentials.clone(),
-                        Task::Translate,
-                        &spoken,
-                        "",
-                        p,
-                        &self.cancel,
-                    )
-                    .await?
-                } else if let Ok((spec, Model::Current)) =
-                    llm_spec_for_task(p, Some(Task::Translate))
-                    && sayit_sdk_host::local_llm::supports_tasks(&spec)
-                {
-                    let (source, target) = p.languages(false).local_languages()?;
-                    let spoken_owned = spoken.clone();
-                    let source_owned = source.to_owned();
-                    let target_owned = target.to_owned();
-                    let translated = run_on_model_runtime(&self.cancel, async move {
-                        sayit_sdk_host::local_llm::subtitle_translate(
-                            &spec,
-                            &spoken_owned,
-                            &source_owned,
-                            &target_owned,
-                        )
-                        .await
-                    })
-                    .await?;
-                    if translated.trim().is_empty() {
-                        return Err("本地模型未返回文本".into());
-                    }
-                    translated
                 } else {
-                    return Err("未配置可用于翻译输入的模型".into());
+                    match p.resolve_task_route(Task::Translate) {
+                        Ok(crate::services::TaskRoute::Online(svc)) => {
+                            crate::services::request_with_cancel(
+                                svc,
+                                self.credentials.clone(),
+                                Task::Translate,
+                                &spoken,
+                                "",
+                                p,
+                                &self.cancel,
+                            )
+                            .await?
+                        }
+                        Ok(crate::services::TaskRoute::Local) => {
+                            let (spec, kind) = llm_spec_for_task(p, Some(Task::Translate))
+                                .map_err(|_| "翻译输入当前使用本地模型，请先在本地模型中下载并启用 SayIt Polish v2.2".to_owned())?;
+                            if kind == Model::Legacy || !sayit_sdk_host::local_llm::supports_tasks(&spec) {
+                                return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
+                            }
+                            let (source, target) = p.languages(false).local_languages()?;
+                            let spoken_owned = spoken.clone();
+                            let source_owned = source.to_owned();
+                            let target_owned = target.to_owned();
+                            let translated = run_on_model_runtime(&self.cancel, async move {
+                                sayit_sdk_host::local_llm::subtitle_translate(
+                                    &spec,
+                                    &spoken_owned,
+                                    &source_owned,
+                                    &target_owned,
+                                )
+                                .await
+                            })
+                            .await?;
+                            if translated.trim().is_empty() {
+                                return Err("本地模型未返回文本".into());
+                            }
+                            translated
+                        }
+                        Err(_) => return Err("未配置可用于翻译输入的模型".into()),
+                    }
                 };
                 if editable {
                     Ok(Output::Text(translated))
@@ -4065,16 +4081,20 @@ impl Job {
                 resume_allow_web,
                 reuse_session_key,
             };
+            let mut stream_filter = crate::templates::AssistantStreamFilter::new(effective_task);
             let res = cloud::acp_prompt_stream(
                 req,
                 &self.cancel,
                 self.ask.acp_permission_tx.as_ref(),
                 |ev| match ev {
                     cloud::AskEvent::Delta { text, reasoning } => {
-                        let _ = self.tx.send(Event::AnswerDelta {
-                            delta: text,
-                            notes: reasoning,
-                        });
+                        let delta = stream_filter.push(&text);
+                        if !delta.is_empty() || !reasoning.is_empty() {
+                            let _ = self.tx.send(Event::AnswerDelta {
+                                delta,
+                                notes: reasoning,
+                            });
+                        }
                     }
                     cloud::AskEvent::ToolStep { id, mut title, status } => {
                         if matches!(status.as_str(), "failed" | "error")
@@ -4104,7 +4124,15 @@ impl Job {
                     }
                     cloud::AskEvent::Started => {}
                 },
-            )?;
+            );
+            let tail = stream_filter.finish();
+            if !tail.is_empty() {
+                let _ = self.tx.send(Event::AnswerDelta {
+                    delta: tail,
+                    notes: String::new(),
+                });
+            }
+            let res = res?;
             if interactive_acp
                 && let (Some(session_id), Some(cwd)) = (res.acp_session_id, res.acp_cwd)
             {
@@ -4133,14 +4161,26 @@ impl Job {
                 web_search,
                 &self.cancel,
             )?;
+            let mut stream_filter = crate::templates::AssistantStreamFilter::new(effective_task);
             let res = cloud::plugin_llm_stream(req, &self.cancel, |ev| {
                 if let cloud::AskEvent::Delta { text, reasoning } = ev {
-                    let _ = self.tx.send(Event::AnswerDelta {
-                        delta: text,
-                        notes: reasoning,
-                    });
+                    let delta = stream_filter.push(&text);
+                    if !delta.is_empty() || !reasoning.is_empty() {
+                        let _ = self.tx.send(Event::AnswerDelta {
+                            delta,
+                            notes: reasoning,
+                        });
+                    }
                 }
-            })?;
+            });
+            let tail = stream_filter.finish();
+            if !tail.is_empty() {
+                let _ = self.tx.send(Event::AnswerDelta {
+                    delta: tail,
+                    notes: String::new(),
+                });
+            }
+            let res = res?;
             return Ok(Output::Text(crate::templates::unwrap_assistant_json(
                 effective_task,
                 &res.output,
@@ -4166,14 +4206,26 @@ impl Job {
                 web_search,
                 non_stream: false,
             };
+            let mut stream_filter = crate::templates::AssistantStreamFilter::new(effective_task);
             let res = cloud::sdk_llm_stream(req, &self.cancel, |ev| {
                 if let cloud::AskEvent::Delta { text, reasoning } = ev {
-                    let _ = self.tx.send(Event::AnswerDelta {
-                        delta: text,
-                        notes: reasoning,
-                    });
+                    let delta = stream_filter.push(&text);
+                    if !delta.is_empty() || !reasoning.is_empty() {
+                        let _ = self.tx.send(Event::AnswerDelta {
+                            delta,
+                            notes: reasoning,
+                        });
+                    }
                 }
-            })?;
+            });
+            let tail = stream_filter.finish();
+            if !tail.is_empty() {
+                let _ = self.tx.send(Event::AnswerDelta {
+                    delta: tail,
+                    notes: String::new(),
+                });
+            }
+            let res = res?;
             let cleaned = crate::services::final_text_from_output(&res.output)?;
             return Ok(Output::Text(crate::templates::unwrap_assistant_json(
                 effective_task,
@@ -4182,7 +4234,8 @@ impl Job {
         }
 
         let runtime = local_runtime()?;
-        runtime.block_on(async {
+        let mut stream_filter = crate::templates::AssistantStreamFilter::new(effective_task);
+        let outcome = runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => Err("已取消处理".into()),
@@ -4196,16 +4249,25 @@ impl Job {
                     web_search,
                     crate::services::bailian_workspace(p),
                     |_, delta, notes| {
-                        if !delta.is_empty() || !notes.is_empty() {
+                        let filtered = stream_filter.push(delta);
+                        if !filtered.is_empty() || !notes.is_empty() {
                             let _ = self.tx.send(Event::AnswerDelta {
-                                delta: delta.into(),
+                                delta: filtered,
                                 notes: notes.into(),
                             });
                         }
                     },
                 ) => response.map(|reply| Output::Text(crate::templates::unwrap_assistant_json(effective_task, &reply.output))),
             }
-        })
+        });
+        let tail = stream_filter.finish();
+        if !tail.is_empty() {
+            let _ = self.tx.send(Event::AnswerDelta {
+                delta: tail,
+                notes: String::new(),
+            });
+        }
+        outcome
     }
 
     fn local_text(

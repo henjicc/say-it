@@ -752,6 +752,313 @@ pub fn unwrap_assistant_json(task: Task, raw: &str) -> String {
     }
     trimmed.to_owned()
 }
+
+/// 解析 JSON 字符串从开引号之后开始的前缀，返回 `(已解码文本, 是否已读到闭合引号, 闭合引号后的字节偏移)`。
+/// 末尾遇到不完整转义序列或缺少低代理的 UTF-16 高代理时立即停止，等待后续分片到达再输出。
+fn decode_json_string_prefix(src: &str) -> (String, bool, usize) {
+    let mut out = String::new();
+    let mut i = 0usize;
+    let bytes = src.as_bytes();
+    while i < bytes.len() {
+        let ch = src[i..].chars().next().unwrap();
+        match ch {
+            '"' => return (out, true, i + 1),
+            '\\' => {
+                let next_i = i + 1;
+                if next_i >= bytes.len() {
+                    break;
+                }
+                let esc = src[next_i..].chars().next().unwrap();
+                match esc {
+                    '"' => {
+                        out.push('"');
+                        i = next_i + 1;
+                    }
+                    '\\' => {
+                        out.push('\\');
+                        i = next_i + 1;
+                    }
+                    '/' => {
+                        out.push('/');
+                        i = next_i + 1;
+                    }
+                    'b' => {
+                        out.push('\u{0008}');
+                        i = next_i + 1;
+                    }
+                    'f' => {
+                        out.push('\u{000C}');
+                        i = next_i + 1;
+                    }
+                    'n' => {
+                        out.push('\n');
+                        i = next_i + 1;
+                    }
+                    'r' => {
+                        out.push('\r');
+                        i = next_i + 1;
+                    }
+                    't' => {
+                        out.push('\t');
+                        i = next_i + 1;
+                    }
+                    'u' => {
+                        let hex_start = next_i + 1;
+                        if hex_start + 4 > bytes.len() {
+                            break;
+                        }
+                        let Some(hex) = src.get(hex_start..hex_start + 4) else {
+                            break;
+                        };
+                        let Ok(code) = u16::from_str_radix(hex, 16) else {
+                            out.push('\u{fffd}');
+                            i = hex_start + 4;
+                            continue;
+                        };
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            // UTF-16 高代理：等待完整的低代理 \uXXXX 再合并为完整 Unicode 标量（如 Emoji）。
+                            let low_start = hex_start + 4;
+                            if low_start + 6 > bytes.len() {
+                                break;
+                            }
+                            if let Some(low_hex) = src
+                                .get(low_start..low_start + 6)
+                                .and_then(|s| s.strip_prefix("\\u"))
+                                && let Ok(low) = u16::from_str_radix(low_hex, 16)
+                                && (0xDC00..=0xDFFF).contains(&low)
+                            {
+                                let scalar = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00));
+                                out.push(char::from_u32(scalar).unwrap_or('\u{fffd}'));
+                                i = low_start + 6;
+                                continue;
+                            }
+                            out.push('\u{fffd}');
+                            i = hex_start + 4;
+                        } else {
+                            out.push(char::from_u32(u32::from(code)).unwrap_or('\u{fffd}'));
+                            i = hex_start + 4;
+                        }
+                    }
+                    other => {
+                        out.push(other);
+                        i = next_i + other.len_utf8();
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+    }
+    (out, false, i)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProtocolScan {
+    Incomplete,
+    Text(String),
+    NotProtocol,
+}
+
+/// 严格按顶层 JSON 词法扫描约定协议 `{"text":"..."}` / `{"intent":"...","text":"..."}`，
+/// 一旦结构不符立即返回 `NotProtocol`，避免把普通 JSON/代码误当协议吞字。
+fn scan_protocol_text(body: &str) -> ProtocolScan {
+    let skip_ws = |s: &str, mut pos: usize| -> usize {
+        while pos < s.len() {
+            let b = s.as_bytes()[pos];
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        pos
+    };
+    let mut i = skip_ws(body, 0);
+    if i >= body.len() {
+        return ProtocolScan::Incomplete;
+    }
+    if body.as_bytes()[i] != b'{' {
+        return ProtocolScan::NotProtocol;
+    }
+    i = skip_ws(body, i + 1);
+    let mut seen_intent = false;
+    loop {
+        if i >= body.len() {
+            return ProtocolScan::Incomplete;
+        }
+        if body.as_bytes()[i] != b'"' {
+            return ProtocolScan::NotProtocol;
+        }
+        let (key, closed, consumed) = decode_json_string_prefix(&body[i + 1..]);
+        if !closed {
+            let may_match = "text".starts_with(&key)
+                || (!seen_intent && "intent".starts_with(&key));
+            return if may_match {
+                ProtocolScan::Incomplete
+            } else {
+                ProtocolScan::NotProtocol
+            };
+        }
+        i = skip_ws(body, i + 1 + consumed);
+        if key != "text" && (seen_intent || key != "intent") {
+            return ProtocolScan::NotProtocol;
+        }
+        if i >= body.len() {
+            return ProtocolScan::Incomplete;
+        }
+        if body.as_bytes()[i] != b':' {
+            return ProtocolScan::NotProtocol;
+        }
+        i = skip_ws(body, i + 1);
+        if i >= body.len() {
+            return ProtocolScan::Incomplete;
+        }
+        if body.as_bytes()[i] != b'"' {
+            return ProtocolScan::NotProtocol;
+        }
+        let (val, val_closed, val_consumed) = decode_json_string_prefix(&body[i + 1..]);
+        if key == "text" {
+            return ProtocolScan::Text(val);
+        }
+        seen_intent = true;
+        if !val_closed {
+            return ProtocolScan::Incomplete;
+        }
+        i = skip_ws(body, i + 1 + val_consumed);
+        if i >= body.len() {
+            return ProtocolScan::Incomplete;
+        }
+        if body.as_bytes()[i] != b',' {
+            return ProtocolScan::NotProtocol;
+        }
+        i = skip_ws(body, i + 1);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamFilterMode {
+    Passthrough,
+    Pending,
+    Json,
+    Raw,
+}
+
+/// 过滤编辑/翻译通道的流式 JSON 协议输出（`{"text":"..."}` 或带 ```json 围栏）；
+/// 仅在确认是约定协议时提取正文增量，非协议内容原样透传，流结束调用 `finish()` 确保不吞字。
+pub(crate) struct AssistantStreamFilter {
+    mode: StreamFilterMode,
+    raw: String,
+    emitted: String,
+}
+
+impl AssistantStreamFilter {
+    pub(crate) fn new(task: Task) -> Self {
+        let mode = if matches!(task, Task::Edit | Task::Translate) {
+            StreamFilterMode::Pending
+        } else {
+            StreamFilterMode::Passthrough
+        };
+        Self {
+            mode,
+            raw: String::new(),
+            emitted: String::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, delta: &str) -> String {
+        if delta.is_empty() {
+            return String::new();
+        }
+        match self.mode {
+            StreamFilterMode::Passthrough | StreamFilterMode::Raw => delta.to_owned(),
+            StreamFilterMode::Pending => {
+                self.raw.push_str(delta);
+                let Some(body) = self.protocol_body() else {
+                    return if self.mode == StreamFilterMode::Raw {
+                        std::mem::take(&mut self.raw)
+                    } else {
+                        String::new()
+                    };
+                };
+                match scan_protocol_text(body) {
+                    ProtocolScan::Incomplete => String::new(),
+                    ProtocolScan::NotProtocol => {
+                        self.mode = StreamFilterMode::Raw;
+                        std::mem::take(&mut self.raw)
+                    }
+                    ProtocolScan::Text(decoded) => {
+                        self.mode = StreamFilterMode::Json;
+                        self.emit_text_delta(decoded)
+                    }
+                }
+            }
+            StreamFilterMode::Json => {
+                self.raw.push_str(delta);
+                let Some(body) = self.protocol_body() else {
+                    return String::new();
+                };
+                match scan_protocol_text(body) {
+                    ProtocolScan::Text(decoded) => self.emit_text_delta(decoded),
+                    _ => String::new(),
+                }
+            }
+        }
+    }
+
+    /// 流结束时冲出仍在 `Pending` 缓冲区的原始文本，避免极短内容或残缺前缀被吞。
+    pub(crate) fn finish(&mut self) -> String {
+        if self.mode == StreamFilterMode::Pending && !self.raw.is_empty() {
+            self.mode = StreamFilterMode::Raw;
+            return std::mem::take(&mut self.raw);
+        }
+        String::new()
+    }
+
+    fn protocol_body(&mut self) -> Option<&str> {
+        let trimmed = self.raw.trim_start();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('{') {
+            return Some(trimmed);
+        }
+        if trimmed.starts_with('`') {
+            if trimmed.len() < 3 && trimmed.bytes().all(|b| b == b'`') {
+                return None;
+            }
+            if !trimmed.starts_with("```") {
+                self.mode = StreamFilterMode::Raw;
+                return None;
+            }
+            let nl = trimmed.find('\n')?;
+            let after = trimmed[nl + 1..].trim_start();
+            if after.is_empty() {
+                return None;
+            }
+            if after.starts_with('{') {
+                return Some(after);
+            }
+            self.mode = StreamFilterMode::Raw;
+            return None;
+        }
+        self.mode = StreamFilterMode::Raw;
+        None
+    }
+
+    fn emit_text_delta(&mut self, decoded: String) -> String {
+        if decoded.len() > self.emitted.len() && decoded.starts_with(&self.emitted) {
+            let diff = decoded[self.emitted.len()..].to_owned();
+            self.emitted = decoded;
+            diff
+        } else {
+            String::new()
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,5 +1216,75 @@ mod tests {
         assert_eq!(unwrap_assistant_json(Task::Edit, prose_with_json), prose_with_json);
         let urls = extract_urls("参考https://example.com/a和http://docs.rs/foo）。重复 https://example.com/a");
         assert_eq!(urls, vec!["https://example.com/a", "http://docs.rs/foo"]);
+    }
+
+    #[test]
+    fn stream_filter_unwraps_edit_json_incrementally_and_preserves_plain_and_ask() {
+        // 1. 选区编辑流式 JSON（含跨分片转义字符、换行与 UTF-16 Emoji 代理对）：绝不暴露原始 JSON 符号且 Emoji 正常
+        let mut edit_json = AssistantStreamFilter::new(Task::Edit);
+        let chunks = [
+            "{\"",
+            "text",
+            "\": \"你好\\",
+            "n世\\u4e",
+            "2d\\uD83D",
+            "\\uDE00\"}",
+        ];
+        let mut out = String::new();
+        for c in chunks {
+            let piece = edit_json.push(c);
+            assert!(!piece.contains('{') && !piece.contains("\"text\""));
+            assert!(!piece.contains('\u{fffd}'));
+            out.push_str(&piece);
+        }
+        out.push_str(&edit_json.finish());
+        assert_eq!(out, "你好\n世中😀");
+
+        // 2. 前置 intent 值含 \"text\" 字面量且带 ```json 围栏：只提取顶层 text
+        let mut fenced = AssistantStreamFilter::new(Task::Edit);
+        let mut fenced_out = String::new();
+        for c in [
+            "```",
+            "json\n",
+            "{\"intent\":\"fix \\\"text\\\"\",\"text\":\"改写",
+            "完成\"}\n```",
+        ] {
+            let piece = fenced.push(c);
+            assert!(!piece.contains("```") && !piece.contains("\"text\""));
+            fenced_out.push_str(&piece);
+        }
+        fenced_out.push_str(&fenced.finish());
+        assert_eq!(fenced_out, "改写完成");
+
+        // 3. 以 { 开头的非协议内容（普通 JSON / CSS 代码）：确认非协议后立即原样输出，不吞字
+        let mut non_proto_json = AssistantStreamFilter::new(Task::Edit);
+        let mut non_proto_out = String::new();
+        for c in ["{", "\"name\":", " \"alice\"}"] {
+            non_proto_out.push_str(&non_proto_json.push(c));
+        }
+        non_proto_out.push_str(&non_proto_json.finish());
+        assert_eq!(non_proto_out, "{\"name\": \"alice\"}");
+
+        let mut css = AssistantStreamFilter::new(Task::Edit);
+        let css_out = format!("{}{}{}", css.push("{"), css.push(" color: red; }"), css.finish());
+        assert_eq!(css_out, "{ color: red; }");
+
+        // 4. 流提前结束在 Pending 前缀时，finish() 冲出缓冲不吞字
+        let mut short_stream = AssistantStreamFilter::new(Task::Edit);
+        let mut short_out = short_stream.push("{");
+        short_out.push_str(&short_stream.finish());
+        assert_eq!(short_out, "{");
+
+        // 5. 普通纯文本改写直接透传
+        let mut plain = AssistantStreamFilter::new(Task::Edit);
+        assert_eq!(plain.push("直接输出的"), "直接输出的");
+        assert_eq!(plain.push("正文"), "正文");
+
+        // 6. 问答通道保持原样透传
+        let mut ask = AssistantStreamFilter::new(Task::Ask);
+        assert_eq!(
+            ask.push("```json\n{\"text\":\"demo\"}\n```"),
+            "```json\n{\"text\":\"demo\"}\n```"
+        );
     }
 }

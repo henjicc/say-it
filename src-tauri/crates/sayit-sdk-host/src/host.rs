@@ -1747,6 +1747,28 @@ pub fn filter_bailian_vocab_ids(
         .collect()
 }
 
+fn apply_bailian_vocab_ids(
+    cfg: &mut Value,
+    product_id: &str,
+    bailian_vocab_ids: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let vocab_ids = filter_bailian_vocab_ids(product_id, bailian_vocab_ids);
+    if !cfg.is_object() {
+        *cfg = Value::Object(serde_json::Map::new());
+    }
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.remove("vocabularyIds");
+        obj.remove("vocabularyWorkspace");
+        if !vocab_ids.is_empty() {
+            obj.insert(
+                "vocabularyIds".into(),
+                serde_json::to_value(&vocab_ids).map_err(|_| "热词词表配置无效")?,
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SdkRealtimeAsrInput {
@@ -1966,6 +1988,11 @@ fn prepare_speech(req: &mut SpeechRequest) -> Result<PreparedSpeech, String> {
     merge_non_sensitive_config(&mut profile.config, provider_config.clone());
 
     let mut bailian_language_hints = Vec::new();
+    let uses_bailian_vocab = profile.id == providers::BAILIAN_PROVIDER_ID
+        || spec.as_ref().is_some_and(|s| {
+            s.official_signed
+                && s.credential_provider_id.as_deref() == Some(providers::BAILIAN_PROVIDER_ID)
+        });
     if req.interpret.is_none()
         && req.translation.is_none()
         && profile.id == providers::BAILIAN_PROVIDER_ID
@@ -1977,18 +2004,10 @@ fn prepare_speech(req: &mut SpeechRequest) -> Result<PreparedSpeech, String> {
         bailian_language_hints = options.language_hints.clone();
         let mut cfg = serde_json::to_value(options).map_err(|_| "识别配置无效")?;
         merge_non_sensitive_config(&mut cfg, provider_config);
-        let vocab_ids = filter_bailian_vocab_ids(&req.product_id, &req.bailian_vocab_ids);
-        if let Some(obj) = cfg.as_object_mut() {
-            obj.remove("vocabularyIds");
-            obj.remove("vocabularyWorkspace");
-            if !vocab_ids.is_empty() {
-                obj.insert(
-                    "vocabularyIds".into(),
-                    serde_json::to_value(&vocab_ids).map_err(|_| "热词词表配置无效")?,
-                );
-            }
-        }
+        apply_bailian_vocab_ids(&mut cfg, &req.product_id, &req.bailian_vocab_ids)?;
         profile.config = cfg;
+    } else if req.interpret.is_some() && uses_bailian_vocab {
+        apply_bailian_vocab_ids(&mut profile.config, &req.product_id, &req.bailian_vocab_ids)?;
     }
 
     let hotwords = std::mem::take(&mut req.weighted_terms)
@@ -5025,6 +5044,37 @@ mod tests {
         assert_eq!(
             proxy_profile.config["endpoint"],
             json!("https://proxy.example.org/v1")
+        );
+    }
+
+    #[test]
+    fn apply_bailian_vocab_ids_preserves_interpret_plugin_config_and_filters_by_product() {
+        let mut cfg = json!({
+            "workspaceId": "ws-demo",
+            "vocabularyWorkspace": "ws-stale",
+            "vocabularyIds": { "stale": "vocab-old" },
+            "customOpt": true
+        });
+        let mut ids = BTreeMap::new();
+        ids.insert(
+            "fun-asr-realtime-2026-02-28".into(),
+            "vocab-deskhwrl-123".into(),
+        );
+        ids.insert("fun-asr".into(), "vocab-nshbhwfa-999".into());
+
+        apply_bailian_vocab_ids(&mut cfg, PRODUCT_ID_PRODUCTION, &ids).unwrap();
+        assert_eq!(cfg["workspaceId"], json!("ws-demo"));
+        assert_eq!(cfg["customOpt"], json!(true));
+        assert!(cfg.get("vocabularyWorkspace").is_none());
+        assert_eq!(
+            cfg["vocabularyIds"],
+            json!({ "fun-asr-realtime-2026-02-28": "vocab-deskhwrl-123" })
+        );
+
+        apply_bailian_vocab_ids(&mut cfg, PRODUCT_ID_NSH_BETA, &ids).unwrap();
+        assert_eq!(
+            cfg["vocabularyIds"],
+            json!({ "fun-asr": "vocab-nshbhwfa-999" })
         );
     }
 }

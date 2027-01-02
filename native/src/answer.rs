@@ -292,6 +292,7 @@ struct Parked {
     precaptured_screen_text: Option<String>,
     insert_target: Option<crate::delivery::VerifiedInputTarget>,
     edit_mode: bool,
+    local_edit_origin: bool,
     edit_command: String,
     edit_selection: String,
     app_name: String,
@@ -331,6 +332,7 @@ pub struct Session {
     precaptured_screen_text: Option<String>,
     insert_target: Option<crate::delivery::VerifiedInputTarget>,
     edit_mode: bool,
+    local_edit_origin: bool,
     edit_command: String,
     edit_selection: String,
     app_name: String,
@@ -377,6 +379,22 @@ fn summary_label(question: &str) -> String {
     } else {
         head
     }
+}
+
+/// 本地选区编辑产生的会话仅在问答模型同样是本机端点时允许追问和中途补充；
+/// 若问答模型是云端服务则禁止追问和补充，避免本地选区原文外发云端。
+fn can_follow_up_for_session(
+    p: &crate::application::Preferences,
+    local_edit_origin: bool,
+) -> bool {
+    let Some(ask_svc) = p.service(Task::Ask) else {
+        return false;
+    };
+    !local_edit_origin || crate::services::is_local_endpoint(&ask_svc.endpoint)
+}
+
+fn can_regenerate_session(has_service: bool, edit_mode: bool) -> bool {
+    has_service || edit_mode
 }
 
 fn format_edit_display_question(selection: &str, command: &str) -> String {
@@ -879,6 +897,7 @@ impl Session {
             precaptured_screen_text: self.precaptured_screen_text.take(),
             insert_target: self.insert_target.take(),
             edit_mode: std::mem::take(&mut self.edit_mode),
+            local_edit_origin: std::mem::take(&mut self.local_edit_origin),
             edit_command: std::mem::take(&mut self.edit_command),
             edit_selection: std::mem::take(&mut self.edit_selection),
             app_name: std::mem::take(&mut self.app_name),
@@ -1217,6 +1236,7 @@ impl Session {
         self.precaptured_screen_text = None;
         self.insert_target = None;
         self.edit_mode = false;
+        self.local_edit_origin = false;
         self.edit_command.clear();
         self.edit_selection.clear();
         self.app_name.clear();
@@ -1315,6 +1335,7 @@ impl Session {
         self.screen_target = screen_target;
         self.insert_target = insert_target;
         self.edit_mode = false;
+        self.local_edit_origin = false;
         self.edit_command.clear();
         self.edit_selection.clear();
         self.view = fresh("新对话");
@@ -1356,6 +1377,7 @@ impl Session {
         self.precaptured_screen_text = None;
         self.insert_target = None;
         self.edit_mode = false;
+        self.local_edit_origin = false;
         self.edit_command.clear();
         self.edit_selection.clear();
         self.app_name.clear();
@@ -1384,24 +1406,41 @@ impl Session {
         } else {
             self.blank(s);
         }
-        let service = s.prefs.with_untracked(|p| {
-            p.service(Task::Edit)
-                .or_else(|| p.service(Task::Ask))
-                .cloned()
-        });
-        if service.is_none() {
-            return Err("请先配置可用的改写或问答模型。".into());
-        }
+        let (service, local_edit, can_follow_up, tts_supported) = match s.prefs.with_untracked(|p| {
+            let route = p.resolve_task_route(Task::Edit).map(|r| match r {
+                crate::services::TaskRoute::Online(svc) => Some(svc.clone()),
+                crate::services::TaskRoute::Local => None,
+            });
+            let is_local = matches!(route, Ok(None));
+            let can_follow_up = can_follow_up_for_session(p, is_local);
+            let tts = route.as_ref().is_ok_and(Option::is_some) && p.voice().is_some();
+            (route, is_local, can_follow_up, tts)
+        }) {
+            (Ok(Some(svc)), false, can_follow_up, tts) => (Some(svc), false, can_follow_up, tts),
+            (Ok(None), true, can_follow_up, _) => {
+                if !s.assistant_ready(Task::Edit) {
+                    return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
+                }
+                (None, true, can_follow_up, false)
+            }
+            _ => return Err("请先配置可用的选区编辑模型。".into()),
+        };
         self.service = service;
         self.history_id = history_id;
         self.edit_mode = true;
+        self.local_edit_origin = local_edit;
         self.edit_command = command.clone();
         self.edit_selection = selection.clone();
         self.precaptured_screen = None;
         self.precaptured_screen_text = None;
         self.view.label = "改写".into();
         self.view.is_blank = false;
-        self.view.can_follow_up = true;
+        self.view.can_follow_up = can_follow_up;
+        self.view.vision_supported = false;
+        self.view.has_screen = false;
+        self.view.web_supported = false;
+        self.view.has_web = false;
+        self.view.tts_supported = tts_supported;
         self.view.error = None;
         self.view.question = Some(format_edit_display_question(&selection, &command));
         self.view.streaming = true;
@@ -1425,14 +1464,21 @@ impl Session {
         } else {
             self.blank(s);
         }
-        let service = s.prefs.with_untracked(|p| {
-            p.service(Task::Edit)
-                .or_else(|| p.service(Task::Ask))
-                .cloned()
+        let (service, local_edit, can_follow_up, tts_supported) = s.prefs.with_untracked(|p| {
+            let route = p.resolve_task_route(Task::Edit);
+            let svc = match route {
+                Ok(crate::services::TaskRoute::Online(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let is_local = matches!(route, Ok(crate::services::TaskRoute::Local));
+            let can_follow_up = can_follow_up_for_session(p, is_local);
+            let tts = svc.is_some() && p.voice().is_some();
+            (svc, is_local, can_follow_up, tts)
         });
         self.service = service;
         self.history_id = history_id;
         self.edit_mode = true;
+        self.local_edit_origin = local_edit;
         self.edit_command = command.clone();
         self.edit_selection = selection.clone();
         self.precaptured_screen = None;
@@ -1443,7 +1489,12 @@ impl Session {
         self.view.question = Some(format_edit_display_question(&selection, &command));
         self.view.text = text.clone();
         self.view.citations = extract_citations(&self.view.text);
-        self.view.can_follow_up = self.service.is_some();
+        self.view.can_follow_up = can_follow_up;
+        self.view.vision_supported = false;
+        self.view.has_screen = false;
+        self.view.web_supported = false;
+        self.view.has_web = false;
+        self.view.tts_supported = tts_supported;
         self.view.can_insert = self.compute_can_insert();
         persist_answer_history(
             s,
@@ -1715,15 +1766,62 @@ impl Session {
     }
 
     fn sync_service(&mut self, s: Studio) -> Result<(), String> {
-        let next = s.prefs.with_untracked(|p| {
-            if self.edit_mode {
-                p.service(Task::Edit)
-                    .or_else(|| p.service(Task::Ask))
-                    .cloned()
-            } else {
-                p.service(Task::Ask).cloned()
+        if self.edit_mode {
+            let route = s.prefs.with_untracked(|p| {
+                let res = p.resolve_task_route(Task::Edit).map(|r| match r {
+                    crate::services::TaskRoute::Online(svc) => Some(svc.clone()),
+                    crate::services::TaskRoute::Local => None,
+                });
+                let is_local = matches!(res, Ok(None));
+                let can_follow_up = can_follow_up_for_session(p, is_local);
+                (res, is_local, can_follow_up)
+            });
+            match route {
+                (Ok(None), true, can_follow_up) => {
+                    if !s.assistant_ready(Task::Edit) {
+                        return Err("翻译、选区编辑和纪要需要 SayIt Polish v2.2 模型".into());
+                    }
+                    if self.service.is_some() {
+                        self.acp_session = None;
+                        close_acp_session_key(&self.view.session_id);
+                    }
+                    self.service = None;
+                    self.local_edit_origin = true;
+                    self.view.can_follow_up = can_follow_up;
+                    self.view.tts_supported = false;
+                    self.view.vision_supported = false;
+                    self.view.has_screen = false;
+                    self.view.web_supported = false;
+                    self.view.has_web = false;
+                    return Ok(());
+                }
+                (Ok(Some(next)), false, can_follow_up) => {
+                    if self.service.as_ref() != Some(&next) {
+                        self.acp_session = None;
+                        close_acp_session_key(&self.view.session_id);
+                        self.service = Some(next);
+                    }
+                    self.view.can_follow_up = can_follow_up;
+                    self.view.vision_supported = false;
+                    self.view.has_screen = false;
+                    self.view.web_supported = false;
+                    self.view.has_web = false;
+                    s.prefs.with_untracked(|p| {
+                        self.view.tts_supported = self.supports_speech(p);
+                    });
+                    return Ok(());
+                }
+                _ => return Err("请在助手中确认要提交的内容和模型。".into()),
             }
-        });
+        }
+        if self.local_edit_origin
+            && !s
+                .prefs
+                .with_untracked(|p| can_follow_up_for_session(p, true))
+        {
+            return Err("当前选区改写来自本地模型，暂不支持向云端问答模型追问或补充。".into());
+        }
+        let next = s.prefs.with_untracked(|p| p.service(Task::Ask).cloned());
         let Some(next) = next else {
             return Err("请在助手中确认要提交的内容和模型。".into());
         };
@@ -2287,6 +2385,7 @@ impl Session {
                     self.precaptured_screen_text = item.precaptured_screen_text;
                     self.insert_target = item.insert_target;
                     self.edit_mode = item.edit_mode;
+                    self.local_edit_origin = item.local_edit_origin;
                     self.edit_command = item.edit_command;
                     self.edit_selection = item.edit_selection;
                     self.app_name = item.app_name;
@@ -2319,6 +2418,14 @@ impl Session {
                         .ok()
                     })
                     .flatten();
+                let record_meta_has_service = parsed_meta
+                    .as_ref()
+                    .and_then(|m| m.service_id.as_deref())
+                    .is_some_and(|id| !id.trim().is_empty());
+                let is_local_edit_history = record.kind == "选区改写"
+                    && record.question_service.is_none()
+                    && !record_meta_has_service;
+                self.local_edit_origin = is_local_edit_history;
                 if let Some(meta) = parsed_meta {
                     self.view.earlier = meta
                         .turns
@@ -2347,10 +2454,20 @@ impl Session {
                 } else if self.service != record.question_service {
                     self.acp_session = None;
                 }
-                if self.service.is_none() {
-                    self.service = s.prefs.with_untracked(|p| p.service(Task::Ask).cloned());
+                if is_local_edit_history {
+                    let allow = s
+                        .prefs
+                        .with_untracked(|p| can_follow_up_for_session(p, true));
+                    self.service = allow
+                        .then(|| s.prefs.with_untracked(|p| p.service(Task::Ask).cloned()))
+                        .flatten();
+                    self.view.can_follow_up = allow;
+                } else {
+                    if self.service.is_none() {
+                        self.service = s.prefs.with_untracked(|p| p.service(Task::Ask).cloned());
+                    }
+                    self.view.can_follow_up = self.service.is_some();
                 }
-                self.view.can_follow_up = self.service.is_some();
                 self.show(s, false, None);
             }
             NewSession if !voice_busy => {
@@ -2399,7 +2516,7 @@ impl Session {
                 return self.request(s, Some(text)).map(Some);
             }
             Regenerate if !busy => {
-                if self.service.is_none() {
+                if !can_regenerate_session(self.service.is_some(), self.edit_mode) {
                     return Err("当前结果没有可重新提交的原始提问。".into());
                 }
                 return self.request(s, None).map(Some);
@@ -2773,6 +2890,7 @@ impl Session {
                 self.precaptured_screen_text = item.precaptured_screen_text;
                 self.insert_target = item.insert_target;
                 self.edit_mode = item.edit_mode;
+                self.local_edit_origin = item.local_edit_origin;
                 self.edit_command = item.edit_command;
                 self.edit_selection = item.edit_selection;
                 self.app_name = item.app_name;
@@ -3148,6 +3266,7 @@ impl Session {
                         self.precaptured_screen_text = item.precaptured_screen_text;
                         self.insert_target = item.insert_target;
                         self.edit_mode = item.edit_mode;
+                        self.local_edit_origin = item.local_edit_origin;
                         self.edit_command = item.edit_command;
                         self.edit_selection = item.edit_selection;
                         self.pending = item.pending;
@@ -4182,5 +4301,52 @@ mod tests {
         session.acp_permission_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
         *old_slot.lock().unwrap() = None;
         assert!(session.acp_permission_tx.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn local_edit_allows_regenerate_and_blocks_cloud_followup() {
+        use crate::application::{ExecutionMode, Preferences, Service};
+
+        assert!(can_regenerate_session(false, true));
+        assert!(can_regenerate_session(true, false));
+        assert!(!can_regenerate_session(false, false));
+
+        let cloud_ask = Service {
+            id: "svc-cloud".into(),
+            endpoint: "https://api.example.invalid/v1/chat/completions".into(),
+            model: "cloud-model".into(),
+            ..Default::default()
+        };
+        let local_ask = Service {
+            id: "svc-local".into(),
+            endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
+            model: "local-qwen".into(),
+            ..Default::default()
+        };
+
+        let mut p = Preferences {
+            execution: ExecutionMode::Custom,
+            services: vec![cloud_ask.clone(), local_ask.clone()],
+            ..Default::default()
+        };
+        p.selection
+            .routes
+            .insert(Task::Ask.usage().into(), cloud_ask.id.clone());
+
+        // 本地选区编辑 + 云端问答：禁止追问/补充，避免原文外发
+        assert!(!can_follow_up_for_session(&p, true));
+        // 云端选区编辑 + 云端问答：允许追问
+        assert!(can_follow_up_for_session(&p, false));
+
+        // 问答也指向本机端点时：本地选区编辑照旧允许追问
+        p.selection
+            .routes
+            .insert(Task::Ask.usage().into(), local_ask.id.clone());
+        assert!(can_follow_up_for_session(&p, true));
+
+        // 无问答服务时一律不允许追问
+        p.selection.routes.remove(Task::Ask.usage());
+        assert!(!can_follow_up_for_session(&p, true));
+        assert!(!can_follow_up_for_session(&p, false));
     }
 }

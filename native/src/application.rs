@@ -122,6 +122,7 @@ pub struct Preferences {
     pub theme: usize,
     #[serde(alias = "accent", deserialize_with = "read_colors")]
     pub colors: Colors,
+    #[serde(default = "default_true")]
     pub digits: bool,
     pub media_rules: bool,
     pub disable_punctuation: bool,
@@ -223,6 +224,7 @@ pub struct Preferences {
     pub selection: ModelChoices,
     pub saved_choices: std::collections::BTreeMap<ExecutionMode, ModelChoices>,
     pub snippets: Vec<Snippet>,
+    #[serde(default = "default_true")]
     pub snippets_enabled: bool,
     #[serde(default = "default_true")]
     pub snippets_homophone_match: bool,
@@ -1588,12 +1590,7 @@ impl Preferences {
         self.bailian_vocab_workspace = self.bailian_vocab_workspace.trim().to_owned();
     }
     pub fn bailian_workspace_id(&self) -> Option<&str> {
-        self.provider_config
-            .get("bailian")
-            .and_then(|m| m.get("workspaceId"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+        self.bailian_workspace_id_for("bailian")
     }
     pub fn clear_bailian_vocab_binding(&mut self) {
         self.bailian_vocab_ids.clear();
@@ -1737,12 +1734,18 @@ impl Preferences {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            profile.screen_context_approved_service = if profile.screen_context == Some(true) {
+            profile.screen_context_approved_service = if profile.screen_context == Some(true)
+                || (profile.screen_context.is_none() && profile.llm_route.is_some())
+            {
                 profile
                     .screen_context_approved_service
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    .filter(|approved| {
+                        profile.screen_context == Some(true)
+                            || profile.llm_route.as_deref() == Some(*approved)
+                    })
                     .map(str::to_owned)
             } else {
                 None
@@ -1833,6 +1836,7 @@ impl Preferences {
                     .insert(Recognition::Dictation, asr.to_owned());
             }
         }
+        let global_context_enabled = self.context_enabled();
         if let Some(route) = profile.llm_route.as_deref() {
             if let Some(local) = Polish::from_key(route) {
                 if self.execution != ExecutionMode::Cloud {
@@ -1937,7 +1941,30 @@ impl Preferences {
                     self.force_allow_blocked_context = false;
                 }
             }
-            None => {}
+            None => {
+                if global_context_enabled {
+                    if let Some(service) = self.dictation_service().cloned() {
+                        let online_authorized = self.context_online_notice_dismissed
+                            || matches!(
+                                &self.read_context,
+                                crate::context::Permission::Online(approved) if approved.same_target(&service)
+                            )
+                            || profile.screen_context_approved_service.as_deref()
+                                == Some(service.id.as_str());
+                        if online_authorized {
+                            self.read_context = crate::context::Permission::Online(service);
+                        } else {
+                            self.clear_context_access();
+                        }
+                    } else if self.execution != ExecutionMode::Cloud
+                        && self.dictation_route().is_none()
+                    {
+                        self.read_context = crate::context::Permission::WindowLocal;
+                    } else {
+                        self.clear_context_access();
+                    }
+                }
+            }
         }
         match profile.redaction {
             Some(true) => self.allow_unredacted = false,
@@ -3992,5 +4019,102 @@ mod tests {
             transcript_plain_with_speakers(&cues, edited, &names),
             "李工：第一句紧接第二句\n\n说话人 2：换人发言"
         );
+    }
+
+    #[test]
+    fn preferences_default_digits_and_snippets_enabled_when_missing_in_json() {
+        let p: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(p.digits);
+        assert!(p.snippets_enabled);
+
+        let p_off: Preferences =
+            serde_json::from_str(r#"{"digits":false,"snippets_enabled":false}"#).unwrap();
+        assert!(!p_off.digits);
+        assert!(!p_off.snippets_enabled);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn profile_follow_global_screen_context_keeps_local_and_requires_approval_for_online() {
+        let svc_a = Service {
+            id: "svc-a".into(),
+            endpoint: "https://api.example.invalid/v1/chat/completions".into(),
+            model: "model-a".into(),
+            ..Default::default()
+        };
+        let svc_b = Service {
+            id: "svc-b".into(),
+            endpoint: "https://api.example.invalid/v1/chat/completions".into(),
+            model: "model-b".into(),
+            ..Default::default()
+        };
+
+        // 1. 全局在线模型 A 开看屏 -> 方案跟随全局看屏但覆写本地模型：保持看屏开启
+        let mut p1 = Preferences {
+            execution: ExecutionMode::Custom,
+            services: vec![svc_a.clone(), svc_b.clone()],
+            read_context: crate::context::Permission::Online(svc_a.clone()),
+            ..Default::default()
+        };
+        p1.selection
+            .routes
+            .insert(crate::services::DICTATION_POLISH.into(), svc_a.id.clone());
+        let local_override = Profile {
+            id: "prof-local".into(),
+            name: "本地".into(),
+            llm_route: Some(Polish::Balanced.key().into()),
+            screen_context: None,
+            ..Default::default()
+        };
+        p1.apply_dictation_profile(&local_override);
+        assert!(p1.context_enabled());
+        assert_eq!(p1.read_context, crate::context::Permission::WindowLocal);
+
+        // 2. 全局本地开看屏 -> 方案跟随全局看屏且覆写在线模型 B：已确认批准则生效，upgrade_profiles 不清空
+        let mut p2 = Preferences {
+            execution: ExecutionMode::Custom,
+            services: vec![svc_a.clone(), svc_b.clone()],
+            read_context: crate::context::Permission::WindowLocal,
+            profiles: vec![Profile {
+                id: "prof-online-ok".into(),
+                name: "已确认在线".into(),
+                llm_route: Some(svc_b.id.clone()),
+                screen_context: None,
+                screen_context_approved_service: Some(svc_b.id.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        p2.upgrade_profiles();
+        assert_eq!(
+            p2.profiles[0].screen_context_approved_service.as_deref(),
+            Some(svc_b.id.as_str())
+        );
+        let prof_ok = p2.profiles[0].clone();
+        p2.apply_dictation_profile(&prof_ok);
+        assert!(p2.context_enabled());
+        assert_eq!(
+            p2.read_context,
+            crate::context::Permission::Online(svc_b.clone())
+        );
+
+        // 3. 全局本地开看屏 -> 方案跟随全局看屏但覆写未确认的在线模型 B：必须关闭看屏，绝不放宽
+        let mut p3 = Preferences {
+            execution: ExecutionMode::Custom,
+            services: vec![svc_a, svc_b.clone()],
+            read_context: crate::context::Permission::WindowLocal,
+            ..Default::default()
+        };
+        let prof_unapproved = Profile {
+            id: "prof-online-no".into(),
+            name: "未确认在线".into(),
+            llm_route: Some(svc_b.id),
+            screen_context: None,
+            screen_context_approved_service: None,
+            ..Default::default()
+        };
+        p3.apply_dictation_profile(&prof_unapproved);
+        assert!(!p3.context_enabled());
+        assert_eq!(p3.read_context, crate::context::Permission::Off);
     }
 }

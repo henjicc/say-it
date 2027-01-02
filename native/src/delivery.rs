@@ -374,6 +374,33 @@ fn probe_target_uia(
     ),
     &'static str,
 > {
+    probe_target_uia_inner(target, false)
+}
+
+#[cfg(windows)]
+fn probe_target_uia_any(
+    target: Target,
+) -> Result<
+    (
+        TargetInjectionCheck,
+        Option<(IUIAutomation, IUIAutomationElement, ComGuard)>,
+    ),
+    &'static str,
+> {
+    probe_target_uia_inner(target, true)
+}
+
+#[cfg(windows)]
+fn probe_target_uia_inner(
+    target: Target,
+    allow_readonly: bool,
+) -> Result<
+    (
+        TargetInjectionCheck,
+        Option<(IUIAutomation, IUIAutomationElement, ComGuard)>,
+    ),
+    &'static str,
+> {
     if target_is_hung(target) {
         return Err("目标窗口无响应");
     }
@@ -387,11 +414,13 @@ fn probe_target_uia(
             .CurrentProcessId()
             .map_err(|_| "无法确认焦点控件进程")?;
         if !focused_process_matches(target, process_id) {
-            if WinGetForegroundWindow() == HWND(target.window as *mut _)
-                && focused
-                    .CurrentIsPassword()
-                    .map_err(|_| "无法检查焦点控件是否受保护")?
-                    .as_bool()
+            if WinGetForegroundWindow() != HWND(target.window as *mut _) {
+                return Err("输入焦点已改变");
+            }
+            if focused
+                .CurrentIsPassword()
+                .map_err(|_| "无法检查焦点控件是否受保护")?
+                .as_bool()
             {
                 return Ok((
                     TargetInjectionCheck {
@@ -423,7 +452,8 @@ fn probe_target_uia(
             ));
         }
         let editable = focused_element_editability(target, &focused);
-        let field = (editable != Some(false)).then_some((automation, focused, com));
+        let field = (allow_readonly || editable != Some(false))
+            .then_some((automation, focused, com));
         Ok((
             TargetInjectionCheck {
                 is_sensitive: false,
@@ -1317,10 +1347,122 @@ pub(crate) fn probe_target_editability(target: Target) -> Option<bool> {
     check.editable
 }
 
-/// 浏览器 / Electron / PDF 等应用常不暴露 UIA TextPattern，在显式触发助手提问/选区编辑时
-/// 退回瞬态 `Ctrl+C` 抓取选区并在读取后立即恢复原剪贴板（对齐主分支 `capture_selection_for_target`）。
+fn is_terminal_app_name(name: &str) -> bool {
+    crate::scene_apps::resolve_app_scene(name, None) == "终端"
+}
+
+fn target_is_terminal_app_candidates(candidates: &[String]) -> bool {
+    candidates.iter().any(|cand| is_terminal_app_name(cand))
+}
+
+fn target_is_sensitive_app_candidates(candidates: &[String]) -> bool {
+    candidates.iter().any(|cand| crate::context::sensitive(cand))
+}
+
+/// 剪贴板恢复前的归属与并发裁决（纯函数，供即时恢复与迟到善后共用）：
+/// 仅当序列号确实发生变化且稳定、本程序未发起其他剪贴板事务、用户仍在原目标窗口且未按下 Ctrl、
+/// 且剪贴板所有者未归属其他无关进程时才允许恢复；任一条件拿不准就不恢复，避免覆盖用户随后复制的新内容。
+fn should_restore_clipboard_backup(
+    seq_changed: bool,
+    seq_stable: bool,
+    epoch_unchanged: bool,
+    same_foreground_window: bool,
+    ctrl_pressed: bool,
+    owner_pid: Option<u32>,
+    target_pid: u32,
+) -> bool {
+    if !seq_changed || !seq_stable || !epoch_unchanged || !same_foreground_window || ctrl_pressed {
+        return false;
+    }
+    match owner_pid {
+        Some(pid) if pid != 0 && target_pid != 0 => pid == target_pid,
+        _ => true,
+    }
+}
+
 #[cfg(windows)]
-fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation::CancellationFlag) -> Option<String> {
+fn clipboard_owner_pid() -> Option<u32> {
+    use windows_nsh::Win32::System::DataExchange::GetClipboardOwner;
+    let owner = unsafe { GetClipboardOwner() }.ok()?;
+    if owner.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+#[cfg(windows)]
+fn spawn_late_clipboard_restore(
+    target: Target,
+    seq_before: u32,
+    expected_epoch: u64,
+    backup: crate::windows_native::ClipboardBackup,
+) {
+    use windows_nsh::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    const LATE_WATCH_LIMIT: Duration = Duration::from_millis(1000);
+    const LATE_WATCH_POLL: Duration = Duration::from_millis(20);
+    const LATE_SETTLE_WAIT: Duration = Duration::from_millis(20);
+
+    let _ = std::thread::Builder::new()
+        .name("sayit-clip-restore".into())
+        .spawn(move || {
+            let deadline = Instant::now() + LATE_WATCH_LIMIT;
+            while Instant::now() < deadline {
+                if crate::windows_native::clipboard_op_epoch() != expected_epoch {
+                    return;
+                }
+                let ctrl_down = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0;
+                let same_fg = Target::foreground().is_some_and(|now| now.same_window(target));
+                if ctrl_down || !same_fg {
+                    return;
+                }
+                let seq_now = unsafe { GetClipboardSequenceNumber() };
+                if seq_now != seq_before {
+                    std::thread::sleep(LATE_SETTLE_WAIT);
+                    let seq_seen = unsafe { GetClipboardSequenceNumber() };
+                    let res = crate::windows_native::try_restore_clipboard_if_epoch(
+                        expected_epoch,
+                        backup,
+                        || {
+                            let seq_final = unsafe { GetClipboardSequenceNumber() };
+                            let still_fg =
+                                Target::foreground().is_some_and(|now| now.same_window(target));
+                            let ctrl_now =
+                                unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0;
+                            should_restore_clipboard_backup(
+                                seq_final != seq_before,
+                                seq_final == seq_seen,
+                                true,
+                                still_fg,
+                                ctrl_now,
+                                clipboard_owner_pid(),
+                                target.process,
+                            )
+                        },
+                    );
+                    if let Err(err) = res {
+                        crate::settings_ext::record_bg_diag(
+                            "clipboard",
+                            &format!("late selection restore failed: {err}"),
+                        );
+                    }
+                    return;
+                }
+                std::thread::sleep(LATE_WATCH_POLL);
+            }
+        });
+}
+
+/// 浏览器 / Electron / PDF 等应用常不暴露 UIA TextPattern，在显式触发助手提问/选区编辑时
+/// 退回瞬态 `Ctrl+C` 抓取选区并在读取后立即恢复原剪贴板：
+/// - 统一拒绝向敏感软件、终端、密码框或 UIA 探测失败的目标发 `Ctrl+C`；
+/// - 备份到快速恢复全程持有 `CLIPBOARD_RESTORE` 互斥锁，超时或取消后交由有上限善后线程留意迟到复制，不阻塞录音开始。
+#[cfg(windows)]
+fn capture_selection_via_clipboard(
+    target: Target,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Option<String> {
     use windows_nsh::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
     };
@@ -1328,9 +1470,14 @@ fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation:
     use windows_nsh::Win32::System::Ole::CF_UNICODETEXT;
     use windows_nsh::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL};
 
-    if !Target::foreground().is_some_and(|now| now.same_window(target))
+    if target == Target::empty()
+        || !Target::foreground().is_some_and(|now| now.same_window(target))
         || cancel.load(Ordering::Acquire)
     {
+        return None;
+    }
+    let cands = target.app_candidates();
+    if target_is_sensitive_app_candidates(&cands) || target_is_terminal_app_candidates(&cands) {
         return None;
     }
     let read_clip_text = || -> Option<String> {
@@ -1366,10 +1513,18 @@ fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation:
             result
         }
     };
-    let backup = crate::windows_native::backup_clipboard_snapshot().ok()?;
+    let tx = crate::windows_native::begin_clipboard_transaction();
+    let backup = tx.capture_snapshot().ok()?;
     let seq_before = unsafe { GetClipboardSequenceNumber() };
     // 等待用户松开可能干扰 Ctrl+C 的 Alt/Shift/Win 修饰键；焦点改变或取消则不发 Ctrl+C。
     if target.wait_ready(cancel).is_err() {
+        return None;
+    }
+    // 发 Ctrl+C 前再次确认未切窗且焦点非密码框，避免 wait_ready 期间切入受保护控件。
+    let Ok((recheck, _)) = probe_target_uia_any(target) else {
+        return None;
+    };
+    if recheck.is_sensitive {
         return None;
     }
     let vk_c = VIRTUAL_KEY(b'C' as u16);
@@ -1395,22 +1550,45 @@ fn capture_selection_via_clipboard(target: Target, cancel: &crate::cancellation:
         return None;
     }
     let deadline = Instant::now() + Duration::from_millis(160);
-    let mut changed = false;
+    let mut seq_seen = seq_before;
     while Instant::now() < deadline {
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        if unsafe { GetClipboardSequenceNumber() } != seq_before {
-            changed = true;
+        let now = unsafe { GetClipboardSequenceNumber() };
+        if now != seq_before {
+            seq_seen = now;
             break;
         }
         std::thread::sleep(Duration::from_millis(12));
     }
     let cancelled = cancel.load(Ordering::Acquire);
-    let changed = changed || unsafe { GetClipboardSequenceNumber() } != seq_before;
-    let captured = (!cancelled && changed).then(read_clip_text).flatten();
-    if changed
-        && let Err(err) = crate::windows_native::restore_clipboard_snapshot(backup)
+    let seq_after = unsafe { GetClipboardSequenceNumber() };
+    let changed = seq_after != seq_before;
+    if !changed {
+        // 超时或取消时尚未观测到复制完成：先释放互斥锁避免阻塞录音与其他剪贴板操作，
+        // 交由有上限善后线程继续留意目标窗口的迟到复制并安全恢复原剪贴板。
+        let epoch = tx.epoch();
+        drop(tx);
+        spawn_late_clipboard_restore(target, seq_before, epoch, backup);
+        return None;
+    }
+    if seq_seen == seq_before {
+        seq_seen = seq_after;
+    }
+    let captured = (!cancelled).then(read_clip_text).flatten();
+    let seq_before_restore = unsafe { GetClipboardSequenceNumber() };
+    let same_fg = Target::foreground().is_some_and(|now| now.same_window(target));
+    let ctrl_down = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0;
+    if should_restore_clipboard_backup(
+        true,
+        seq_before_restore == seq_seen,
+        true,
+        same_fg,
+        ctrl_down,
+        clipboard_owner_pid(),
+        target.process,
+    ) && let Err(err) = tx.restore_snapshot(backup)
     {
         crate::settings_ext::record_bg_diag(
             "clipboard",
@@ -1483,6 +1661,46 @@ fn send_right_collapse() {
     let _ = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UiaSelectionRead {
+    Selected(String),
+    /// 系统接口明确报告当前无选中文字。
+    Empty,
+    /// 控件未暴露选区接口或读取失败。
+    Unavailable,
+}
+
+/// 智能助手提问捕获选区的策略裁决：
+/// - 敏感软件或密码框直接拦截并标记敏感；
+/// - 非敏感时优先采用 UIA/只读控件读到的选区；
+/// - 系统接口明确报告「没有选中文字」时不发 Ctrl+C，按无选区继续；
+/// - 终端类程序与 UIA 探测失败（无法排除密码框）时同样绝不发 Ctrl+C。
+fn resolve_ask_selection_decision(
+    sensitive_app: bool,
+    terminal_app: bool,
+    probe_ok: bool,
+    is_sensitive: bool,
+    uia_read: UiaSelectionRead,
+    fallback_copy: impl FnOnce() -> Option<String>,
+) -> (bool, String) {
+    if sensitive_app || is_sensitive {
+        return (true, String::new());
+    }
+    match uia_read {
+        UiaSelectionRead::Selected(text) => (false, text),
+        UiaSelectionRead::Empty => (false, String::new()),
+        UiaSelectionRead::Unavailable => {
+            if !probe_ok || terminal_app {
+                return (false, String::new());
+            }
+            let copied = fallback_copy()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_default();
+            (false, copied)
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn assistant(
     mut job: Job,
@@ -1493,7 +1711,9 @@ pub fn assistant(
 ) -> Result<Event, String> {
     use engine::Task;
     let task = Task::assistant(tab).ok_or("未知助手操作")?;
-    if !Target::foreground().is_some_and(|now| now.same_window(target)) {
+    if !(task == Task::Ask && target == Target::empty())
+        && !Target::foreground().is_some_and(|now| now.same_window(target))
+    {
         return Err("输入焦点已改变".into());
     }
     let _ime_suppression = VoiceImeSuppressionGuard::enter();
@@ -1531,27 +1751,51 @@ pub fn assistant(
                 .spawn(move || -> (bool, String) {
                     if worker_cancel.load(Ordering::Acquire)
                         || job_cancel.load(Ordering::Acquire)
+                        || target == Target::empty()
                     {
                         return (false, String::new());
                     }
-                    let uia_probe = probe_target_uia(target).ok();
-                    let is_sensitive =
-                        uia_probe.as_ref().is_some_and(|(check, _)| check.is_sensitive);
-                    if is_sensitive {
+                    let cands = target.app_candidates();
+                    let sensitive_app = target_is_sensitive_app_candidates(&cands);
+                    if sensitive_app {
                         return (true, String::new());
                     }
-                    let uia_selected = uia_probe
-                        .as_ref()
-                        .and_then(|(_, session)| session.as_ref())
-                        .and_then(|(_, field, _)| Selection::read(field).ok())
-                        .map(|s| s.text)
-                        .unwrap_or_default();
-                    let selected = if !uia_selected.trim().is_empty() {
-                        uia_selected
-                    } else {
-                        String::new()
+                    let terminal_app = target_is_terminal_app_candidates(&cands);
+                    let uia_probe = probe_target_uia_any(target);
+                    let (probe_ok, is_sensitive, uia_read) = match uia_probe {
+                        Ok((check, session)) => {
+                            let read = if check.is_sensitive {
+                                UiaSelectionRead::Unavailable
+                            } else if let Some((_, field, _)) = session.as_ref() {
+                                match Selection::read(field) {
+                                    Ok(sel) if !sel.text.trim().is_empty() => {
+                                        UiaSelectionRead::Selected(sel.text)
+                                    }
+                                    Ok(_) => UiaSelectionRead::Empty,
+                                    Err(_) => UiaSelectionRead::Unavailable,
+                                }
+                            } else {
+                                UiaSelectionRead::Unavailable
+                            };
+                            (true, check.is_sensitive, read)
+                        }
+                        Err(_) => (false, false, UiaSelectionRead::Unavailable),
                     };
-                    (false, selected)
+                    resolve_ask_selection_decision(
+                        sensitive_app,
+                        terminal_app,
+                        probe_ok,
+                        is_sensitive,
+                        uia_read,
+                        || {
+                            if worker_cancel.load(Ordering::Acquire)
+                                || job_cancel.load(Ordering::Acquire)
+                            {
+                                return None;
+                            }
+                            capture_selection_via_clipboard(target, &worker_cancel)
+                        },
+                    )
                 })
                 .ok(),
         };
@@ -1601,7 +1845,9 @@ pub fn assistant(
         } else {
             None
         };
-        let insert = capture_verified_for_target(target);
+        let insert = (target != Target::empty())
+            .then(|| capture_verified_for_target(target))
+            .flatten();
         let _ = job.tx.send(Event::AskTargets {
             screen,
             insert,
@@ -1650,14 +1896,17 @@ pub fn assistant(
     }
 
     // Task::Edit：优先读 UIA 选区/上次输入锚点；网页/Electron/PDF 或无 TextPattern 编辑器走 Ctrl+C 与 Shift+Left 回选，只读场景流式展示到回答窗。
-    let uia_probe = probe_target_uia(target).ok();
-    let check_editable = uia_probe
-        .as_ref()
-        .is_none_or(|(check, _)| !check.is_sensitive && check.editable != Some(false));
-    if uia_probe.as_ref().is_some_and(|(check, _)| check.is_sensitive) {
+    let edit_cands = target.app_candidates();
+    if target_is_sensitive_app_candidates(&edit_cands) {
         return Err("当前输入框为受保护区域，已取消选区编辑".into());
     }
-    let session = uia_probe.and_then(|(_, s)| s);
+    let uia_probe = probe_target_uia_any(target)
+        .map_err(|_| "无法确认当前输入框安全状态，已取消选区编辑".to_owned())?;
+    if uia_probe.0.is_sensitive {
+        return Err("当前输入框为受保护区域，已取消选区编辑".into());
+    }
+    let check_editable = uia_probe.0.editable != Some(false);
+    let session = uia_probe.1;
     let uia_initial = session
         .as_ref()
         .and_then(|(_, field, _)| Selection::read(field).ok());
@@ -1679,7 +1928,14 @@ pub fn assistant(
         });
 
     if !has_uia_editable_selection && !has_prior_anchor {
-        let initial_clip = capture_selection_via_clipboard(target, &job.cancel);
+        let initial_insert = check_editable
+            .then(|| capture_verified_for_target(target))
+            .flatten();
+        let initial_clip = uia_initial
+            .as_ref()
+            .filter(|sel| !sel.text.trim().is_empty())
+            .map(|sel| sel.text.clone())
+            .or_else(|| capture_selection_via_clipboard(target, &job.cancel));
         let reselect_prev = (initial_clip.is_none() && check_editable)
             .then(|| {
                 previous.as_ref().filter(|p| {
@@ -1785,7 +2041,7 @@ pub fn assistant(
         }
         let screen =
             crate::context::screen_target_from_hwnd(target.window as isize, current_cursor_pos());
-        let insert = capture_verified_for_target(target);
+        let insert = initial_insert;
         let _ = job.tx.send(Event::AskTargets {
             screen,
             insert,
@@ -1823,6 +2079,7 @@ pub fn assistant(
     } else {
         None
     };
+    let initial_insert = capture_verified_from_field(target, field, Some(&initial));
     let spoken = match job.run_voice()? {
         engine::intent::Output::IdleStopped(text) => {
             return Ok(Event::IdleStopped { text });
@@ -1900,7 +2157,7 @@ pub fn assistant(
                 target.window as isize,
                 current_cursor_pos(),
             );
-            let insert = capture_verified_for_target(target);
+            let insert = initial_insert;
             let _ = job.tx.send(Event::AskTargets {
                 screen,
                 insert,
@@ -2195,6 +2452,11 @@ pub fn run(
     let selected = selection
         .as_ref()
         .filter(|s| job.settings.auto_intent && !s.text.trim().is_empty());
+    let initial_edit_insert = selected.and_then(|sel| {
+        initial
+            .as_ref()
+            .and_then(|(_, field, _)| capture_verified_from_field(target, field, Some(sel)))
+    });
     let pending = std::cell::OnceCell::new();
     struct StopFlagGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
     impl Drop for StopFlagGuard {
@@ -2644,13 +2906,13 @@ pub fn run(
                     target.window as isize,
                     current_cursor_pos(),
                 );
-                let insert = capture_verified_for_target(target);
                 let _ = job.tx.send(Event::AskTargets {
                     screen,
-                    insert,
+                    insert: initial_edit_insert,
                     precaptured: None,
                     screen_text: None,
                 });
+                crate::engine::play_end_cue(&job.settings);
                 return Ok(Event::Assistant(
                     engine::intent::AssistantOutput::EditResult {
                         selection: selected.map(|s| s.text.clone()).unwrap_or_default(),
@@ -2725,6 +2987,7 @@ pub fn run(
                     screen_text,
                 });
             }
+            crate::engine::play_end_cue(&job.settings);
             return Ok(Event::Assistant(result));
         }
     };
@@ -2909,6 +3172,23 @@ fn current_cursor_pos() -> Option<(i32, i32)> {
 }
 
 #[cfg(windows)]
+fn window_title_for_target(target: Target) -> Option<String> {
+    use windows_nsh::Win32::Foundation::HWND as NshHwnd;
+    use windows_nsh::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    if target.window == 0 {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetWindowTextW(NshHwnd(target.window as *mut _), &mut buf) };
+    if len <= 0 {
+        return None;
+    }
+    let title = String::from_utf16_lossy(&buf[..len as usize]);
+    let trimmed = title.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(windows)]
 fn capture_verified_from_field(
     target: Target,
     field: &IUIAutomationElement,
@@ -2927,7 +3207,7 @@ fn capture_verified_from_field(
         target,
         field_runtime_id,
         app_name,
-        window_title: None,
+        window_title: window_title_for_target(target),
         selection_digest,
         caret_offset,
     })
@@ -2952,7 +3232,7 @@ fn capture_verified_for_target(target: Target) -> Option<VerifiedInputTarget> {
             target,
             field_runtime_id: Vec::new(),
             app_name,
-            window_title: None,
+            window_title: window_title_for_target(target),
             selection_digest: None,
             caret_offset: None,
         })
@@ -3108,6 +3388,7 @@ fn probe_live_target(expected: &VerifiedInputTarget) -> LiveTargetProbe {
     {
         return probe;
     }
+    probe.window_title = window_title_for_target(expected.target);
     if let Ok((check, session)) = probe_target_uia(expected.target) {
         probe.is_password = check.is_sensitive;
         probe.is_readonly = check.editable == Some(false);
@@ -3820,6 +4101,47 @@ pub fn start_external(s: Studio, target: Target, origin: Origin) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssistantTriggerAction {
+    InAppVoice,
+    External(Target),
+    Ignore,
+}
+
+fn resolve_assistant_trigger_action(
+    tab: usize,
+    target: Option<Target>,
+    own_window_active: bool,
+    on_assistant_page_without_modal: bool,
+) -> AssistantTriggerAction {
+    let is_ask = tab == 2;
+    if let Some(target) = target {
+        if target.is_own_process() {
+            if on_assistant_page_without_modal {
+                AssistantTriggerAction::InAppVoice
+            } else if is_ask {
+                AssistantTriggerAction::External(Target::empty())
+            } else {
+                AssistantTriggerAction::Ignore
+            }
+        } else {
+            AssistantTriggerAction::External(target)
+        }
+    } else if own_window_active {
+        if on_assistant_page_without_modal {
+            AssistantTriggerAction::InAppVoice
+        } else if is_ask {
+            AssistantTriggerAction::External(Target::empty())
+        } else {
+            AssistantTriggerAction::Ignore
+        }
+    } else if is_ask {
+        AssistantTriggerAction::External(Target::empty())
+    } else {
+        AssistantTriggerAction::Ignore
+    }
+}
+
 pub fn trigger_assistant(s: Studio, tab: usize, captured_target: Option<Target>) {
     if s.preview
         || s.exiting.get()
@@ -3838,25 +4160,24 @@ pub fn trigger_assistant(s: Studio, tab: usize, captured_target: Option<Target>)
         }
         return;
     }
-    if let Some(target) = captured_target.or_else(Target::foreground) {
-        if target.is_own_process() {
-            if s.page.get_untracked() == Page::Assistant
-                && s.modal.get_untracked().is_none()
-            {
-                s.voice_input(tab);
+    let on_assistant =
+        s.page.get_untracked() == Page::Assistant && s.modal.get_untracked().is_none();
+    match resolve_assistant_trigger_action(
+        tab,
+        captured_target.or_else(Target::foreground),
+        local_window(),
+        on_assistant,
+    ) {
+        AssistantTriggerAction::InAppVoice => s.voice_input(tab),
+        AssistantTriggerAction::External(target) => {
+            if !s.external_ready(tab) {
+                let prefs = s.prefs.get_untracked();
+                crate::indicator::show_notice(&prefs, "请先配置语音识别和助手模型");
+                return;
             }
-            return;
+            start_external(s, target, Origin::Assistant(tab));
         }
-        if !s.external_ready(tab) {
-            let prefs = s.prefs.get_untracked();
-            crate::indicator::show_notice(&prefs, "请先配置语音识别和助手模型");
-            return;
-        }
-        start_external(s, target, Origin::Assistant(tab))
-    } else if local_window() {
-        if s.page.get_untracked() == Page::Assistant && s.modal.get_untracked().is_none() {
-            s.voice_input(tab);
-        }
+        AssistantTriggerAction::Ignore => {}
     }
 }
 
@@ -4553,5 +4874,234 @@ mod tests {
         let mut session_none = VoiceImeSession::new(None, Some(1001), true);
         assert_eq!(session_none.track(), VoiceDeliveryTrack::Clipboard);
         assert_eq!(session_none.try_commit("测试").unwrap(), false);
+    }
+
+    #[test]
+    fn ask_selection_decision_reads_readonly_uia_then_clipboard_while_blocking_sensitive() {
+        let mut copied = false;
+        let (sens, text) = resolve_ask_selection_decision(
+            true,
+            false,
+            true,
+            false,
+            UiaSelectionRead::Selected("secret".into()),
+            || {
+                copied = true;
+                Some("clip".into())
+            },
+        );
+        assert!(sens && text.is_empty() && !copied);
+
+        let mut copied = false;
+        let (sens, text) = resolve_ask_selection_decision(
+            false,
+            false,
+            true,
+            true,
+            UiaSelectionRead::Selected("pwd".into()),
+            || {
+                copied = true;
+                Some("clip".into())
+            },
+        );
+        assert!(sens && text.is_empty() && !copied);
+
+        // 只读控件通过 UIA 直接读到选区时，不触发剪贴板复制
+        let mut copied = false;
+        let (sens, text) = resolve_ask_selection_decision(
+            false,
+            false,
+            true,
+            false,
+            UiaSelectionRead::Selected("网页选中文本".into()),
+            || {
+                copied = true;
+                Some("clip".into())
+            },
+        );
+        assert!(!sens && text == "网页选中文本" && !copied);
+
+        // 系统接口明确返回「没有选中文字」时，提问绝不发 Ctrl+C，按无选区继续
+        let mut copied = false;
+        let (sens, text) = resolve_ask_selection_decision(
+            false,
+            false,
+            true,
+            false,
+            UiaSelectionRead::Empty,
+            || {
+                copied = true;
+                Some("整行误复制".into())
+            },
+        );
+        assert!(!sens && text.is_empty() && !copied);
+
+        // 终端类程序即使 UIA 不可用，也绝不发 Ctrl+C
+        let mut copied = false;
+        let (sens, text) = resolve_ask_selection_decision(
+            false,
+            true,
+            true,
+            false,
+            UiaSelectionRead::Unavailable,
+            || {
+                copied = true;
+                Some("terminal".into())
+            },
+        );
+        assert!(!sens && text.is_empty() && !copied);
+
+        // 非终端、UIA 读不到且确认非密码框时，回退复制方式
+        let mut copied = false;
+        let (sens, text) = resolve_ask_selection_decision(
+            false,
+            false,
+            true,
+            false,
+            UiaSelectionRead::Unavailable,
+            || {
+                copied = true;
+                Some("PDF 选中文本".into())
+            },
+        );
+        assert!(!sens && text == "PDF 选中文本" && copied);
+
+        // UIA 探测失败无法排除密码框时，保守不触发复制
+        let mut copied = false;
+        let (sens, text) = resolve_ask_selection_decision(
+            false,
+            false,
+            false,
+            false,
+            UiaSelectionRead::Unavailable,
+            || {
+                copied = true;
+                Some("clip".into())
+            },
+        );
+        assert!(!sens && text.is_empty() && !copied);
+    }
+
+    #[test]
+    fn terminal_detection_late_clipboard_restore_and_window_title_verification() {
+        for term in [
+            "WindowsTerminal.exe",
+            "powershell.exe",
+            "pwsh",
+            "cmd.exe",
+            "wezterm-gui.exe",
+            "alacritty",
+            "iTerm2",
+        ] {
+            assert!(is_terminal_app_name(term), "should detect terminal: {term}");
+        }
+        assert!(!is_terminal_app_name("chrome.exe"));
+        assert!(!is_terminal_app_name("notepad.exe"));
+
+        // 仅在序列号变化稳定、本程序未发起新事务、仍在原窗、未按 Ctrl 且归属原进程时恢复
+        assert!(should_restore_clipboard_backup(
+            true,
+            true,
+            true,
+            true,
+            false,
+            Some(42),
+            42
+        ));
+        assert!(!should_restore_clipboard_backup(
+            false, true, true, true, false, Some(42), 42
+        ));
+        assert!(!should_restore_clipboard_backup(
+            true, false, true, true, false, Some(42), 42
+        ));
+        assert!(!should_restore_clipboard_backup(
+            true, true, false, true, false, Some(42), 42
+        ));
+        assert!(!should_restore_clipboard_backup(
+            true, true, true, false, false, Some(42), 42
+        ));
+        assert!(!should_restore_clipboard_backup(
+            true, true, true, true, true, Some(42), 42
+        ));
+        assert!(!should_restore_clipboard_backup(
+            true, true, true, true, false, Some(99), 42
+        ));
+
+        // 窗口标题变化时拒绝自动插入（防止同 HWND 切换标签页或聊天会话误插）
+        let t = Target {
+            process: 1001,
+            window: 2002,
+            focus: 0,
+        };
+        let expected = VerifiedInputTarget {
+            target: t,
+            field_runtime_id: Vec::new(),
+            app_name: "chrome.exe".into(),
+            window_title: Some("文档 A - Chrome".into()),
+            selection_digest: None,
+            caret_offset: None,
+        };
+        let mut live = LiveTargetProbe {
+            window_alive: true,
+            minimized: false,
+            foreground_target: Some(t),
+            app_name: "chrome.exe".into(),
+            window_title: Some("文档 A - Chrome".into()),
+            editable: true,
+            is_password: false,
+            is_readonly: false,
+            has_focus: true,
+            is_enabled: true,
+            field_runtime_id: None,
+            selection_digest: None,
+            caret_offset: None,
+        };
+        assert!(verify_live_target(&expected, &live, false, false).is_ok());
+        live.window_title = Some("文档 B - Chrome".into());
+        assert!(verify_live_target(&expected, &live, false, false).is_err());
+    }
+
+    #[test]
+    fn assistant_trigger_action_allows_ask_on_empty_desktop_and_non_assistant_own_page() {
+        let own = Target {
+            process: std::process::id(),
+            window: 100,
+            focus: 0,
+        };
+        let external = Target {
+            process: std::process::id().wrapping_add(1).max(1),
+            window: 200,
+            focus: 0,
+        };
+
+        // 桌面无前景窗口：提问应允许以空目标启动外部录音，翻译/选区编辑忽略
+        assert_eq!(
+            resolve_assistant_trigger_action(2, None, false, false),
+            AssistantTriggerAction::External(Target::empty())
+        );
+        assert_eq!(
+            resolve_assistant_trigger_action(0, None, false, false),
+            AssistantTriggerAction::Ignore
+        );
+        assert_eq!(
+            resolve_assistant_trigger_action(1, None, false, false),
+            AssistantTriggerAction::Ignore
+        );
+
+        // 焦点在本应用非助手页：提问仍以空目标启动，在助手页无弹窗时走页内语音输入
+        assert_eq!(
+            resolve_assistant_trigger_action(2, Some(own), true, false),
+            AssistantTriggerAction::External(Target::empty())
+        );
+        assert_eq!(
+            resolve_assistant_trigger_action(2, Some(own), true, true),
+            AssistantTriggerAction::InAppVoice
+        );
+
+        // 外部前景窗口：按原目标启动
+        assert_eq!(
+            resolve_assistant_trigger_action(2, Some(external), false, false),
+            AssistantTriggerAction::External(external)
+        );
     }
 }

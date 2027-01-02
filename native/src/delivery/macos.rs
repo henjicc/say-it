@@ -1000,7 +1000,9 @@ pub fn assistant(
     track: bool,
 ) -> Result<Event, String> {
     let task = Task::assistant(tab).ok_or("未知助手操作")?;
-    if !Target::foreground().is_some_and(|now| same_target_window(now, target)) {
+    if !(task == Task::Ask && target == Target::empty())
+        && !Target::foreground().is_some_and(|now| same_target_window(now, target))
+    {
         return Err("输入焦点已改变".into());
     }
     let cancelled = || job.cancel.load(Ordering::Acquire);
@@ -1054,7 +1056,10 @@ pub fn assistant(
             handle: std::thread::Builder::new()
                 .name("sayit-ask-selection".into())
                 .spawn(move || -> (bool, String) {
-                    if worker_stop.load(Ordering::Acquire) || job_cancel.load(Ordering::Acquire) {
+                    if worker_stop.load(Ordering::Acquire)
+                        || job_cancel.load(Ordering::Acquire)
+                        || target == Target::empty()
+                    {
                         return (false, String::new());
                     }
                     if target_is_sensitive_app(target)
@@ -1068,11 +1073,22 @@ pub fn assistant(
                         if ax.secure {
                             return (true, String::new());
                         }
-                        if let Some(sel) = ax.selected_text
-                            && !sel.trim().is_empty()
-                        {
-                            return (false, sel);
+                        if let Some(sel) = ax.selected_text {
+                            if !sel.trim().is_empty() {
+                                return (false, sel);
+                            }
+                            return (false, String::new());
                         }
+                        if ax.selection_length == Some(0) {
+                            return (false, String::new());
+                        }
+                    }
+                    if target
+                        .app_candidates()
+                        .iter()
+                        .any(|c| crate::scene_apps::resolve_app_scene(c, None) == "终端")
+                    {
+                        return (false, String::new());
                     }
                     if !worker_stop.load(Ordering::Acquire)
                         && !job_cancel.load(Ordering::Acquire)
@@ -1138,7 +1154,9 @@ pub fn assistant(
         } else {
             None
         };
-        let insert = capture_verified_for_target(target);
+        let insert = (target != Target::empty())
+            .then(|| capture_verified_for_target(target))
+            .flatten();
         let _ = job.tx.send(Event::AskTargets {
             screen,
             insert,
@@ -1188,6 +1206,9 @@ pub fn assistant(
     }
     let is_sensitive = probe.is_err();
     let check_editable = probe.is_ok_and(|c| !c.is_sensitive && c.editable != Some(false));
+    let initial_insert = check_editable
+        .then(|| capture_verified_for_target(target))
+        .flatten();
     let initial_selected = read_selection(target, is_sensitive);
     let reselect_prev = (initial_selected.trim().is_empty() && check_editable)
         .then(|| {
@@ -1292,7 +1313,7 @@ pub fn assistant(
         }
         return Ok(Event::Complete(Ok(result)));
     }
-    let insert = capture_verified_for_target(target);
+    let insert = initial_insert;
     let screen = crate::context::screen_target_from_hwnd(
         target.window as isize,
         quartz_cursor_pos(),
@@ -1422,6 +1443,9 @@ pub fn run(
         .and_then(|ax| ax.selected_text.as_deref())
         .filter(|s| job.settings.auto_intent && !s.trim().is_empty())
         .map(str::to_owned);
+    let initial_edit_insert = selected_text
+        .as_ref()
+        .and_then(|_| capture_verified_for_target(target));
     let valid_window = || {
         Target::foreground().is_some_and(|now| same_target_window(now, target))
             && !job.cancel.load(Ordering::Acquire)
@@ -1940,13 +1964,13 @@ pub fn run(
                     target.window as isize,
                     quartz_cursor_pos(),
                 );
-                let insert = capture_verified_for_target(target);
                 let _ = job.tx.send(Event::AskTargets {
                     screen,
-                    insert,
+                    insert: initial_edit_insert,
                     precaptured: None,
                     screen_text: None,
                 });
+                crate::engine::play_end_cue(&job.settings);
                 return Ok(Event::Assistant(
                     crate::engine::intent::AssistantOutput::EditResult {
                         selection: selected_text.clone().unwrap_or_default(),
@@ -2019,6 +2043,7 @@ pub fn run(
                     screen_text,
                 });
             }
+            crate::engine::play_end_cue(&job.settings);
             return Ok(Event::Assistant(result));
         }
     };

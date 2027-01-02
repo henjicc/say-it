@@ -3897,6 +3897,9 @@ impl Studio {
                                 .await
                                 .map_err(|e| e.to_string())
                                 .and_then(|r| r);
+                                if matches!(outcome, Ok(true) | Ok(false)) {
+                                    crate::engine::play_end_cue(&prefs);
+                                }
                                 let (orb_phase, notice, toast_msg) = match outcome {
                                     Ok(true) => (
                                         sayit_overlay_core::orb::OrbPhase::Success,
