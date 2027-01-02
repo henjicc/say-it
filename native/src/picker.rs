@@ -125,7 +125,7 @@ fn store_devices(kind: DeviceListKind, items: Vec<engine::Device>) {
     DEVICE_CACHE.with(|cache| cache.borrow_mut()[kind.slot()] = Some(items));
 }
 
-fn warm_devices(kind: DeviceListKind) {
+fn warm_devices(s: Studio, kind: DeviceListKind) {
     let slot = kind.slot();
     let should_load = DEVICE_CACHE.with(|c| c.borrow()[slot].is_none())
         && DEVICE_WARMING.with(|w| {
@@ -140,7 +140,7 @@ fn warm_devices(kind: DeviceListKind) {
     if !should_load {
         return;
     }
-    spawn(async move {
+    s.spawn_app(async move {
         let result = nsh_core::element::blocking(move || kind.load_blocking()).await;
         DEVICE_WARMING.with(|w| w.borrow_mut()[slot] = false);
         if let Ok(Ok(items)) = result {
@@ -157,7 +157,7 @@ fn store_fonts(items: Vec<String>) {
     FONT_CACHE.with(|cache| *cache.borrow_mut() = Some(items));
 }
 
-fn warm_fonts() {
+fn warm_fonts(s: Studio) {
     let should_load = FONT_CACHE.with(|c| c.borrow().is_none())
         && FONT_WARMING.with(|w| {
             if w.get() {
@@ -170,13 +170,43 @@ fn warm_fonts() {
     if !should_load {
         return;
     }
-    spawn(async move {
+    s.spawn_app(async move {
         let result = nsh_core::element::blocking(system_fonts).await;
         FONT_WARMING.with(|w| w.set(false));
         if let Ok(items) = result {
             store_fonts(items);
         }
     });
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ServiceKey {
+    id: String,
+    provider_id: Option<String>,
+    model: String,
+}
+
+impl ServiceKey {
+    fn from_service(svc: &application::Service) -> Self {
+        Self {
+            id: svc.id.clone(),
+            provider_id: svc.provider_id.clone(),
+            model: svc.model.clone(),
+        }
+    }
+
+    fn find<'a>(&self, services: &'a [application::Service]) -> Option<&'a application::Service> {
+        services
+            .iter()
+            .find(|svc| svc.id == self.id)
+            .or_else(|| {
+                services.iter().find(|svc| {
+                    self.provider_id.is_some()
+                        && svc.provider_id == self.provider_id
+                        && svc.model == self.model
+                })
+            })
+    }
 }
 
 fn position(top: f32, bottom: f32, height: f32, search: bool, model: bool) -> (bool, f32) {
@@ -540,7 +570,7 @@ impl Picker {
             }
             Self::DefaultModel => s.prefs.with(|p| {
                 p.default_service()
-                    .map(application::Service::title)
+                    .map(|svc| p.service_display_title(svc))
                     .or_else(|| p.pending_default().map(|(_, label)| label.to_owned()))
                     .unwrap_or_default()
             }),
@@ -590,7 +620,7 @@ impl Picker {
                                 return services::FOLLOW.into();
                             }
                             if let Some(svc) = p.resolve_service(route) {
-                                return svc.title();
+                                return p.service_display_title(svc);
                             }
                             return "请重新选择模型".into();
                         }
@@ -715,41 +745,8 @@ impl Picker {
             })),
             Self::DefaultModel => Ok(s
                 .prefs
-                .with_untracked(|p| p.services.iter().map(application::Service::title).collect())),
-            Self::Usage(task) => {
-                let mut list = local_options(s, task);
-                if s.prefs
-                    .with_untracked(|p| p.execution == ExecutionMode::Local)
-                {
-                    return Ok(list);
-                }
-                let exclude_acp = matches!(task, engine::Task::Optimize);
-                if !exclude_acp
-                    || s.prefs.with(|p| {
-                        p.default_service()
-                            .is_none_or(|svc| !svc.endpoint.starts_with("acp:"))
-                    })
-                {
-                    list.insert(0, services::FOLLOW.into());
-                }
-                list.extend(s.prefs.with(|p| {
-                    p.services
-                        .iter()
-                        .filter(|svc| !exclude_acp || !svc.endpoint.starts_with("acp:"))
-                        .map(application::Service::title)
-                        .collect::<Vec<_>>()
-                }));
-                if task == engine::Task::Translate {
-                    list.extend(s.prefs.with(|p| {
-                        engine::cloud::translations()
-                            .filter(|m| p.offers_translation(*m))
-                            .map(|m| m.label.to_owned())
-                            .chain(p.plugin_choices(None).map(|m| m.label))
-                            .collect::<Vec<_>>()
-                    }));
-                }
-                Ok(list)
-            }
+                .with_untracked(|p| p.services.iter().map(|svc| p.service_display_title(svc)).collect())),
+            Self::Usage(task) => Ok(self.options_with_keys(s)?.0),
             Self::Compare(_) => {
                 let usage = s.prefs.with_untracked(|p| p.comparison.usage());
                 let mut entries: Vec<String> = Vec::new();
@@ -852,37 +849,155 @@ impl Picker {
                 }
                 list
             })),
-            Self::SubtitleModel => {
-                // 实时字幕翻译不支持 Agent（ACP），仅在实时字幕翻译选择器中过滤 ACP 选项。
-                let mut list = local_options(s, engine::Task::Translate);
+            Self::SubtitleModel => Ok(self.options_with_keys(s)?.0),
+            Self::Polish => Ok(self.options_with_keys(s)?.0),
+        }
+    }
+
+    fn current_service_key(self, s: Studio) -> Option<ServiceKey> {
+        match self {
+            Self::DefaultModel => {
+                s.prefs.with(|p| p.default_service().map(ServiceKey::from_service))
+            }
+            Self::Polish => s.prefs.with(|p| {
+                if p.selection
+                    .routes
+                    .get(services::DICTATION_POLISH)
+                    .map(String::as_str)
+                    == Some(services::FOLLOW)
+                {
+                    return None;
+                }
+                p.dictation_service().map(ServiceKey::from_service)
+            }),
+            Self::Usage(task) => s.prefs.with(|p| {
+                if p.route(task) == Some(services::FOLLOW) {
+                    return None;
+                }
+                if task == engine::Task::Translate && p.dedicated_translation_for(false).is_some() {
+                    return None;
+                }
+                p.uses_service(task)
+                    .then(|| p.service(task).map(ServiceKey::from_service))
+                    .flatten()
+            }),
+            Self::SubtitleModel => s.prefs.with(|p| {
+                if !p.cloud_captions() || p.dedicated_translation_for(true).is_some() {
+                    return None;
+                }
+                let route = p.caption_route()?;
+                if route == services::FOLLOW {
+                    return None;
+                }
+                p.resolve_service(route).map(ServiceKey::from_service)
+            }),
+            _ => None,
+        }
+    }
+
+    fn options_with_keys(self, s: Studio) -> Result<(Vec<String>, Vec<Option<ServiceKey>>), String> {
+        match self {
+            Self::DefaultModel => Ok(s.prefs.with_untracked(|p| {
+                let mut labels = Vec::with_capacity(p.services.len());
+                let mut keys = Vec::with_capacity(p.services.len());
+                for svc in &p.services {
+                    labels.push(p.service_display_title(svc));
+                    keys.push(Some(ServiceKey::from_service(svc)));
+                }
+                (labels, keys)
+            })),
+            Self::Polish => Self::Usage(engine::Task::Polish).options_with_keys(s),
+            Self::Usage(task) => {
+                let locals = local_options(s, task);
+                let mut labels = Vec::new();
+                let mut keys = Vec::new();
+                for item in locals {
+                    labels.push(item);
+                    keys.push(None);
+                }
                 if s.prefs
                     .with_untracked(|p| p.execution == ExecutionMode::Local)
                 {
-                    return Ok(list);
+                    return Ok((labels, keys));
+                }
+                let exclude_acp = matches!(task, engine::Task::Optimize);
+                if !exclude_acp
+                    || s.prefs.with(|p| {
+                        p.default_service()
+                            .is_none_or(|svc| !svc.endpoint.starts_with("acp:"))
+                    })
+                {
+                    labels.insert(0, services::FOLLOW.into());
+                    keys.insert(0, None);
+                }
+                s.prefs.with(|p| {
+                    for svc in p
+                        .services
+                        .iter()
+                        .filter(|svc| !exclude_acp || !svc.endpoint.starts_with("acp:"))
+                    {
+                        labels.push(p.service_display_title(svc));
+                        keys.push(Some(ServiceKey::from_service(svc)));
+                    }
+                    if task == engine::Task::Translate {
+                        for m in engine::cloud::translations().filter(|m| p.offers_translation(*m))
+                        {
+                            labels.push(m.label.to_owned());
+                            keys.push(None);
+                        }
+                        for m in p.plugin_choices(None) {
+                            labels.push(m.label);
+                            keys.push(None);
+                        }
+                    }
+                });
+                Ok((labels, keys))
+            }
+            Self::SubtitleModel => {
+                let locals = local_options(s, engine::Task::Translate);
+                let mut labels = Vec::new();
+                let mut keys = Vec::new();
+                for item in locals {
+                    labels.push(item);
+                    keys.push(None);
+                }
+                if s.prefs
+                    .with_untracked(|p| p.execution == ExecutionMode::Local)
+                {
+                    return Ok((labels, keys));
                 }
                 if s.prefs.with(|p| {
                     p.default_service()
                         .is_none_or(|svc| !svc.endpoint.starts_with("acp:"))
                 }) {
-                    list.insert(0, services::FOLLOW.into());
+                    labels.insert(0, services::FOLLOW.into());
+                    keys.insert(0, None);
                 }
-                list.extend(s.prefs.with(|p| {
-                    p.services
+                s.prefs.with(|p| {
+                    for svc in p
+                        .services
                         .iter()
                         .filter(|svc| !svc.endpoint.starts_with("acp:"))
-                        .map(application::Service::title)
-                        .collect::<Vec<_>>()
-                }));
-                list.extend(s.prefs.with(|p| {
-                    engine::cloud::translations()
-                        .filter(|m| p.offers_translation(*m))
-                        .map(|m| m.label.to_owned())
-                        .chain(p.plugin_choices(None).map(|m| m.label))
-                        .collect::<Vec<_>>()
-                }));
-                Ok(list)
+                    {
+                        labels.push(p.service_display_title(svc));
+                        keys.push(Some(ServiceKey::from_service(svc)));
+                    }
+                    for m in engine::cloud::translations().filter(|m| p.offers_translation(*m)) {
+                        labels.push(m.label.to_owned());
+                        keys.push(None);
+                    }
+                    for m in p.plugin_choices(None) {
+                        labels.push(m.label);
+                        keys.push(None);
+                    }
+                });
+                Ok((labels, keys))
             }
-            Self::Polish => Self::Usage(engine::Task::Polish).options(s),
+            _ => {
+                let items = self.options(s)?;
+                let keys = vec![None; items.len()];
+                Ok((items, keys))
+            }
         }
     }
     fn choose(
@@ -890,6 +1005,7 @@ impl Picker {
         s: Studio,
         index: usize,
         entries: Signal<Vec<String>>,
+        service_keys: Stored<Vec<Option<ServiceKey>>>,
         devices: Stored<Vec<engine::Device>>,
     ) {
         match self {
@@ -897,11 +1013,15 @@ impl Picker {
             Self::ScreenText => {
                 if index == 0 {
                     s.prefs.update(|p| p.ocr_model.clear());
-                    spawn(async move {
+                    s.spawn_app(async move {
                         match nsh_core::element::blocking(crate::ocr::verify).await {
                             Ok(Ok(())) => {}
-                            Ok(Err(e)) => s.message.set(e),
-                            Err(e) => s.message.set(e.to_string()),
+                            Ok(Err(e)) => {
+                                let _ = s.message.try_set(e);
+                            }
+                            Err(e) => {
+                                let _ = s.message.try_set(e.to_string());
+                            }
                         }
                     });
                 } else {
@@ -1016,12 +1136,25 @@ impl Picker {
                 .update(|p| p.assistant.templates[tab].active = index),
             Self::SubtitleModel => {
                 let picked = entries.with_untracked(|v| v[index].clone());
+                let picked_key = service_keys.with(|keys| keys.get(index).cloned().flatten());
                 s.update_models(|p| {
                     if picked == services::FOLLOW {
                         p.selection.shared_translation = false;
                         p.selection.caption_model = None;
                         p.selection.extra_local_polish.remove("字幕翻译");
                         p.selection.caption_route = Some(services::FOLLOW.to_owned());
+                        return;
+                    }
+                    if let Some(svc) = picked_key
+                        .as_ref()
+                        .and_then(|key| key.find(&p.services))
+                        .filter(|v| !v.endpoint.starts_with("acp:"))
+                    {
+                        let svc_id = svc.id.clone();
+                        p.selection.shared_translation = false;
+                        p.selection.caption_model = None;
+                        p.selection.extra_local_polish.remove("字幕翻译");
+                        p.selection.caption_route = Some(svc_id);
                         return;
                     }
                     let plugin_id = p
@@ -1045,18 +1178,6 @@ impl Picker {
                         p.selection.caption_route = Some(id);
                         return;
                     }
-                    let svc_id = p
-                        .services
-                        .iter()
-                        .find(|v| !v.endpoint.starts_with("acp:") && v.title() == picked)
-                        .map(|v| v.id.clone());
-                    if let Some(svc_id) = svc_id {
-                        p.selection.shared_translation = false;
-                        p.selection.caption_model = None;
-                        p.selection.extra_local_polish.remove("字幕翻译");
-                        p.selection.caption_route = Some(svc_id);
-                        return;
-                    }
                     if let Some(model) = Polish::ALL.into_iter().find(|m| m.label() == picked) {
                         p.selection.shared_translation = false;
                         p.selection.caption_route = None;
@@ -1077,16 +1198,16 @@ impl Picker {
                 });
             }
             Self::Polish | Self::DefaultModel | Self::Usage(_) => {
+                let picked_key = service_keys.with(|keys| keys.get(index).cloned().flatten());
                 if matches!(
                     self,
                     Self::DefaultModel | Self::Polish | Self::Usage(engine::Task::Ask)
                 ) {
                     let notice = s.prefs.with_untracked(|p| {
                         let selected_label = entries.with_untracked(|list| list[index].clone());
-                        let chosen_service = p
-                            .services
-                            .iter()
-                            .find(|v| v.title() == selected_label);
+                        let chosen_service = picked_key
+                            .as_ref()
+                            .and_then(|key| key.find(&p.services));
                         match self {
                             Self::DefaultModel => {
                                 let svc = chosen_service?;
@@ -1128,7 +1249,7 @@ impl Picker {
                                             crate::context_panel::PendingScreenNotice::AssistantTextSwitch {
                                                 route_key: self.title().to_owned(),
                                                 route_value: svc.id.clone(),
-                                                model_label: svc.title(),
+                                                model_label: p.service_display_title(svc),
                                             },
                                         );
                                     }
@@ -1136,7 +1257,7 @@ impl Picker {
                                 }
                                 Some(crate::context_panel::PendingScreenNotice::UsageDefaultModelSwitch {
                                     service_id: svc.id.clone(),
-                                    model_label: svc.title(),
+                                    model_label: p.service_display_title(svc),
                                     both: needs_ctx && needs_vision,
                                     vision_only: !needs_ctx && needs_vision,
                                 })
@@ -1149,13 +1270,13 @@ impl Picker {
                                     if p.dictation_service().is_some_and(|cur| cur.id == svc.id) {
                                         return None;
                                     }
-                                    (Some(svc.id.clone()), svc.title())
+                                    (Some(svc.id.clone()), p.service_display_title(svc))
                                 } else if selected_label == services::FOLLOW {
                                     let def = p.default_service()?;
                                     if p.dictation_service().is_some_and(|cur| cur.id == def.id) {
                                         return None;
                                     }
-                                    (Some(services::FOLLOW.to_owned()), def.title())
+                                    (Some(services::FOLLOW.to_owned()), p.service_display_title(def))
                                 } else {
                                     return None;
                                 };
@@ -1190,7 +1311,7 @@ impl Picker {
                                             crate::context_panel::PendingScreenNotice::AssistantVisionSwitch {
                                                 route_key: self.title().to_owned(),
                                                 route_value: route_val,
-                                                model_label: target.title(),
+                                                model_label: candidate.service_display_title(target),
                                             },
                                         );
                                     }
@@ -1202,7 +1323,7 @@ impl Picker {
                                 Some(crate::context_panel::PendingScreenNotice::AssistantTextSwitch {
                                     route_key: self.title().to_owned(),
                                     route_value: route_val,
-                                    model_label: target.title(),
+                                    model_label: candidate.service_display_title(target),
                                 })
                             }
                             _ => None,
@@ -1247,33 +1368,41 @@ impl Picker {
                         }
                         p.selection.shared_translation = false;
                     }
-                    if self == Self::Usage(engine::Task::Translate) {
-                        let plugin = p
-                            .plugin_choices(None)
-                            .find(|m| entries.with_untracked(|v| m.label == v[index]));
-                        if let Some(m) = plugin {
-                            p.selection.routes.insert(key.into(), m.id);
-                            p.selection.extra_local_polish.remove(key);
-                            return;
-                        }
-                        if let Some(m) = engine::cloud::translations().find(|m| {
-                            entries.with_untracked(|v| m.label == v[index])
-                                && p.offers_translation(*m)
-                        }) {
-                            p.selection.routes.insert(key.into(), m.id.into());
-                            p.selection.extra_local_polish.remove(key);
-                            return;
-                        }
-                    }
-                    if let Some(service) = p
-                        .services
-                        .iter()
-                        .find(|v| entries.with_untracked(|list| v.title() == list[index]))
-                    {
-                        p.selection
-                            .routes
-                            .insert(key.to_owned(), service.id.clone());
+                    let chosen_service_id = picked_key
+                        .as_ref()
+                        .and_then(|skey| skey.find(&p.services))
+                        .map(|svc| svc.id.clone());
+                    let chosen_plugin_id = (chosen_service_id.is_none()
+                        && self == Self::Usage(engine::Task::Translate))
+                    .then(|| {
+                        p.plugin_choices(None)
+                            .find(|m| entries.with_untracked(|v| m.label == v[index]))
+                            .map(|m| m.id)
+                    })
+                    .flatten();
+                    let chosen_dedicated_id = (chosen_service_id.is_none()
+                        && chosen_plugin_id.is_none()
+                        && self == Self::Usage(engine::Task::Translate))
+                    .then(|| {
+                        engine::cloud::translations()
+                            .find(|m| {
+                                entries.with_untracked(|v| m.label == v[index])
+                                    && p.offers_translation(*m)
+                            })
+                            .map(|m| m.id)
+                    })
+                    .flatten();
+                    if let Some(svc_id) = chosen_service_id {
+                        p.selection.routes.insert(key.to_owned(), svc_id);
                         p.selection.extra_local_polish.remove(key);
+                    } else if let Some(plugin_id) = chosen_plugin_id {
+                        p.selection.routes.insert(key.into(), plugin_id);
+                        p.selection.extra_local_polish.remove(key);
+                        return;
+                    } else if let Some(dedicated_id) = chosen_dedicated_id {
+                        p.selection.routes.insert(key.into(), dedicated_id.into());
+                        p.selection.extra_local_polish.remove(key);
+                        return;
                     } else if entries.with_untracked(|list| list[index] == services::FOLLOW) {
                         p.selection
                             .routes
@@ -1459,6 +1588,7 @@ pub fn optimize(s: Studio) -> View {
     let shown = signal(false);
     let model_list_open = signal(false);
     let entries = signal(Vec::<String>::new());
+    let service_keys = stored(Vec::<Option<ServiceKey>>::new());
     let devices = stored(Vec::<engine::Device>::new());
     let close = move || {
         shown.set(false);
@@ -1482,7 +1612,8 @@ pub fn optimize(s: Studio) -> View {
         }
         let next = !shown.get_untracked();
         if next {
-            if let Ok(list) = kind.options(s) {
+            if let Ok((list, keys)) = kind.options_with_keys(s) {
+                service_keys.replace(keys);
                 entries.set(list);
             }
             model_list_open.set(false);
@@ -1730,7 +1861,8 @@ pub fn optimize(s: Studio) -> View {
                     .overflow_hidden()
                     .child(
                         action("选择优化模型", move || {
-                            if let Ok(list) = kind.options(s) {
+                            if let Ok((list, keys)) = kind.options_with_keys(s) {
+                                service_keys.replace(keys);
                                 entries.set(list);
                             }
                             model_list_open.update(|v| *v = !*v);
@@ -1769,6 +1901,7 @@ pub fn optimize(s: Studio) -> View {
                         move || model_list_open.get(),
                         move || {
                             let cur = kind.current(s);
+                            let cur_key = kind.current_service_key(s);
                             let list = entries.get();
                             scroll()
                                 .max_h(px(140.))
@@ -1776,9 +1909,14 @@ pub fn optimize(s: Studio) -> View {
                                 .border_color(rgb(t.line))
                                 .p(px(4.))
                                 .children(list.into_iter().enumerate().map(move |(idx, label)| {
-                                    let active = label == cur;
+                                    let active = match service_keys
+                                        .with(|keys| keys.get(idx).cloned().flatten())
+                                    {
+                                        Some(key) => cur_key.as_ref() == Some(&key),
+                                        None => cur_key.is_none() && label == cur,
+                                    };
                                     action(&label, move || {
-                                        kind.choose(s, idx, entries, devices);
+                                        kind.choose(s, idx, entries, service_keys, devices);
                                         model_list_open.set(false);
                                     })
                                     .w_full()
@@ -2244,15 +2382,16 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let anchor = element_ref();
     let selected = computed(move || kind.current(s));
     let entries = signal(Vec::<String>::new());
+    let entry_service_keys = stored(Vec::<Option<ServiceKey>>::new());
     let opened = signal(false);
     let devices = stored(Vec::<engine::Device>::new());
     let interpreter_ids = stored(Vec::<String>::new());
     let languages = stored(Vec::<Option<&'static str>>::new());
     if !s.preview {
         if let Some(dev_kind) = DeviceListKind::from_picker(kind) {
-            warm_devices(dev_kind);
+            warm_devices(s, dev_kind);
         } else if kind == Picker::Font {
-            warm_fonts();
+            warm_fonts(s);
         }
     }
     let disabled = move || {
@@ -2350,6 +2489,13 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
     let chosen = move |i: usize, items: &[String], current: &str| match kind {
         Picker::PolishTemplate => s.prefs.with(|p| p.polish_templates.active == i),
         Picker::Template(tab) => s.prefs.with(|p| p.assistant.templates[tab].active == i),
+        Picker::DefaultModel | Picker::Polish | Picker::Usage(_) | Picker::SubtitleModel => {
+            if let Some(key) = entry_service_keys.with(|keys| keys.get(i).cloned().flatten()) {
+                kind.current_service_key(s).as_ref() == Some(&key)
+            } else {
+                kind.current_service_key(s).is_none() && items[i] == current
+            }
+        }
         _ => items[i] == current,
     };
     let cursor = computed(move || {
@@ -2359,10 +2505,11 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
             entries.with(|items| ids.iter().find(|&&i| chosen(i, items, &current)).copied())
         })
     });
-    let show = move |items: Vec<String>| {
+    let show_with_keys = move |items: Vec<String>, keys: Vec<Option<ServiceKey>>| {
         pending.set(None);
         filter.set(0);
         provider.set(0);
+        entry_service_keys.replace(keys.clone());
         if model {
             let asr_usage = match kind {
                 Picker::Asr(u) => Some(u),
@@ -2400,8 +2547,31 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                 };
                 let pairs: Vec<(usize, String)> = items
                     .iter()
-                    .map(|name| {
+                    .enumerate()
+                    .map(|(entry_idx, name)| {
                         let v = name.as_str();
+                        if let Some(svc) = keys
+                            .get(entry_idx)
+                            .and_then(|k| k.as_ref())
+                            .and_then(|k| k.find(&p.services))
+                        {
+                            let mid = format!("{} {}", svc.id, svc.model);
+                            if svc.endpoint.starts_with("plugin:") {
+                                return (
+                                    svc.provider_id
+                                        .as_deref()
+                                        .and_then(|k| rows.iter().position(|src| src.key == k))
+                                        .unwrap_or_else(|| index(crate::plugins::TAB)),
+                                    mid,
+                                );
+                            }
+                            let src_idx = svc
+                                .provider_id
+                                .as_deref()
+                                .and_then(|k| rows.iter().position(|src| src.key == k))
+                                .unwrap_or_else(|| index(crate::model_sources::OTHER_TAB));
+                            return (src_idx, mid);
+                        }
                         if let Some(choice) = match kind {
                             Picker::Asr(usage) => {
                                 p.plugin_choices(Some(usage)).find(|m| m.label == v)
@@ -2511,6 +2681,10 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
         entries.set(items);
         query.set(String::new());
         opened.set(true);
+    };
+    let show = move |items: Vec<String>| {
+        let len = items.len();
+        show_with_keys(items, vec![None; len]);
     };
     let device_labels = move |items: &[engine::Device]| -> Vec<String> {
         items
@@ -2645,8 +2819,8 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     }
                 });
             }
-            _ => match kind.options(s) {
-                Ok(items) => show(items),
+            _ => match kind.options_with_keys(s) {
+                Ok((items, keys)) => show_with_keys(items, keys),
                 Err(e) => s.message.set(e),
             },
         }
@@ -2680,7 +2854,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     s.message.set("插件已变化，请重新选择模型".into())
                 }
             } else {
-                kind.choose(s, i, entries, devices);
+                kind.choose(s, i, entries, entry_service_keys, devices);
             }
         }
     };
@@ -2918,8 +3092,15 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     {
                                         return Some(pid.to_owned());
                                     }
-                                    let svc =
-                                        p.services.iter().find(|svc| &svc.title() == name)?;
+                                    let svc = kind
+                                        .current_service_key(s)
+                                        .and_then(|key| key.find(&p.services))
+                                        .or_else(|| {
+                                            p.services.iter().find(|svc| {
+                                                &p.service_display_title(svc) == name
+                                                    || &svc.title() == name
+                                            })
+                                        })?;
                                     if svc.endpoint.starts_with("plugin:") {
                                         return Some(
                                             p.find_plugin_llm(svc)
@@ -3067,7 +3248,7 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                     .to_owned()
                             } else if let Some(service) = s
                                 .prefs
-                                .with(|p| p.service(task).map(application::Service::title))
+                                .with(|p| p.service(task).map(|svc| p.service_display_title(svc)))
                             {
                                 format!("使用 {service} 优化字幕")
                             } else {
@@ -3308,9 +3489,11 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                                             .is_some()
                                                     }))
                                                 || s.prefs.with(|p| {
-                                                    p.services
-                                                        .iter()
-                                                        .find(|svc| svc.title() == items[idx])
+                                                    entry_service_keys
+                                                        .with(|keys| {
+                                                            keys.get(idx).cloned().flatten()
+                                                        })
+                                                        .and_then(|k| k.find(&p.services))
                                                         .and_then(|svc| {
                                                             crate::provider::llm_price(
                                                                 services::service_adapter(svc),
@@ -3406,8 +3589,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                                 })
                             } else {
                                 s.prefs.with(|p| {
-                                    if let Some(svc) =
-                                        p.services.iter().find(|svc| svc.title() == item_name)
+                                    if let Some(svc) = entry_service_keys
+                                        .with(|keys| keys.get(i).cloned().flatten())
+                                        .and_then(|k| k.find(&p.services))
                                     {
                                         if svc.endpoint.starts_with("acp:") {
                                             (None, true)
@@ -3990,7 +4174,7 @@ fn polish_current_label(
         }
         return p
             .dictation_service()
-            .map(application::Service::title)
+            .map(|svc| p.service_display_title(svc))
             .unwrap_or_default();
     }
     if p.execution == ExecutionMode::Cloud {
@@ -4159,5 +4343,83 @@ mod tests {
             Some((Page::Assistant, Activity::Mic)),
             true
         ));
+    }
+
+    #[test]
+    fn service_key_selects_second_instance_even_when_titles_collide() {
+        let s1 = application::Service {
+            id: "provider:llm-openai:gpt-4o".into(),
+            provider_id: Some("llm-openai".into()),
+            endpoint: "https://api.openai.com/v1/chat/completions".into(),
+            model: "gpt-4o".into(),
+            label: Some("GPT-4o".into()),
+            thinking: None,
+        };
+        let s2 = application::Service {
+            id: "provider:llm-openai-2:gpt-4o".into(),
+            provider_id: Some("llm-openai-2".into()),
+            endpoint: "https://api.openai.com/v1/chat/completions".into(),
+            model: "gpt-4o".into(),
+            label: Some("GPT-4o".into()),
+            thinking: None,
+        };
+        let list = vec![s1.clone(), s2.clone()];
+        assert_eq!(s1.title(), s2.title());
+
+        let key2 = ServiceKey::from_service(&s2);
+        let found = key2.find(&list).expect("should match second instance");
+        assert_eq!(found.id, s2.id);
+        assert_eq!(found.provider_id.as_deref(), Some("llm-openai-2"));
+
+        // 即使服务 ID 变化，仍能按 (provider_id, model) 精确命中第二个实例而非第一个
+        let key2_by_pm = ServiceKey {
+            id: "legacy-id".into(),
+            provider_id: Some("llm-openai-2".into()),
+            model: "gpt-4o".into(),
+        };
+        assert_eq!(key2_by_pm.find(&list).map(|s| s.id.as_str()), Some(s2.id.as_str()));
+    }
+
+    #[test]
+    fn polish_current_label_uses_disambiguated_service_display_title() {
+        let mut p = application::Preferences {
+            execution: ExecutionMode::Cloud,
+            ..Default::default()
+        };
+        p.custom_providers.push(application::CustomProvider {
+            id: "llm-deepseek-office".into(),
+            kind: "llm:deepseek".into(),
+            display_name: "DeepSeek 办公".into(),
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            ..Default::default()
+        });
+        let s1 = application::Service {
+            id: "provider:llm-deepseek:deepseek-chat".into(),
+            provider_id: Some("llm-deepseek".into()),
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            model: "deepseek-chat".into(),
+            label: Some("DeepSeek Chat".into()),
+            thinking: None,
+        };
+        let s2 = application::Service {
+            id: "provider:llm-deepseek-office:deepseek-chat".into(),
+            provider_id: Some("llm-deepseek-office".into()),
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            model: "deepseek-chat".into(),
+            label: Some("DeepSeek Chat".into()),
+            thinking: None,
+        };
+        assert_eq!(s1.title(), s2.title());
+        p.services = vec![s1, s2.clone()];
+        p.selection
+            .routes
+            .insert(services::DICTATION_POLISH.into(), s2.id.clone());
+
+        let expected = p.service_display_title(&s2);
+        assert_ne!(expected, s2.title());
+        assert_eq!(
+            polish_current_label(&p, engine::Model::Missing, false),
+            expected
+        );
     }
 }

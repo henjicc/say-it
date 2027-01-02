@@ -87,17 +87,114 @@ pub fn run_with_progress(
         return res;
     }
     let root = home()?;
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let lock = lock_file(&root)?;
+    run_in_root(&root, op, on_progress)
+}
+
+fn run_in_root(
+    root: &Path,
+    op: Packages,
+    on_progress: Option<&mut dyn FnMut(u8, String)>,
+) -> Result<PackageResult, String> {
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    match op {
+        Packages::Install {
+            file,
+            digest,
+            trust,
+            expected_id,
+        } => {
+            let staged = stage_install_from_path(
+                root,
+                &file,
+                &trust,
+                &digest,
+                expected_id.as_deref(),
+                on_progress,
+            )?;
+            return drain_lock_and_commit_install(root, staged);
+        }
+        Packages::Official { id, version } => {
+            let staged = stage_official_install(root, &id, &version, on_progress)?;
+            return drain_lock_and_commit_install(root, staged);
+        }
+        _ => {}
+    }
     let shared = matches!(op, Packages::Scan)
         || matches!(&op, Packages::RunAction { action, .. } if action != "clearSession");
+    let drained = if !shared {
+        drain_plugin_before_mutation(&op)?
+    } else {
+        false
+    };
+    let lock = lock_file(root)?;
     if shared {
         fs2::FileExt::try_lock_shared(&lock)
+            .map_err(|_| "插件正在使用或更新，请稍后重试".to_string())?;
     } else {
-        fs2::FileExt::try_lock_exclusive(&lock)
+        acquire_exclusive_lock(&lock, drained)?;
     }
-    .map_err(|_| "插件正在使用或更新，请稍后重试")?;
-    execute(&root, op, on_progress)
+    execute(root, op, on_progress)
+}
+
+fn drain_target_plugin_id(op: &Packages) -> Option<String> {
+    match op {
+        Packages::Enable {
+            id, enabled: false, ..
+        }
+        | Packages::Remove { id, .. } => Some(id.clone()),
+        Packages::RunAction { id, action, .. } if action == "clearSession" => Some(id.clone()),
+        _ => None,
+    }
+}
+
+fn drain_plugin_by_id(plugin_id: &str) -> Result<bool, String> {
+    if plugin::validate_id("插件", plugin_id).is_err() {
+        return Ok(false);
+    }
+    let cancelled = crate::providers::plugin_runtime::drain_plugin_namespace(
+        plugin_id,
+        std::time::Duration::from_secs(5),
+    )?;
+    Ok(cancelled > 0)
+}
+
+/// 停用/卸载/清理会话前按 plugin_id 取消并排空在途 QuickJS 运行时，避免文件锁直接报忙。
+fn drain_plugin_before_mutation(op: &Packages) -> Result<bool, String> {
+    let plugin_id = match drain_target_plugin_id(op) {
+        Some(id) => id,
+        None => return Ok(false),
+    };
+    drain_plugin_by_id(&plugin_id)
+}
+
+fn drain_lock_and_commit_install(
+    root: &Path,
+    staged: StagedInstall,
+) -> Result<PackageResult, String> {
+    let drained = if matches!(staged.kind, StagedKind::Javascript { .. }) {
+        drain_plugin_by_id(&staged.manifest.id)?
+    } else {
+        false
+    };
+    let lock = lock_file(root)?;
+    acquire_exclusive_lock(&lock, drained)?;
+    commit_staged_install(root, staged)
+}
+
+fn acquire_exclusive_lock(lock: &fs::File, drained: bool) -> Result<(), String> {
+    if fs2::FileExt::try_lock_exclusive(lock).is_ok() {
+        return Ok(());
+    }
+    // 刚排空在途运行时时，持有共享锁的宿主工作线程可能正退出并释放 Active，短暂等待其回收。
+    let wait_ms: u64 = if drained { 1500 } else { 150 };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        if fs2::FileExt::try_lock_exclusive(lock).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("插件正在使用或更新，请稍后重试".into())
 }
 
 #[cfg(windows)]
@@ -610,8 +707,7 @@ fn execute(
         }
         Packages::Inspect(file) => {
             validate_sayit_path(&file)?;
-            return prepare_from_path(root, &file, Approval::Preview, None)
-                .and_then(|v| v.ok_or("无法预览插件".into()));
+            return preview_from_path(root, &file);
         }
         Packages::Install {
             file,
@@ -619,28 +715,19 @@ fn execute(
             trust,
             expected_id,
         } => {
-            validate_sayit_path(&file)?;
-            if let Some(res) = prepare_from_path(
+            let staged = stage_install_from_path(
                 root,
                 &file,
-                Approval::Local(&trust, &digest, expected_id.as_deref()),
-                on_progress,
-            )? {
-                return Ok(res);
-            }
-        }
-        Packages::Official { id, version } => {
-            let (plugin, bytes) =
-                crate::async_rt::block_on(official_models::download_official_plugin(&id))?;
-            if plugin.version != version {
-                return Err("官方目录已更新，请重新扫描".into());
-            }
-            prepare_bytes(
-                root,
-                &bytes,
-                Approval::Official(&id, &version),
+                &trust,
+                &digest,
+                expected_id.as_deref(),
                 on_progress,
             )?;
+            return commit_staged_install(root, staged);
+        }
+        Packages::Official { id, version } => {
+            let staged = stage_official_install(root, &id, &version, on_progress)?;
+            return commit_staged_install(root, staged);
         }
         Packages::Enable {
             id,
@@ -653,6 +740,19 @@ fn execute(
             }
             let flag = root.join(format!("disabled-{id}"));
             if enabled {
+                let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
+                let registry = plugin::load_registry_from_with_trust(&plugins, &keys)?;
+                let snapshot = registry.snapshot_with_provider_settings(None);
+                if snapshot
+                    .plugins
+                    .iter()
+                    .any(|p| p.id == id && p.trust == "signed-untrusted")
+                {
+                    return Err(
+                        "该插件的发布者签名尚未受信任，无法启用；请重新导入 .sayit 包并在安装确认中信任该发布者密钥"
+                            .into(),
+                    );
+                }
                 clear_disabled(root, &id)?;
             } else {
                 match fs::symlink_metadata(&flag) {
@@ -747,6 +847,12 @@ fn execute(
         }
         Packages::Scan => {}
     }
+    scan_installed(root)
+}
+
+fn scan_installed(root: &Path) -> Result<PackageResult, String> {
+    let plugins = root.join("plugins");
+    fs::create_dir_all(&plugins).map_err(|e| e.to_string())?;
     let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
     let registry = plugin::load_registry_from_with_trust(&plugins, &keys)?;
     let snapshot = registry.snapshot_with_provider_settings(None);
@@ -1223,290 +1329,430 @@ fn browser_session_hosts(browser: &plugin::PluginBrowserSessionManifest) -> Vec<
     hosts
 }
 
-enum Approval<'a> {
-    Preview,
+struct StageCleanup {
+    dir: PathBuf,
+}
+
+impl Drop for StageCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+enum StagedKind {
+    ModelPack {
+        expected_trust: String,
+        manifest_json: Option<String>,
+    },
+    Javascript {
+        allow_unsigned: bool,
+        trust_signing_key: bool,
+        expected_trust: Option<String>,
+    },
+}
+
+struct StagedInstall {
+    _stage: StageCleanup,
+    payload_dir: PathBuf,
+    manifest: PluginManifest,
+    kind: StagedKind,
+}
+
+enum InstallApproval<'a> {
     Local(&'a str, &'a str, Option<&'a str>),
     Official(&'a str, &'a str),
 }
 
-fn prepare_bytes(
-    root: &Path,
-    bytes: &[u8],
-    approval: Approval<'_>,
-    on_progress: Option<&mut dyn FnMut(u8, String)>,
-) -> Result<Option<PackageResult>, String> {
-    let stage = root.join("plugin-staging").join(Uuid::new_v4().to_string());
+fn create_staging_dir(root: &Path) -> Result<StageCleanup, String> {
+    let staging = root.join("plugin-staging");
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let stage = staging.join(Uuid::new_v4().to_string());
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
-    let archive = stage.join("official.sayit");
-    let res = fs::write(&archive, bytes)
-        .map_err(|e| e.to_string())
-        .and_then(|()| prepare_from_path(root, &archive, approval, on_progress));
-    let _ = fs::remove_dir_all(&stage);
-    res
+    Ok(StageCleanup { dir: stage })
 }
 
-fn prepare_from_path(
+fn stage_official_install(
+    root: &Path,
+    id: &str,
+    version: &str,
+    on_progress: Option<&mut dyn FnMut(u8, String)>,
+) -> Result<StagedInstall, String> {
+    let (plugin, bytes) =
+        crate::async_rt::block_on(official_models::download_official_plugin(id))?;
+    if plugin.version != version {
+        return Err("官方目录已更新，请重新扫描".into());
+    }
+    let stage = create_staging_dir(root)?;
+    let archive = stage.dir.join("official.sayit");
+    fs::write(&archive, &bytes).map_err(|e| e.to_string())?;
+    stage_install_inner(
+        root,
+        stage,
+        &archive,
+        InstallApproval::Official(id, version),
+        on_progress,
+    )
+}
+
+fn stage_install_from_path(
     root: &Path,
     source_path: &Path,
-    approval: Approval<'_>,
+    expected_trust: &str,
+    expected_digest: &str,
+    expected_id: Option<&str>,
+    on_progress: Option<&mut dyn FnMut(u8, String)>,
+) -> Result<StagedInstall, String> {
+    validate_sayit_path(source_path)?;
+    let stage = create_staging_dir(root)?;
+    stage_install_inner(
+        root,
+        stage,
+        source_path,
+        InstallApproval::Local(expected_trust, expected_digest, expected_id),
+        on_progress,
+    )
+}
+
+fn stage_install_inner(
+    root: &Path,
+    stage: StageCleanup,
+    source_path: &Path,
+    approval: InstallApproval<'_>,
     mut on_progress: Option<&mut dyn FnMut(u8, String)>,
-) -> Result<Option<PackageResult>, String> {
-    let stage = root.join("plugin-staging").join(Uuid::new_v4().to_string());
-    fs::create_dir(&stage).map_err(|e| e.to_string())?;
-    let result = (|| {
-        let dir = stage.join("payload");
-        let is_preview = matches!(approval, Approval::Preview);
-        let extracted = if is_preview {
-            extract_archive_capped_core(
-                source_path,
-                &dir,
-                MAX_PREVIEW_UNCOMPRESSED_BYTES,
-                true,
-                None,
-            )?
-        } else {
-            let mut last_pct: Option<u8> = None;
-            let mut cb = |done: u64, total: u64| {
-                if let Some(report) = on_progress.as_deref_mut() {
-                    let pct = if total > 0 {
-                        ((done.saturating_mul(100)) / total).min(100) as u8
-                    } else {
-                        0
-                    };
-                    if last_pct != Some(pct) {
-                        last_pct = Some(pct);
-                        report(pct, format!("正在解包并校验安装包… {pct}%"));
-                    }
-                }
+) -> Result<StagedInstall, String> {
+    let dir = stage.dir.join("payload");
+    let mut last_pct: Option<u8> = None;
+    let mut cb = |done: u64, total: u64| {
+        if let Some(report) = on_progress.as_deref_mut() {
+            let pct = if total > 0 {
+                ((done.saturating_mul(100)) / total).min(100) as u8
+            } else {
+                0
             };
-            extract_archive_capped_core(
-                source_path,
-                &dir,
-                MAX_ARCHIVE_UNCOMPRESSED_BYTES,
-                false,
-                Some(&mut cb),
-            )?
-        };
-        let declaration = read_package_declaration(&dir)?;
-        let mut keys = read_trusted_keys(&root.join(TRUST_FILE))?;
-        let (manifest, trust) = if is_preview && extracted.skipped_large_files {
-            let manifest = plugin::read_manifest(&dir)?;
-            plugin::validate_id("插件", &manifest.id)?;
-            plugin::validate_version(&manifest.version)?;
-            let trust = installed_trust(&manifest, &keys)?;
-            (manifest, trust)
-        } else {
-            let manifest = validate_plugin_dir(&dir)?;
-            let trust = verify_installation(&dir, &manifest, &keys)?;
-            (manifest, trust)
-        };
-        validate_declared_package_kind(&declaration, &manifest)?;
-        let official = is_official_signed(&manifest, &trust);
-        if manifest.runtime.kind == "model-pack" {
-            ensure_model_pack_installable(&manifest)?;
-            let pack = manifest.model_pack.as_ref().ok_or("模型包缺少文件清单")?;
-            let stamp = archive_stamp(source_path)?;
-            match approval {
-                Approval::Preview => {
-                    let has_embedded_weights = pack
-                        .files
-                        .iter()
-                        .any(|f| extracted.file_entries.contains(&f.path));
-                    let slug = known_model_pack_slug(&manifest.id);
-                    let existing_model_dir =
-                        native_model_packs_root(root).join(format!("{slug}-{}", manifest.version));
-                    let formal_dirs =
-                        formal_model_weight_dirs(native_data_root(root), &manifest.id, slug);
-                    let mut effective_entries = extracted.file_entries.clone();
-                    for file in &pack.files {
-                        let Ok(relative) = safe_model_file_path(&file.path) else {
-                            continue;
-                        };
-                        let key = relative.to_string_lossy().replace('\\', "/");
-                        if effective_entries.contains(&key) {
-                            continue;
-                        }
-                        if formal_dirs.iter().any(|dir| {
-                            let candidate = dir.join(&relative);
-                            candidate.is_file()
-                                && model_download::verify_model_file(&candidate, file).is_ok()
-                        }) {
-                            effective_entries.insert(key);
-                        }
-                    }
-                    let missing_weight_bytes = missing_model_pack_weight_bytes(
-                        &effective_entries,
-                        &manifest,
-                        Some(&existing_model_dir),
-                    );
-                    let signer = manifest.signature.as_ref().map(|s| {
-                        format!("{} · {}", s.key_id, public_key_fingerprint(&s.public_key))
-                    });
-                    let files = pack
-                        .files
-                        .iter()
-                        .map(|f| (f.path.clone(), (f.size_bytes, f.sha256.clone())))
-                        .collect::<std::collections::BTreeMap<_, _>>();
-                    let manifest_json = fs::read_to_string(dir.join("manifest.json")).ok();
-                    return Ok(Some(PackageResult::ModelPack {
-                        id: manifest.id,
-                        name: manifest.name,
-                        version: manifest.version,
-                        description: manifest.description.unwrap_or_default(),
-                        trust,
-                        official_signed: official,
-                        signer,
-                        digest: stamp,
-                        has_embedded_weights,
-                        missing_weight_bytes,
-                        files,
-                        manifest_json,
-                    }));
-                }
-                Approval::Local(expected_trust, expected_digest, expected_id) => {
-                    if expected_id.is_some_and(|eid| manifest.id != eid) {
-                        return Err("模型包标识与确认项不一致，请重新预览".into());
-                    }
-                    if expected_digest != stamp {
-                        return Err("所选文件已变化，请重新预览".into());
-                    }
-                    if expected_trust != trust {
-                        return Err("模型包信任状态已变化，请重新确认".into());
-                    }
-                    let manifest_json = fs::read_to_string(dir.join("manifest.json")).ok();
-                    let missing_download =
-                        install_native_model_pack(root, &dir, &manifest, &trust, &mut keys)?;
-                    return Ok(Some(PackageResult::ModelInstalled {
-                        id: manifest.id,
-                        name: manifest.name,
-                        version: manifest.version,
-                        missing_download,
-                        manifest_json,
-                    }));
-                }
-                Approval::Official(..) => {
-                    return Err("模型包不能作为连接器安装".into());
-                }
+            if last_pct != Some(pct) {
+                last_pct = Some(pct);
+                report(pct, format!("正在解包并校验安装包… {pct}%"));
             }
         }
-        if extracted.skipped_large_files {
-            return Err("插件文件过大，模型包请在本地模型页管理".into());
-        }
-        if manifest.provider.credential_provider_id.is_some() && !official {
-            return Err("仅官方签名插件允许复用内置供应商密钥".into());
-        }
-        let file_meta = fs::metadata(source_path).map_err(|e| e.to_string())?;
-        if file_meta.len() > MAX_PREVIEW_UNCOMPRESSED_BYTES {
-            return Err("连接器插件包过大。模型包请在本地模型页管理".into());
-        }
-        let file_digest = sha256_file(source_path)?;
+    };
+    let extracted = extract_archive_capped_core(
+        source_path,
+        &dir,
+        MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+        false,
+        Some(&mut cb),
+    )?;
+    let declaration = read_package_declaration(&dir)?;
+    let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
+    let manifest = validate_plugin_dir(&dir)?;
+    let trust = verify_installation(&dir, &manifest, &keys)?;
+    validate_declared_package_kind(&declaration, &manifest)?;
+    let official = is_official_signed(&manifest, &trust);
+    if manifest.runtime.kind == "model-pack" {
+        ensure_model_pack_installable(&manifest)?;
+        let _pack = manifest.model_pack.as_ref().ok_or("模型包缺少文件清单")?;
+        let stamp = archive_stamp(source_path)?;
         match approval {
-            Approval::Preview => {
-                let target = root.join("plugins").join(&manifest.id);
-                let previous = target
-                    .exists()
-                    .then(|| installed_identity(&target))
-                    .transpose()?
-                    .map(|(_, v)| v);
-                let signer = manifest.signature.as_ref().map(|s| {
-                    format!("{} · {}", s.key_id, public_key_fingerprint(&s.public_key))
-                });
-                let preview_models: Vec<ExtensionModel> = manifest
-                    .models
-                    .iter()
-                    .map(|m| ExtensionModel {
-                        id: m.id().to_owned(),
-                        label: m.label().to_owned(),
-                        category: String::new(),
-                        supports_alignment_timestamps: false,
-                        scenes: Vec::new(),
-                    })
-                    .collect();
-                let preview_llm_models: Vec<ExtensionLlmModel> = manifest
-                    .capabilities
-                    .iter()
-                    .filter(|c| c.kind == "llm")
-                    .map(|c| {
-                        let label = manifest
-                            .models
-                            .iter()
-                            .find(|m| m.id() == c.model_id && !m.label().trim().is_empty())
-                            .map(|m| m.label().to_owned())
-                            .unwrap_or_else(|| c.model_id.clone());
-                        ExtensionLlmModel {
-                            id: c.model_id.clone(),
-                            label,
-                            reasoning: c.features.iter().any(|f| f == "reasoning"),
-                            web_search: c.features.iter().any(|f| f == "web-search"),
-                            vision: c.accepted_input_kinds.iter().any(|k| k == "image"),
-                            model_discovery: c.model_discovery,
-                        }
-                    })
-                    .collect();
-                let preview_ext = (!preview_models.is_empty() || !preview_llm_models.is_empty())
-                    .then(|| Extension {
-                        id: manifest.id.clone(),
-                        digest: file_digest.clone(),
-                        provider: manifest.provider.id.clone(),
-                        display_name: manifest.provider.display_name.clone(),
-                        credential_provider: manifest.provider.credential_provider_id.clone(),
-                        models: preview_models,
-                        llm_models: preview_llm_models,
-                        ..Default::default()
-                    });
-                return Ok(Some(PackageResult::Preview(Inspection {
-                    previous,
-                    signer,
-                    digest: file_digest,
-                    permissions: manifest.runtime.permissions.clone(),
-                    credential_provider: manifest.provider.credential_provider_id,
-                    plugin: Connector {
-                        id: manifest.id,
-                        name: manifest.name,
-                        description: manifest.description.unwrap_or_default(),
-                        version: manifest.version,
-                        capabilities: manifest.provider.capabilities,
-                        hosts: manifest.runtime.network.allowed_hosts,
-                        permissions: manifest.runtime.permissions,
-                        notes: String::new(),
-                        trust,
-                        bytes: file_meta.len(),
-                        enabled: false,
-                        extension: preview_ext,
-                    },
-                })));
-            }
-            Approval::Official(id, version)
-                if !official || manifest.id != id || manifest.version != version =>
-            {
-                return Err("插件的官方签名、标识或版本与目录不符".into());
-            }
-            Approval::Local(expected_trust, expected_digest, expected_id) => {
+            InstallApproval::Local(expected_trust, expected_digest, expected_id) => {
                 if expected_id.is_some_and(|eid| manifest.id != eid) {
-                    return Err("插件标识与确认项不一致，请重新预览".into());
+                    return Err("模型包标识与确认项不一致，请重新预览".into());
                 }
-                if expected_digest != file_digest {
+                if expected_digest != stamp {
                     return Err("所选文件已变化，请重新预览".into());
                 }
                 if expected_trust != trust {
+                    return Err("模型包信任状态已变化，请重新确认".into());
+                }
+                let manifest_json = fs::read_to_string(dir.join("manifest.json")).ok();
+                return Ok(StagedInstall {
+                    _stage: stage,
+                    payload_dir: dir,
+                    manifest,
+                    kind: StagedKind::ModelPack {
+                        expected_trust: expected_trust.to_owned(),
+                        manifest_json,
+                    },
+                });
+            }
+            InstallApproval::Official(..) => {
+                return Err("模型包不能作为连接器安装".into());
+            }
+        }
+    }
+    if extracted.skipped_large_files {
+        return Err("插件文件过大，模型包请在本地模型页管理".into());
+    }
+    if manifest.provider.credential_provider_id.is_some() && !official {
+        return Err("仅官方签名插件允许复用内置供应商密钥".into());
+    }
+    let file_meta = fs::metadata(source_path).map_err(|e| e.to_string())?;
+    if file_meta.len() > MAX_PREVIEW_UNCOMPRESSED_BYTES {
+        return Err("连接器插件包过大。模型包请在本地模型页管理".into());
+    }
+    let file_digest = sha256_file(source_path)?;
+    let (allow_unsigned, trust_signing_key, expected_trust) = match approval {
+        InstallApproval::Official(id, version) => {
+            if !official || manifest.id != id || manifest.version != version {
+                return Err("插件的官方签名、标识或版本与目录不符".into());
+            }
+            (false, false, None)
+        }
+        InstallApproval::Local(expected_trust, expected_digest, expected_id) => {
+            if expected_id.is_some_and(|eid| manifest.id != eid) {
+                return Err("插件标识与确认项不一致，请重新预览".into());
+            }
+            if expected_digest != file_digest {
+                return Err("所选文件已变化，请重新预览".into());
+            }
+            if expected_trust != trust {
+                return Err("插件信任状态已变化，请重新确认".into());
+            }
+            (
+                matches!(expected_trust, "unsigned" | "integrity-only"),
+                expected_trust == "signed-untrusted",
+                Some(expected_trust.to_owned()),
+            )
+        }
+    };
+    Ok(StagedInstall {
+        _stage: stage,
+        payload_dir: dir,
+        manifest,
+        kind: StagedKind::Javascript {
+            allow_unsigned,
+            trust_signing_key,
+            expected_trust,
+        },
+    })
+}
+
+fn commit_staged_install(root: &Path, staged: StagedInstall) -> Result<PackageResult, String> {
+    let plugins = root.join("plugins");
+    let staging = root.join("plugin-staging");
+    for dir in [&plugins, &staging] {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut keys = read_trusted_keys(&root.join(TRUST_FILE))?;
+    let current_trust = verify_installation(&staged.payload_dir, &staged.manifest, &keys)?;
+    match staged.kind {
+        StagedKind::ModelPack {
+            expected_trust,
+            manifest_json,
+        } => {
+            if current_trust != expected_trust {
+                return Err("模型包信任状态已变化，请重新确认".into());
+            }
+            let missing_download = install_native_model_pack(
+                root,
+                &staged.payload_dir,
+                &staged.manifest,
+                &current_trust,
+                &mut keys,
+            )?;
+            Ok(PackageResult::ModelInstalled {
+                id: staged.manifest.id,
+                name: staged.manifest.name,
+                version: staged.manifest.version,
+                missing_download,
+                manifest_json,
+            })
+        }
+        StagedKind::Javascript {
+            allow_unsigned,
+            trust_signing_key,
+            expected_trust,
+        } => {
+            if let Some(expected) = expected_trust.as_deref() {
+                if current_trust != expected {
                     return Err("插件信任状态已变化，请重新确认".into());
                 }
             }
-            _ => {}
+            plugin::load_registry_from_with_trust(&plugins, &keys)?.check_replacement(
+                &staged.payload_dir,
+                &staged.manifest.id,
+                &keys,
+            )?;
+            install_from_directory_inner(
+                InstallHome::Native(root),
+                &staged.payload_dir,
+                allow_unsigned,
+                trust_signing_key,
+                true,
+            )?;
+            scan_installed(root)
         }
-        plugin::load_registry_from_with_trust(&root.join("plugins"), &keys)?
-            .check_replacement(&dir, &manifest.id, &keys)?;
-        install_from_directory_inner(
-            InstallHome::Native(root),
-            &dir,
-            matches!(approval, Approval::Local("unsigned" | "integrity-only", _, _)),
-            matches!(approval, Approval::Local("signed-untrusted", _, _)),
-            true,
-        )?;
-        Ok(None)
-    })();
-    fs::remove_dir_all(&stage).map_err(|e| format!("无法清理插件暂存目录：{e}"))?;
-    result
+    }
+}
+
+fn preview_from_path(root: &Path, source_path: &Path) -> Result<PackageResult, String> {
+    let stage = create_staging_dir(root)?;
+    let dir = stage.dir.join("payload");
+    let extracted = extract_archive_capped_core(
+        source_path,
+        &dir,
+        MAX_PREVIEW_UNCOMPRESSED_BYTES,
+        true,
+        None,
+    )?;
+    let declaration = read_package_declaration(&dir)?;
+    let keys = read_trusted_keys(&root.join(TRUST_FILE))?;
+    let (manifest, trust) = if extracted.skipped_large_files {
+        let manifest = plugin::read_manifest(&dir)?;
+        plugin::validate_id("插件", &manifest.id)?;
+        plugin::validate_version(&manifest.version)?;
+        let trust = installed_trust(&manifest, &keys)?;
+        (manifest, trust)
+    } else {
+        let manifest = validate_plugin_dir(&dir)?;
+        let trust = verify_installation(&dir, &manifest, &keys)?;
+        (manifest, trust)
+    };
+    validate_declared_package_kind(&declaration, &manifest)?;
+    let official = is_official_signed(&manifest, &trust);
+    if manifest.runtime.kind == "model-pack" {
+        ensure_model_pack_installable(&manifest)?;
+        let pack = manifest.model_pack.as_ref().ok_or("模型包缺少文件清单")?;
+        let stamp = archive_stamp(source_path)?;
+        let has_embedded_weights = pack
+            .files
+            .iter()
+            .any(|f| extracted.file_entries.contains(&f.path));
+        let slug = known_model_pack_slug(&manifest.id);
+        let existing_model_dir =
+            native_model_packs_root(root).join(format!("{slug}-{}", manifest.version));
+        let formal_dirs =
+            formal_model_weight_dirs(native_data_root(root), &manifest.id, slug);
+        let mut effective_entries = extracted.file_entries.clone();
+        for file in &pack.files {
+            let Ok(relative) = safe_model_file_path(&file.path) else {
+                continue;
+            };
+            let key = relative.to_string_lossy().replace('\\', "/");
+            if effective_entries.contains(&key) {
+                continue;
+            }
+            if formal_dirs.iter().any(|dir| {
+                let candidate = dir.join(&relative);
+                candidate.is_file()
+                    && model_download::verify_model_file(&candidate, file).is_ok()
+            }) {
+                effective_entries.insert(key);
+            }
+        }
+        let missing_weight_bytes = missing_model_pack_weight_bytes(
+            &effective_entries,
+            &manifest,
+            Some(&existing_model_dir),
+        );
+        let signer = manifest.signature.as_ref().map(|s| {
+            format!("{} · {}", s.key_id, public_key_fingerprint(&s.public_key))
+        });
+        let files = pack
+            .files
+            .iter()
+            .map(|f| (f.path.clone(), (f.size_bytes, f.sha256.clone())))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let manifest_json = fs::read_to_string(dir.join("manifest.json")).ok();
+        return Ok(PackageResult::ModelPack {
+            id: manifest.id,
+            name: manifest.name,
+            version: manifest.version,
+            description: manifest.description.unwrap_or_default(),
+            trust,
+            official_signed: official,
+            signer,
+            digest: stamp,
+            has_embedded_weights,
+            missing_weight_bytes,
+            files,
+            manifest_json,
+        });
+    }
+    if extracted.skipped_large_files {
+        return Err("插件文件过大，模型包请在本地模型页管理".into());
+    }
+    if manifest.provider.credential_provider_id.is_some() && !official {
+        return Err("仅官方签名插件允许复用内置供应商密钥".into());
+    }
+    let file_meta = fs::metadata(source_path).map_err(|e| e.to_string())?;
+    if file_meta.len() > MAX_PREVIEW_UNCOMPRESSED_BYTES {
+        return Err("连接器插件包过大。模型包请在本地模型页管理".into());
+    }
+    let file_digest = sha256_file(source_path)?;
+    let target = root.join("plugins").join(&manifest.id);
+    let previous = target
+        .exists()
+        .then(|| installed_identity(&target))
+        .transpose()?
+        .map(|(_, v)| v);
+    let signer = manifest.signature.as_ref().map(|s| {
+        format!("{} · {}", s.key_id, public_key_fingerprint(&s.public_key))
+    });
+    let preview_models: Vec<ExtensionModel> = manifest
+        .models
+        .iter()
+        .map(|m| ExtensionModel {
+            id: m.id().to_owned(),
+            label: m.label().to_owned(),
+            category: String::new(),
+            supports_alignment_timestamps: false,
+            scenes: Vec::new(),
+        })
+        .collect();
+    let preview_llm_models: Vec<ExtensionLlmModel> = manifest
+        .capabilities
+        .iter()
+        .filter(|c| c.kind == "llm")
+        .map(|c| {
+            let label = manifest
+                .models
+                .iter()
+                .find(|m| m.id() == c.model_id && !m.label().trim().is_empty())
+                .map(|m| m.label().to_owned())
+                .unwrap_or_else(|| c.model_id.clone());
+            ExtensionLlmModel {
+                id: c.model_id.clone(),
+                label,
+                reasoning: c.features.iter().any(|f| f == "reasoning"),
+                web_search: c.features.iter().any(|f| f == "web-search"),
+                vision: c.accepted_input_kinds.iter().any(|k| k == "image"),
+                model_discovery: c.model_discovery,
+            }
+        })
+        .collect();
+    let preview_ext = (!preview_models.is_empty() || !preview_llm_models.is_empty()).then(|| {
+        Extension {
+            id: manifest.id.clone(),
+            digest: file_digest.clone(),
+            provider: manifest.provider.id.clone(),
+            display_name: manifest.provider.display_name.clone(),
+            credential_provider: manifest.provider.credential_provider_id.clone(),
+            models: preview_models,
+            llm_models: preview_llm_models,
+            ..Default::default()
+        }
+    });
+    Ok(PackageResult::Preview(Inspection {
+        previous,
+        signer,
+        digest: file_digest,
+        permissions: manifest.runtime.permissions.clone(),
+        credential_provider: manifest.provider.credential_provider_id,
+        plugin: Connector {
+            id: manifest.id,
+            name: manifest.name,
+            description: manifest.description.unwrap_or_default(),
+            version: manifest.version,
+            capabilities: manifest.provider.capabilities,
+            hosts: manifest.runtime.network.allowed_hosts,
+            permissions: manifest.runtime.permissions,
+            notes: String::new(),
+            trust,
+            bytes: file_meta.len(),
+            enabled: false,
+            extension: preview_ext,
+        },
+    }))
 }
 
 #[cfg(test)]
@@ -2164,5 +2410,202 @@ mod tests {
         assert!(beta_formal_dir.is_dir());
 
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn enable_signed_untrusted_plugin_returns_clear_error() {
+        let base = std::env::temp_dir().join(format!(
+            "sayit-untrusted-enable-{}",
+            Uuid::new_v4().simple()
+        ));
+        let root = base.join("connectors");
+        let plugin_dir = root.join("plugins").join("demo.untrusted");
+        plugin::tests::write_plugin_fixture(&plugin_dir, "demo.untrusted", "1.0.0");
+
+        let mut manifest = plugin::read_manifest(&plugin_dir).unwrap();
+        let entry_bytes = fs::read(plugin_dir.join("connector/index.js")).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(&entry_bytes);
+        let entry_hash = format!("{:x}", hasher.finalize());
+        manifest.integrity = Some(plugin::PluginIntegrityManifest {
+            algorithm: "sha256".into(),
+            files: HashMap::from([("connector/index.js".into(), entry_hash)]),
+        });
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let pub_b64 = STANDARD.encode(signing_key.verifying_key().to_bytes());
+        manifest.signature = Some(plugin::PluginSignatureManifest {
+            algorithm: "ed25519".into(),
+            key_id: "third-party-untrusted-key".into(),
+            public_key: pub_b64,
+            value: String::new(),
+        });
+        let payload = super::signing_payload(&manifest);
+        let sig = ed25519_dalek::Signer::sign(&signing_key, &payload);
+        if let Some(sig_manifest) = manifest.signature.as_mut() {
+            sig_manifest.value = STANDARD.encode(sig.to_bytes());
+        }
+        fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let err = match execute(
+            &root,
+            Packages::Enable {
+                id: "demo.untrusted".into(),
+                version: "1.0.0".into(),
+                enabled: true,
+            },
+            None,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected signed-untrusted enable to fail"),
+        };
+        assert!(
+            err.contains("尚未受信任"),
+            "expected untrusted reason, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn drain_target_plugin_id_only_pre_drains_disable_remove_and_clear_session() {
+        assert_eq!(
+            drain_target_plugin_id(&Packages::Enable {
+                id: "p1".into(),
+                version: "1.0.0".into(),
+                enabled: false,
+            })
+            .as_deref(),
+            Some("p1")
+        );
+        assert_eq!(
+            drain_target_plugin_id(&Packages::Enable {
+                id: "p1".into(),
+                version: "1.0.0".into(),
+                enabled: true,
+            }),
+            None
+        );
+        assert_eq!(
+            drain_target_plugin_id(&Packages::Remove {
+                id: "p2".into(),
+                version: "1.0.0".into(),
+            })
+            .as_deref(),
+            Some("p2")
+        );
+        assert_eq!(
+            drain_target_plugin_id(&Packages::RunAction {
+                id: "p4".into(),
+                digest: "d".into(),
+                provider: "p4".into(),
+                action: "clearSession".into(),
+                config: Default::default(),
+                secrets: Default::default(),
+                browser_session: None,
+            })
+            .as_deref(),
+            Some("p4")
+        );
+        // 安装与官方更新先完成下载、解包、签名与版本校验后再按 plugin_id 排空，不在入口预排空。
+        assert_eq!(
+            drain_target_plugin_id(&Packages::Official {
+                id: "p3".into(),
+                version: "2.0.0".into(),
+            }),
+            None
+        );
+        assert_eq!(
+            drain_target_plugin_id(&Packages::Install {
+                file: PathBuf::from("demo.sayit"),
+                digest: "d".into(),
+                trust: "unsigned".into(),
+                expected_id: Some("p5".into()),
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn install_validation_runs_before_lock_and_keeps_running_plugin_untouched_on_failure() {
+        let root = std::env::temp_dir().join(format!("nsh-install-order-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let id = "example-running";
+        plugin::tests::write_plugin_fixture(&root.join("plugins").join(id), id, "1.0.0");
+
+        // 模拟插件正在运行并持有 packages.lock 共享锁
+        let shared_lock = lock_file(&root).unwrap();
+        fs2::FileExt::try_lock_shared(&shared_lock).unwrap();
+
+        // 构造一个有效 zip 但 digest 不匹配的安装请求：应在校验阶段直接返回错误，而不碰锁或报忙
+        let source = root.join("source");
+        plugin::tests::write_plugin_fixture(&source, id, "2.0.0");
+        fs::write(
+            source.join(PACKAGE_DECLARATION_FILE),
+            br#"{"formatVersion":1,"kind":"provider-plugin","entry":"manifest.json"}"#,
+        )
+        .unwrap();
+        let file = root.join("bad-digest.sayit");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&file).unwrap());
+        for name in [
+            PACKAGE_DECLARATION_FILE,
+            "manifest.json",
+            "connector/index.js",
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&fs::read(source.join(name)).unwrap())
+                .unwrap();
+        }
+        drop(zip.finish().unwrap());
+
+        let err = match run_in_root(
+            &root,
+            Packages::Install {
+                file: file.clone(),
+                digest: "wrong-digest".into(),
+                trust: "unsigned".into(),
+                expected_id: Some(id.into()),
+            },
+            None,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected digest mismatch to fail"),
+        };
+        assert!(
+            err.contains("已变化"),
+            "校验失败应早于排空与加锁返回校验错误，而非锁忙：{err}"
+        );
+        assert_eq!(installed_identity(&root.join("plugins").join(id)).unwrap().1, "1.0.0");
+
+        // 释放共享锁后，用正确 digest 走完整 run_in_root 安装流程应成功升级到 2.0.0
+        drop(shared_lock);
+        let PackageResult::Preview(preview) =
+            run_in_root(&root, Packages::Inspect(file.clone()), None).unwrap()
+        else {
+            panic!("expected preview");
+        };
+        let PackageResult::Installed(list, errors) = run_in_root(
+            &root,
+            Packages::Install {
+                file,
+                digest: preview.digest,
+                trust: preview.plugin.trust,
+                expected_id: Some(id.into()),
+            },
+            None,
+        )
+        .unwrap()
+        else {
+            panic!("expected installed");
+        };
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].version, "2.0.0");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

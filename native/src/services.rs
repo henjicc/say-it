@@ -313,10 +313,22 @@ pub(crate) fn save_credential(
     key: &str,
     secret: &str,
 ) -> Result<(), String> {
-    let touches_bailian = key == engine::cloud::account("bailian");
+    let bailian_provider_id: Option<String> = if key == engine::cloud::account("bailian") {
+        Some("bailian".into())
+    } else {
+        next.custom_providers
+            .iter()
+            .find(|cp| {
+                !cp.is_acp()
+                    && matches!(cp.adapter(), "bailian" | "sdk:bailian")
+                    && (custom_provider_account(cp) == key || engine::cloud::account(&cp.id) == key)
+            })
+            .map(|cp| cp.id.clone())
+    };
+    let touches_bailian = bailian_provider_id.is_some();
     next.revoke_vision_consent_for_account(key);
-    if touches_bailian {
-        next.clear_bailian_vocab_binding();
+    if let Some(pid) = bailian_provider_id.as_deref() {
+        next.clear_bailian_vocab_binding_for(pid);
         // 先取消并作废旧绑定下的在途热词同步，再持锁写入新凭据，避免旧任务读到新账号 Key。
         crate::lexicon_panel::invalidate_binding(s, false);
     }
@@ -616,6 +628,181 @@ impl Service {
             display.to_owned()
         } else {
             format!("{display} · {host}")
+        }
+    }
+}
+
+impl application::Preferences {
+    pub(crate) fn provider_display_name(&self, provider_id: &str) -> Option<String> {
+        if let Some(cp) = self.custom_providers.iter().find(|c| c.id == provider_id) {
+            let name = cp.display_name.trim();
+            if !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+        if let Some((_, name)) = engine::cloud::PROVIDERS
+            .iter()
+            .find(|(id, _)| *id == provider_id)
+        {
+            return Some((*name).to_owned());
+        }
+        if let Some(adapter) = provider_adapter(provider_id)
+            && let Some(preset) = CLOUD_PRESETS.iter().find(|p| p.adapter == adapter)
+        {
+            return Some(preset.name.to_owned());
+        }
+        None
+    }
+
+    /// 当多个服务实例默认标题碰撞时，优先按供应商名、主机端口或服务 ID 生成可区分的显示名称。
+    pub(crate) fn service_display_title(&self, svc: &Service) -> String {
+        let base = svc.title();
+        let collides = self
+            .services
+            .iter()
+            .any(|other| other.id != svc.id && other.title() == base);
+        if !collides {
+            return base;
+        }
+        let display = svc
+            .label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&svc.model);
+        let qualifier_for = |item: &Service| -> Option<String> {
+            if let Some(pid) = item.provider_id.as_deref()
+                && let Some(name) = self.provider_display_name(pid)
+            {
+                return Some(name);
+            }
+            Url::parse(&item.endpoint).ok().and_then(|u| {
+                let host = u.host_str()?;
+                Some(match u.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_owned(),
+                })
+            })
+        };
+        let endpoint_host_port = |ep: &str| -> Option<String> {
+            let u = Url::parse(ep).ok()?;
+            let host = u.host_str()?;
+            Some(match u.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            })
+        };
+        if let Some(q) = qualifier_for(svc) {
+            let still_collides = self.services.iter().any(|other| {
+                other.id != svc.id
+                    && other.title() == base
+                    && qualifier_for(other).as_deref() == Some(q.as_str())
+            });
+            if !still_collides {
+                return format!("{display} · {q}");
+            }
+            if let Some(hp) = endpoint_host_port(&svc.endpoint) {
+                let host_collides = self.services.iter().any(|other| {
+                    other.id != svc.id
+                        && other.title() == base
+                        && qualifier_for(other).as_deref() == Some(q.as_str())
+                        && endpoint_host_port(&other.endpoint).as_deref() == Some(hp.as_str())
+                });
+                if !host_collides {
+                    return format!("{display} · {q} ({hp})");
+                }
+            }
+        }
+        format!("{base} ({})", svc.id)
+    }
+
+    pub(crate) fn is_bailian_provider(&self, provider_id: &str) -> bool {
+        provider_id == "bailian"
+            || self.custom_providers.iter().any(|cp| {
+                cp.id == provider_id
+                    && !cp.is_acp()
+                    && matches!(cp.adapter(), "bailian" | "sdk:bailian")
+            })
+    }
+
+    pub(crate) fn bailian_workspace_id_for(&self, provider_id: &str) -> Option<&str> {
+        self.provider_config
+            .get(provider_id)
+            .and_then(|m| m.get("workspaceId"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+    }
+
+    /// 按供应商实例独立读取当前有效的阿里云百炼云端词表 ID（内置与自定义多实例严格隔离）。
+    pub(crate) fn effective_bailian_vocab_ids_for(
+        &self,
+        provider_id: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        if provider_id == "bailian" {
+            return self.effective_bailian_vocab_ids();
+        }
+        let Some(cfg) = self.provider_config.get(provider_id) else {
+            return Default::default();
+        };
+        let current_ws = self.bailian_workspace_id_for(provider_id).unwrap_or("");
+        let bound_ws = cfg
+            .get("vocabularyWorkspace")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if bound_ws != current_ws {
+            return Default::default();
+        }
+        let raw: std::collections::BTreeMap<String, String> = cfg
+            .get("vocabularyIds")
+            .and_then(|v| v.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::identity::filter_bailian_vocab_ids(&raw)
+    }
+
+    pub(crate) fn set_bailian_vocab_binding_for(
+        &mut self,
+        provider_id: &str,
+        ids: std::collections::BTreeMap<String, String>,
+        workspace_id: String,
+    ) {
+        let filtered = crate::identity::filter_bailian_vocab_ids(&ids);
+        if provider_id == "bailian" {
+            self.bailian_vocab_ids = filtered;
+            self.bailian_vocab_workspace = workspace_id;
+            return;
+        }
+        let entry = self
+            .provider_config
+            .entry(provider_id.to_owned())
+            .or_default();
+        if filtered.is_empty() {
+            entry.remove("vocabularyIds");
+            entry.remove("vocabularyWorkspace");
+        } else {
+            if let Ok(val) = serde_json::to_value(&filtered) {
+                entry.insert("vocabularyIds".into(), val);
+            }
+            entry.insert(
+                "vocabularyWorkspace".into(),
+                serde_json::Value::String(workspace_id),
+            );
+        }
+    }
+
+    pub(crate) fn clear_bailian_vocab_binding_for(&mut self, provider_id: &str) {
+        if provider_id == "bailian" {
+            self.clear_bailian_vocab_binding();
+            return;
+        }
+        if let Some(map) = self.provider_config.get_mut(provider_id) {
+            map.remove("vocabularyIds");
+            map.remove("vocabularyWorkspace");
         }
     }
 }
@@ -1047,7 +1234,9 @@ impl Preferences {
         let uses_bailian_workspace = adapter == "bailian"
             || matched_plugin.is_some_and(|e| e.credential_provider.as_deref() == Some("bailian"));
         let workspace_id = if uses_bailian_workspace {
-            self.bailian_workspace_id().unwrap_or_default().to_owned()
+            self.bailian_workspace_id_for("bailian")
+                .unwrap_or_default()
+                .to_owned()
         } else {
             String::new()
         };
@@ -2224,7 +2413,7 @@ pub(crate) fn update_models_and_delete_credential(
 }
 
 pub(crate) fn bailian_workspace(p: &Preferences) -> Option<&str> {
-    p.bailian_workspace_id()
+    p.bailian_workspace_id_for("bailian")
 }
 
 fn is_anthropic_messages(url: &Url) -> bool {
@@ -3582,9 +3771,7 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
             });
             if !already_active {
                 let mut next = s.prefs.get_untracked();
-                next.hidden_builtin_providers.retain(|h| h != &builtin_id);
-                next.asr_keys.insert(builtin_id.clone());
-                next.sync_provider_services();
+                crate::provider::apply_secret_saved(&mut next, &builtin_id);
                 let acc = engine::cloud::account(&builtin_id);
                 save_credential(s, next, &acc, key.trim())?;
                 secret.set(String::new());
@@ -4032,9 +4219,9 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                         let label = format!("获取 {} API Key", preset.name);
                                         v.child(
                                             action(&label, move || {
-                                                spawn(async move {
+                                                s.spawn_app(async move {
                                                     if !nsh_core::element::open_url(link).await {
-                                                        error.try_set("打开密钥页面失败".into());
+                                                        let _ = error.try_set("打开密钥页面失败".into());
                                                     }
                                                 });
                                             })
@@ -6060,5 +6247,85 @@ pub(crate) mod tests {
             anthropic_token_limits(None, Some("xhigh"), false),
             (20_480, Some(16_384))
         );
+    }
+
+    #[test]
+    fn service_display_title_disambiguates_same_host_and_multi_instance_collisions() {
+        let mut p = application::Preferences::default();
+        p.custom_providers.push(application::CustomProvider {
+            id: "llm-deepseek-work".into(),
+            kind: "llm:deepseek".into(),
+            display_name: "DeepSeek 办公".into(),
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            ..Default::default()
+        });
+        p.custom_providers.push(application::CustomProvider {
+            id: "llm-custom-ollama".into(),
+            kind: "llm:custom".into(),
+            display_name: "Ollama".into(),
+            endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
+            ..Default::default()
+        });
+        p.custom_providers.push(application::CustomProvider {
+            id: "llm-custom-vllm".into(),
+            kind: "llm:custom".into(),
+            display_name: "vLLM".into(),
+            endpoint: "http://127.0.0.1:8000/v1/chat/completions".into(),
+            ..Default::default()
+        });
+        let ds1 = Service {
+            id: "provider:llm-deepseek:deepseek-chat".into(),
+            provider_id: Some("llm-deepseek".into()),
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            model: "deepseek-chat".into(),
+            label: Some("DeepSeek Chat".into()),
+            thinking: None,
+        };
+        let ds2 = Service {
+            id: "provider:llm-deepseek-work:deepseek-chat".into(),
+            provider_id: Some("llm-deepseek-work".into()),
+            endpoint: "https://api.deepseek.com/v1/chat/completions".into(),
+            model: "deepseek-chat".into(),
+            label: Some("DeepSeek Chat".into()),
+            thinking: None,
+        };
+        let gw1 = Service {
+            id: "provider:llm-custom-ollama:qwen2.5".into(),
+            provider_id: Some("llm-custom-ollama".into()),
+            endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(),
+            model: "qwen2.5".into(),
+            label: None,
+            thinking: None,
+        };
+        let gw2 = Service {
+            id: "provider:llm-custom-vllm:qwen2.5".into(),
+            provider_id: Some("llm-custom-vllm".into()),
+            endpoint: "http://127.0.0.1:8000/v1/chat/completions".into(),
+            model: "qwen2.5".into(),
+            label: None,
+            thinking: None,
+        };
+        let solo = Service {
+            id: "provider:bailian:qwen-plus".into(),
+            provider_id: Some("bailian".into()),
+            endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions".into(),
+            model: "qwen-plus".into(),
+            label: Some("Qwen Plus".into()),
+            thinking: None,
+        };
+        p.services = vec![ds1.clone(), ds2.clone(), gw1.clone(), gw2.clone(), solo.clone()];
+
+        assert_eq!(ds1.title(), ds2.title());
+        assert_ne!(p.service_display_title(&ds1), p.service_display_title(&ds2));
+        assert_eq!(p.service_display_title(&ds1), "DeepSeek Chat · DeepSeek");
+        assert_eq!(p.service_display_title(&ds2), "DeepSeek Chat · DeepSeek 办公");
+
+        assert_eq!(gw1.title(), gw2.title());
+        assert_ne!(p.service_display_title(&gw1), p.service_display_title(&gw2));
+        assert_eq!(p.service_display_title(&gw1), "qwen2.5 · Ollama");
+        assert_eq!(p.service_display_title(&gw2), "qwen2.5 · vLLM");
+
+        // 无碰撞时保持原标题不变
+        assert_eq!(p.service_display_title(&solo), solo.title());
     }
 }

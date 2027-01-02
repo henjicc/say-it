@@ -438,6 +438,18 @@ fn item_with_modals(
                             .items_center()
                             .gap(px(6.))
                             .child(line("已下载，版本待校验", 12., warn_color()))
+                            .when(!external_manifest, |v| {
+                                v.child(
+                                    action("重新下载", move || manager.download(&[pack]))
+                                        .child(glyph(DOWNLOAD, t.accent, 14.))
+                                        .child(line("重新下载", 12., t.accent))
+                                        .disabled(move || {
+                                            s.busy.get().is_some()
+                                                || s.file_busy.get().is_some()
+                                                || uninstalling.get()
+                                        }),
+                                )
+                            })
                             .child(
                                 crate::widgets::danger_icon_button(
                                     "卸载本地模型",

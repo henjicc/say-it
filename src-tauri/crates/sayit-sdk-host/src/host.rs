@@ -1980,6 +1980,7 @@ fn prepare_speech(req: &mut SpeechRequest) -> Result<PreparedSpeech, String> {
         let vocab_ids = filter_bailian_vocab_ids(&req.product_id, &req.bailian_vocab_ids);
         if let Some(obj) = cfg.as_object_mut() {
             obj.remove("vocabularyIds");
+            obj.remove("vocabularyWorkspace");
             if !vocab_ids.is_empty() {
                 obj.insert(
                     "vocabularyIds".into(),

@@ -41,8 +41,31 @@ pub struct SyncLine {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SyncContextToken {
-    workspace_id: String,
+    workspace_ids: std::collections::BTreeMap<String, String>,
     binding_epoch: u64,
+}
+
+fn collect_bailian_workspaces(
+    p: &crate::application::Preferences,
+) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert(
+        "bailian".into(),
+        p.bailian_workspace_id_for("bailian")
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    for cp in &p.custom_providers {
+        if !cp.is_acp() && matches!(cp.adapter(), "bailian" | "sdk:bailian") && cp.id != "bailian" {
+            map.insert(
+                cp.id.clone(),
+                p.bailian_workspace_id_for(&cp.id)
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+        }
+    }
+    map
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,11 +183,9 @@ impl LexiconState {
 }
 
 fn current_sync_token(s: Studio) -> SyncContextToken {
-    let workspace_id = s
-        .prefs
-        .with_untracked(|p| p.bailian_workspace_id().unwrap_or_default().to_owned());
+    let workspace_ids = s.prefs.with_untracked(collect_bailian_workspaces);
     SyncContextToken {
-        workspace_id,
+        workspace_ids,
         binding_epoch: s.lexicon.binding_epoch.get_untracked(),
     }
 }
@@ -172,7 +193,7 @@ fn current_sync_token(s: Studio) -> SyncContextToken {
 fn try_sync_snapshot(s: Studio) -> Option<(SyncContextToken, u64, u64, bool)> {
     let prefs = s.prefs.try_get()?;
     let tok = SyncContextToken {
-        workspace_id: prefs.bailian_workspace_id().unwrap_or_default().to_owned(),
+        workspace_ids: collect_bailian_workspaces(&prefs),
         binding_epoch: s.lexicon.binding_epoch.try_get()?,
     };
     let seq = s.lexicon.request_seq.try_get()?;
@@ -230,7 +251,9 @@ fn sync_providers_for(p: &crate::application::Preferences) -> Vec<SyncProvider> 
         return Vec::new();
     }
     let mut out = Vec::new();
-    if p.asr_keys.contains("bailian") {
+    if p.asr_keys.contains("bailian")
+        && !p.hidden_builtin_providers.iter().any(|h| h == "bailian")
+    {
         out.push(SyncProvider {
             id: "bailian".into(),
             display_name: "阿里云百炼".into(),
@@ -340,6 +363,9 @@ fn build_customization_provider_config(
     let mut cfg = serde_json::Map::new();
     if let Some(map) = prefs.provider_config.get(provider) {
         for (k, v) in map {
+            if k == "vocabularyIds" || k == "vocabularyWorkspace" {
+                continue;
+            }
             cfg.insert(k.clone(), v.clone());
         }
     }
@@ -377,13 +403,12 @@ fn push_now(s: Studio) {
     s.lexicon.busy.set(true);
     s.lexicon.phase.set(SyncPhase::Syncing);
     s.lexicon.message.set("正在同步到供应商…".into());
-    let (hotwords, existing_ids, prefs_snap, targets) = s.prefs.with_untracked(|p| {
+    let (hotwords, prefs_snap, targets) = s.prefs.with_untracked(|p| {
         (
             p.hotwords
                 .iter()
                 .map(|h| (h.text.clone(), h.weight))
                 .collect::<Vec<_>>(),
-            p.effective_bailian_vocab_ids(),
             p.clone(),
             sync_providers_for(p),
         )
@@ -406,13 +431,10 @@ fn push_now(s: Studio) {
                         &cancel,
                     )
                 } else {
-                    let target_existing = if target.id == "bailian" {
-                        existing_ids.clone()
-                    } else {
-                        Default::default()
-                    };
-                    crate::engine::cloud::customization_sync_with_config(
+                    let target_existing = prefs_snap.effective_bailian_vocab_ids_for(&target.id);
+                    crate::engine::cloud::customization_sync_for_provider(
                         dir.clone(),
+                        &prefs_snap,
                         &target.id,
                         build_customization_provider_config(&prefs_snap, &target.id),
                         CustomizationOp::Push {
@@ -462,13 +484,16 @@ fn push_now(s: Studio) {
         for (target, res) in outcomes {
             match res {
                 Ok(r) => {
-                    if target.ext.is_none() && target.id == "bailian" && decision.apply_vocab_ids {
-                        let filtered =
-                            crate::identity::filter_bailian_vocab_ids(&r.vocabulary_ids);
-                        let bound_ws = req_token.workspace_id.clone();
+                    if target.ext.is_none() && decision.apply_vocab_ids {
+                        let bound_ws = req_token
+                            .workspace_ids
+                            .get(&target.id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let tid = target.id.clone();
+                        let v_ids = r.vocabulary_ids;
                         s.prefs.update(|p| {
-                            p.bailian_vocab_ids = filtered;
-                            p.bailian_vocab_workspace = bound_ws;
+                            p.set_bailian_vocab_binding_for(&tid, v_ids, bound_ws);
                         });
                     }
                     if !r.ok {
@@ -558,7 +583,7 @@ fn pull_now(s: Studio) {
     };
     let target_id = target.id.clone();
     let target_name = target.display_name.clone();
-    let is_builtin_bailian = target.ext.is_none() && target.id == "bailian";
+    let is_bailian_target = target.ext.is_none();
     s.spawn_app(async move {
         let outcome = nsh_core::element::blocking(move || {
             if let Some(ext) = &target.ext {
@@ -570,8 +595,9 @@ fn pull_now(s: Studio) {
                     &cancel,
                 )
             } else {
-                crate::engine::cloud::customization_sync_with_config(
+                crate::engine::cloud::customization_sync_for_provider(
                     dir,
+                    &prefs_snap,
                     &target.id,
                     build_customization_provider_config(&prefs_snap, &target.id),
                     CustomizationOp::Pull,
@@ -605,9 +631,11 @@ fn pull_now(s: Studio) {
         s.lexicon.locking.try_set(false);
         match outcome {
             Ok(res) => {
-                let filtered =
-                    crate::identity::filter_bailian_vocab_ids(&res.vocabulary_ids);
-                let bound_ws = req_token.workspace_id.clone();
+                let bound_ws = req_token
+                    .workspace_ids
+                    .get(&target_id)
+                    .cloned()
+                    .unwrap_or_default();
                 if decision.apply_pulled_hotwords
                     && let Some(words) = res.hotwords
                 {
@@ -618,11 +646,12 @@ fn pull_now(s: Studio) {
                             .collect(),
                     );
                     let count = list.len();
+                    let tid = target_id.clone();
+                    let v_ids = res.vocabulary_ids;
                     s.prefs.update(|p| {
                         p.hotwords = list;
-                        if is_builtin_bailian {
-                            p.bailian_vocab_ids = filtered.clone();
-                            p.bailian_vocab_workspace = bound_ws.clone();
+                        if is_bailian_target {
+                            p.set_bailian_vocab_binding_for(&tid, v_ids, bound_ws);
                         }
                     });
                     s.lexicon.bump_list();
@@ -636,10 +665,11 @@ fn pull_now(s: Studio) {
                     s.lexicon.message.try_set("已从供应商获取".into());
                     s.message.try_set("获取热词完成".into());
                 } else if decision.apply_vocab_ids {
-                    if is_builtin_bailian {
+                    if is_bailian_target {
+                        let tid = target_id.clone();
+                        let v_ids = res.vocabulary_ids;
                         s.prefs.update(|p| {
-                            p.bailian_vocab_ids = filtered;
-                            p.bailian_vocab_workspace = bound_ws;
+                            p.set_bailian_vocab_binding_for(&tid, v_ids, bound_ws);
                         });
                     }
                     if decision.schedule_followup_push {
@@ -696,9 +726,9 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
     s.lexicon.locking.set(true);
     s.lexicon.phase.set(SyncPhase::Syncing);
     s.lexicon.message.set("正在清除供应商词表…".into());
-    let (existing_ids, prefs_snap, targets) = s
+    let (prefs_snap, targets) = s
         .prefs
-        .with_untracked(|p| (p.bailian_vocab_ids.clone(), p.clone(), sync_providers_for(p)));
+        .with_untracked(|p| (p.clone(), sync_providers_for(p)));
     let dir = crate::services::directory();
     s.spawn_app(async move {
         let outcomes = nsh_core::element::blocking(move || {
@@ -715,13 +745,10 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
                         &cancel,
                     )
                 } else {
-                    let target_existing = if target.id == "bailian" {
-                        existing_ids.clone()
-                    } else {
-                        Default::default()
-                    };
-                    crate::engine::cloud::customization_sync_with_config(
+                    let target_existing = prefs_snap.effective_bailian_vocab_ids_for(&target.id);
+                    crate::engine::cloud::customization_sync_for_provider(
                         dir.clone(),
+                        &prefs_snap,
                         &target.id,
                         build_customization_provider_config(&prefs_snap, &target.id),
                         CustomizationOp::Clear {
@@ -774,13 +801,16 @@ fn clear_now(s: Studio, on_done: impl Fn() + 'static) {
         for (target, res) in outcomes {
             match res {
                 Ok(r) => {
-                    if target.ext.is_none() && target.id == "bailian" && decision.apply_vocab_ids {
-                        let filtered =
-                            crate::identity::filter_bailian_vocab_ids(&r.vocabulary_ids);
-                        let bound_ws = req_token.workspace_id.clone();
+                    if target.ext.is_none() && decision.apply_vocab_ids {
+                        let bound_ws = req_token
+                            .workspace_ids
+                            .get(&target.id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let tid = target.id.clone();
+                        let v_ids = r.vocabulary_ids;
                         s.prefs.update(|p| {
-                            p.bailian_vocab_ids = filtered;
-                            p.bailian_vocab_workspace = bound_ws;
+                            p.set_bailian_vocab_binding_for(&tid, v_ids, bound_ws);
                         });
                     }
                     if !r.ok {
@@ -2218,8 +2248,10 @@ mod tests {
 
     #[test]
     fn hotword_sync_discards_stale_responses_and_preserves_inflight_edits() {
+        let mut ws_a = std::collections::BTreeMap::new();
+        ws_a.insert("bailian".into(), "ws-1".into());
         let tok_a = SyncContextToken {
-            workspace_id: "ws-1".into(),
+            workspace_ids: ws_a,
             binding_epoch: 1,
         };
 
@@ -2237,8 +2269,10 @@ mod tests {
         }
 
         // 2. 同步途中修改 workspaceId 或切到本地模式/正在重置：晚到结果必须丢弃。
+        let mut ws_b = std::collections::BTreeMap::new();
+        ws_b.insert("bailian".into(), "ws-2".into());
         let tok_new_ws = SyncContextToken {
-            workspace_id: "ws-2".into(),
+            workspace_ids: ws_b,
             ..tok_a.clone()
         };
         assert!(
@@ -2329,6 +2363,44 @@ mod tests {
             .or_default()
             .insert("workspaceId".into(), serde_json::json!("默认空间"));
         assert_eq!(p.bailian_workspace_id(), None);
+        assert_eq!(p.bailian_workspace_id_for("bailian"), None);
+
+        // 非 ASCII 或含空格的 workspaceId 在 collect_bailian_workspaces 与 effective_bailian_vocab_ids 间口径一致
+        p.provider_config
+            .entry("bailian".into())
+            .or_default()
+            .insert("workspaceId".into(), serde_json::json!("ws 1"));
+        assert_eq!(p.bailian_workspace_id(), None);
+        assert_eq!(p.bailian_workspace_id_for("bailian"), None);
+        let workspaces = collect_bailian_workspaces(&p);
+        let bound_ws = workspaces.get("bailian").cloned().unwrap_or_default();
+        assert_eq!(bound_ws, "");
+        let valid_id = if crate::identity::IS_BETA {
+            "vocab-nshbhwfa-sync"
+        } else {
+            "vocab-deskhwrl-sync"
+        };
+        p.set_bailian_vocab_binding_for(
+            "bailian",
+            std::collections::BTreeMap::from([(
+                "fun-asr-realtime-2026-02-28".into(),
+                valid_id.into(),
+            )]),
+            bound_ws,
+        );
+        assert_eq!(
+            p.effective_bailian_vocab_ids_for("bailian")
+                .get("fun-asr-realtime-2026-02-28")
+                .map(String::as_str),
+            Some(valid_id)
+        );
+
+        // 自定义百炼实例同样过滤非法 workspaceId
+        p.provider_config
+            .entry("llm-bailian-work".into())
+            .or_default()
+            .insert("workspaceId".into(), serde_json::json!("ws 空格"));
+        assert_eq!(p.bailian_workspace_id_for("llm-bailian-work"), None);
 
         // 切换为合法 workspaceId 后旧空间的测试版词表绑定自动失效。
         p.provider_config
@@ -2336,6 +2408,7 @@ mod tests {
             .or_default()
             .insert("workspaceId".into(), serde_json::json!("ws-new"));
         assert_eq!(p.bailian_workspace_id(), Some("ws-new"));
+        assert_eq!(p.bailian_workspace_id_for("bailian"), Some("ws-new"));
         assert!(p.effective_bailian_vocab_ids().is_empty());
     }
 
@@ -2425,6 +2498,72 @@ mod tests {
         assert_eq!(
             custom.get("endpoint").and_then(|v| v.as_str()),
             Some("https://proxy.example.com/compatible-mode/v1")
+        );
+    }
+
+    #[test]
+    fn hidden_builtin_bailian_is_excluded_and_custom_bailian_vocab_ids_stay_isolated() {
+        use crate::application::CustomProvider;
+
+        let mut p = Preferences {
+            execution: ExecutionMode::Custom,
+            ..Default::default()
+        };
+        p.asr_keys.insert("bailian".into());
+        p.hidden_builtin_providers.push("bailian".into());
+        p.custom_providers.push(CustomProvider {
+            id: "llm-bailian-work".into(),
+            kind: "llm:bailian".into(),
+            display_name: "百炼企业".into(),
+            ..Default::default()
+        });
+        p.asr_keys.insert("llm-bailian-work".into());
+
+        // 隐藏内置百炼后不再参与同步，仅保留自定义百炼实例
+        let providers = sync_providers_for(&p);
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "llm-bailian-work");
+
+        // 内置与自定义百炼词表 ID 严格独立存储与读取
+        let vocab_prefix = if crate::identity::IS_BETA {
+            "vocab-nshbhwfa"
+        } else {
+            "vocab-deskhwfa"
+        };
+        let builtin_vid = format!("{vocab_prefix}-builtin");
+        let custom_vid = format!("{vocab_prefix}-custom");
+        p.set_bailian_vocab_binding_for(
+            "bailian",
+            std::collections::BTreeMap::from([("fun-asr".into(), builtin_vid.clone())]),
+            "".into(),
+        );
+        p.set_bailian_vocab_binding_for(
+            "llm-bailian-work",
+            std::collections::BTreeMap::from([("fun-asr".into(), custom_vid.clone())]),
+            "ws-work".into(),
+        );
+        // workspaceId 尚未设为 ws-work 时自定义词表不生效
+        assert!(p.effective_bailian_vocab_ids_for("llm-bailian-work").is_empty());
+
+        p.provider_config
+            .entry("llm-bailian-work".into())
+            .or_default()
+            .insert("workspaceId".into(), serde_json::json!("ws-work"));
+        assert_eq!(
+            p.effective_bailian_vocab_ids_for("llm-bailian-work").get("fun-asr"),
+            Some(&custom_vid)
+        );
+        assert_eq!(
+            p.effective_bailian_vocab_ids_for("bailian").get("fun-asr"),
+            Some(&builtin_vid)
+        );
+
+        // 清除自定义百炼词表绑定不影响内置百炼
+        p.clear_bailian_vocab_binding_for("llm-bailian-work");
+        assert!(p.effective_bailian_vocab_ids_for("llm-bailian-work").is_empty());
+        assert_eq!(
+            p.effective_bailian_vocab_ids_for("bailian").get("fun-asr"),
+            Some(&builtin_vid)
         );
     }
 }

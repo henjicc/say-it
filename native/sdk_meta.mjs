@@ -222,7 +222,17 @@ writeFileSync(
   JSON.stringify({ asr: asrPrices, translation: translationPrices, llm: llmPrices })
 )
 
-// 3. 文件转写模型专属体积与格式限制（与 build-ai-sdk-runtime.mjs 保持单一事实源）
+// 3. 文件转写模型专属体积与格式限制（与 @henjicc/ai-sdk 实际校验保持一致）
+// 出处：
+// - volcengine: speech-recognition/volcengine/presets.js (maxInlineBytes = 100_000_000, audioFormats)
+// - bailian 短音频: speech-recognition/bailian/presets.js (preset.maxInlineBytes, 如 qwen3-asr-flash / qwen-audio-3.1-asr-flash 为 7_500_000)
+// - mimo: speech-recognition/mimo/module.js (DEFAULT_MAX_FILE_BYTES = 7_499_000, wav/mp3)
+// - google: speech-recognition/google-ai-studio/index.js (GOOGLE_TRANSCRIBE_MAX_FILE_BYTES = 2_000_000_000)
+// - minimax: speech-recognition/minimax/module.js (DEFAULT_MAX_FILE_BYTES = 52_428_800)
+// - deepseek: speech-recognition/deepseek/module.js (MAX_FILE_BYTES = 8 * 1024 * 1024, wav/ogg/opus)
+// - bigmodel: speech-recognition/bigmodel/module.js (DEFAULT_MAX_FILE_BYTES = 25_000_000, wav/mp3)
+// - groq: speech-recognition/groq/module.js (DEFAULT_MAX_FILE_BYTES = 25_000_000)
+// - siliconflow: speech-recognition/siliconflow/module.js (DEFAULT_MAX_FILE_BYTES = 50_000_000)
 const limitsByCapability = {
   [volcengineBigAsrFileTurbo.id]: {
     maxBytes: volcengineBigAsrFileTurbo.maxInlineBytes,
@@ -244,6 +254,46 @@ const limitsByCapability = {
     maxBytes: 52_428_800,
     extensions: ['wav', 'aiff', 'flac', 'mp4', 'm4a', 'mp3', 'aac', 'opus', 'ogg'],
   },
+}
+for (const preset of Object.values(bailianNonRealtimeAsrPresets || {})) {
+  if (preset?.id && typeof preset.maxInlineBytes === 'number' && preset.maxInlineBytes > 0) {
+    limitsByCapability[preset.id] = {
+      maxBytes: preset.maxInlineBytes,
+      extensions: [],
+    }
+  }
+}
+for (const preset of Object.values(deepSeekAsrPresets || {})) {
+  if (preset?.id) {
+    limitsByCapability[preset.id] = {
+      maxBytes: 8 * 1024 * 1024,
+      extensions: ['wav', 'ogg', 'opus'],
+    }
+  }
+}
+for (const preset of Object.values(bigModelAsrPresets || {})) {
+  if (preset?.id) {
+    limitsByCapability[preset.id] = {
+      maxBytes: 25_000_000,
+      extensions: ['wav', 'mp3'],
+    }
+  }
+}
+for (const preset of Object.values(groqAsrPresets || {})) {
+  if (preset?.id) {
+    limitsByCapability[preset.id] = {
+      maxBytes: 25_000_000,
+      extensions: [],
+    }
+  }
+}
+for (const preset of Object.values(siliconFlowAsrPresets || {})) {
+  if (preset?.id) {
+    limitsByCapability[preset.id] = {
+      maxBytes: 50_000_000,
+      extensions: [],
+    }
+  }
 }
 const fileLimitsByModel = {}
 for (const model of asrModels) {

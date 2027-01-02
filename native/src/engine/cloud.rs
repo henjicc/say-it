@@ -449,7 +449,7 @@ impl Preferences {
                     extension: None,
                     credential_provider: None,
                     config_provider: Some(cp.id.clone()),
-                    account: Some(account(&cp.id)),
+                    account: Some(crate::services::custom_provider_account(cp)),
                     extra_accounts: Vec::new(),
                     browser_session_account: None,
                     browser_auto_sync: false,
@@ -931,6 +931,34 @@ pub(crate) fn customization_sync_with_config(
     op: wire::CustomizationOp,
     cancel: &crate::cancellation::CancellationFlag,
 ) -> Result<wire::CustomizationResult, String> {
+    customization_sync_with_account(dir, provider, &account(provider), provider_config, op, cancel)
+}
+
+pub(crate) fn customization_sync_for_provider(
+    dir: Option<PathBuf>,
+    prefs: &Preferences,
+    provider: &str,
+    provider_config: serde_json::Map<String, serde_json::Value>,
+    op: wire::CustomizationOp,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Result<wire::CustomizationResult, String> {
+    let acc = prefs
+        .custom_providers
+        .iter()
+        .find(|cp| cp.id == provider)
+        .map(crate::services::custom_provider_account)
+        .unwrap_or_else(|| account(provider));
+    customization_sync_with_account(dir, provider, &acc, provider_config, op, cancel)
+}
+
+fn customization_sync_with_account(
+    dir: Option<PathBuf>,
+    provider: &str,
+    account_key: &str,
+    provider_config: serde_json::Map<String, serde_json::Value>,
+    op: wire::CustomizationOp,
+    cancel: &crate::cancellation::CancellationFlag,
+) -> Result<wire::CustomizationResult, String> {
     ensure_host_ready();
     let key = {
         let _guard = crate::services::BAILIAN_CRED_LOCK
@@ -939,7 +967,7 @@ pub(crate) fn customization_sync_with_config(
         if cancel.load(Ordering::Acquire) {
             return Err("已取消热词同步".into());
         }
-        crate::services::credential(dir, &account(provider))?
+        crate::services::credential(dir, account_key)?
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| "请先在模型设置中配置该供应商的 API Key".to_owned())?
     };
@@ -2826,7 +2854,12 @@ impl Session {
                 p.render_context_preview()
             },
             bailian: p.bailian.clone(),
-            bailian_vocab_ids: p.effective_bailian_vocab_ids(),
+            bailian_vocab_ids: if m.provider == "bailian" {
+                let target_pid = m.config_provider.as_deref().unwrap_or("bailian");
+                p.effective_bailian_vocab_ids_for(target_pid)
+            } else {
+                Default::default()
+            },
             language_hints: (job.page == Page::Transcript)
                 .then(|| p.transcription_language_hints.clone()),
             diarization_enabled: job.page == Page::Transcript && p.diarization_enabled,
@@ -2843,6 +2876,7 @@ impl Session {
             .then(|| SilenceGate::for_job(job))
             .flatten();
         let input = if m.category == "file" {
+            let builtin_model_id = builtin_file_limit_model_id(m);
             if let crate::engine::Source::File(path, _) = &job.source {
                 if is_video_media_extension(path) {
                     let _ = job.send(Event::Status("正在提取音频…"));
@@ -2859,7 +2893,7 @@ impl Session {
                                 Ok((tmp.readable_path(), audio_bytes)),
                                 path,
                                 orig_bytes,
-                                &m.model,
+                                builtin_model_id,
                             )? {
                                 VideoUploadDecision::UseExtracted => {
                                     crate::settings_ext::record_bg_diag(
@@ -2902,7 +2936,7 @@ impl Session {
                             if cancel.load(Ordering::Acquire) {
                                 return Err("已取消识别".into());
                             }
-                            decide_video_upload(Err(&err), path, orig_bytes, &m.model)?;
+                            decide_video_upload(Err(&err), path, orig_bytes, builtin_model_id)?;
                             crate::settings_ext::record_bg_diag(
                                 "file_asr",
                                 &format!(
@@ -2919,6 +2953,9 @@ impl Session {
                         }
                     }
                 } else {
+                    if let Some(issue) = file_recognition_issue_raw(path, builtin_model_id) {
+                        return Err(issue);
+                    }
                     req.audio = Some(path.clone());
                     Input::DirectFile {
                         req,
@@ -3631,7 +3668,7 @@ impl Preferences {
         {
             return Some(model.label);
         }
-        self.service(task).map(crate::application::Service::title)
+        self.service(task).map(|svc| self.service_display_title(svc))
     }
     // 实时字幕翻译路由：纯本地固定本地模型；纯云端固定云端模型；
     // 自定义模式下优先显式 `caption_route` 或显式本地 `caption_model`，兼容旧版 `shared_translation`（但绝不继承翻译输入的 ACP Agent）。
@@ -3786,9 +3823,14 @@ fn file_recognition_issue_raw(
     if size > MAX_MEDIA_FILE_BYTES {
         return Some("音频文件体积不能超过 2 GB".into());
     }
-    let Some(model_id) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw_id) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return None;
     };
+    let model_id = raw_id
+        .strip_prefix("custom-asr:")
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(_, model)| model)
+        .unwrap_or(raw_id);
     static LIMITS: std::sync::LazyLock<std::collections::HashMap<String, FileRecognitionLimit>> =
         std::sync::LazyLock::new(|| {
             serde_json::from_str(include_str!(concat!(
@@ -3808,6 +3850,7 @@ fn file_recognition_issue_raw(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     if !ext.is_empty()
+        && !limits.extensions.is_empty()
         && !limits
             .extensions
             .iter()
@@ -3824,6 +3867,10 @@ fn file_recognition_issue_raw(
     None
 }
 
+fn builtin_file_limit_model_id(choice: &Choice) -> Option<&str> {
+    choice.extension.is_none().then_some(choice.model.as_str())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum VideoUploadDecision {
     UseExtracted,
@@ -3835,15 +3882,15 @@ fn decide_video_upload(
     extracted_result: Result<(&std::path::Path, u64), &str>,
     orig_path: &std::path::Path,
     orig_bytes: u64,
-    model_id: &str,
+    builtin_model_id: Option<&str>,
 ) -> Result<VideoUploadDecision, String> {
-    let orig_issue = file_recognition_issue_raw(orig_path, Some(model_id));
+    let orig_issue = file_recognition_issue_raw(orig_path, builtin_model_id);
     match extracted_result {
         Ok((audio_path, audio_bytes)) => {
             let audio_issue = if audio_bytes == 0 {
                 Some("提取出的音频为空".to_owned())
             } else {
-                file_recognition_issue_raw(audio_path, Some(model_id))
+                file_recognition_issue_raw(audio_path, builtin_model_id)
             };
             match (audio_issue, orig_issue) {
                 (None, None) => {
@@ -4908,7 +4955,7 @@ mod tests {
             Ok((&huge_wav, 12 * 1024 * 1024)),
             &orig_mkv,
             64,
-            "mimo-v2.5-asr",
+            Some("mimo-v2.5-asr"),
         )
         .unwrap_err();
         assert!(err.contains("已从视频提取音频"), "err={err}");
@@ -4917,21 +4964,112 @@ mod tests {
         let small_wav = dir.join("small.wav");
         std::fs::write(&small_wav, vec![0u8; 1024]).unwrap();
         assert_eq!(
-            decide_video_upload(Ok((&small_wav, 1024)), &orig_mkv, 64, "mimo-v2.5-asr").unwrap(),
+            decide_video_upload(Ok((&small_wav, 1024)), &orig_mkv, 64, Some("mimo-v2.5-asr"))
+                .unwrap(),
             VideoUploadDecision::UseExtracted
         );
 
         // 3. 抽音失败且原 .mkv 不被模型允许：直接报错，不盲目上传原视频。
-        let fail_err =
-            decide_video_upload(Err("不支持的音轨编码"), &orig_mkv, 64, "mimo-v2.5-asr")
-                .unwrap_err();
+        let fail_err = decide_video_upload(
+            Err("不支持的音轨编码"),
+            &orig_mkv,
+            64,
+            Some("mimo-v2.5-asr"),
+        )
+        .unwrap_err();
         assert!(fail_err.contains("从视频提取音频失败"), "err={fail_err}");
 
-        // 4. 高思考流式包装超时与直连一致（300 秒）。
+        // 4. 插件模型即使 model 名与内置模型撞名，也不应套用内置模型的体积/格式限制（直传与视频抽音复核均跳过）。
+        let mut plugin_choice =
+            Choice::builtin("mimo-v2.5-asr", "Plugin MiMo", "custom-plugin", "file", false);
+        plugin_choice.extension = Some(("com.example.asr".into(), "digest-1".into()));
+        let plugin_limit_id = builtin_file_limit_model_id(&plugin_choice);
+        assert_eq!(plugin_limit_id, None);
+        assert_eq!(file_recognition_issue_raw(&huge_wav, plugin_limit_id), None);
+        assert_eq!(
+            decide_video_upload(
+                Ok((&huge_wav, 12 * 1024 * 1024)),
+                &orig_mkv,
+                20 * 1024 * 1024,
+                plugin_limit_id,
+            )
+            .unwrap(),
+            VideoUploadDecision::UseExtracted
+        );
+        assert_eq!(
+            decide_video_upload(
+                Err("不支持的音轨编码"),
+                &orig_mkv,
+                64,
+                plugin_limit_id,
+            )
+            .unwrap(),
+            VideoUploadDecision::UseOriginal
+        );
+
+        // 5. 高思考流式包装超时与直连一致（300 秒）。
         assert_eq!(llm_stream_timeout("high"), Duration::from_secs(300));
         assert_eq!(llm_stream_timeout("xhigh"), Duration::from_secs(300));
         assert_eq!(llm_stream_timeout("medium"), Duration::from_secs(195));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_audio_limits_cover_bailian_short_audio_and_custom_asr_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-direct-audio-limits-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. 百炼短音频直传模型（7.5 MB 上限）：超限拦截，小文件任意支持格式放行
+        let big_wav = dir.join("big.wav");
+        let f = std::fs::File::create(&big_wav).unwrap();
+        f.set_len(8 * 1024 * 1024).unwrap();
+        drop(f);
+        assert!(file_recognition_issue_raw(&big_wav, Some("qwen-audio-3.1-asr-flash")).is_some());
+        assert!(file_recognition_issue_raw(&big_wav, Some("qwen3-asr-flash-2026-02-10")).is_some());
+
+        let small_m4a = dir.join("small.m4a");
+        std::fs::write(&small_m4a, vec![0u8; 2048]).unwrap();
+        assert!(file_recognition_issue_raw(&small_m4a, Some("qwen-audio-3.1-asr-flash")).is_none());
+
+        // 2. 非视频音频格式限制与 custom-asr:<cp>:<model> 包装 ID 均被拦截
+        let err = file_recognition_issue_raw(&small_m4a, Some("mimo-v2.5-asr")).unwrap();
+        assert!(err.contains("WAV"), "err={err}");
+        let wrapped_err = file_recognition_issue_raw(
+            &small_m4a,
+            Some("custom-asr:llm-mimo-2:mimo-v2.5-asr"),
+        )
+        .unwrap();
+        assert!(wrapped_err.contains("WAV"), "wrapped_err={wrapped_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_proxy_asr_choice_uses_canonical_custom_provider_account() {
+        let mut p = Preferences {
+            execution: ExecutionMode::Custom,
+            ..Default::default()
+        };
+        let cp = crate::application::CustomProvider {
+            id: "llm-deepseek-proxy".into(),
+            kind: "llm:deepseek".into(),
+            display_name: "DeepSeek 代理".into(),
+            endpoint: "https://proxy.example.com/v1/chat/completions".into(),
+            ..Default::default()
+        };
+        let expected_acc = crate::services::custom_provider_account(&cp);
+        p.custom_providers.push(cp);
+        p.asr_keys.insert("llm-deepseek-proxy".into());
+
+        let choices = p.custom_asr_choices(Recognition::Dictation);
+        let ds = choices
+            .iter()
+            .find(|c| c.config_provider.as_deref() == Some("llm-deepseek-proxy"))
+            .expect("should include custom deepseek proxy ASR choice");
+        assert_eq!(ds.account.as_deref(), Some(expected_acc.as_str()));
     }
 }

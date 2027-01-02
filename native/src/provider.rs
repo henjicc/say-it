@@ -161,8 +161,11 @@ pub(crate) fn apply_secret_saved(next: &mut application::Preferences, owner: &st
     next.asr_keys.insert(owner.to_owned());
     next.hidden_builtin_providers.retain(|id| id != owner);
     next.models_attempted_at.remove(owner);
-    if owner == "bailian" {
-        next.clear_bailian_vocab_binding();
+    if let Some((provider_id, _)) = owner.split_once(':') {
+        next.models_attempted_at.remove(provider_id);
+    }
+    if next.is_bailian_provider(owner) {
+        next.clear_bailian_vocab_binding_for(owner);
     }
     next.sync_provider_services();
 }
@@ -372,15 +375,19 @@ pub(crate) fn config_field(
         if trimmed == saved_val.get_untracked() {
             return;
         }
-        let is_bailian_ws = pk.get() == "bailian" && fk.get() == "workspaceId";
+        let is_bailian_ws = fk.get() == "workspaceId"
+            && s.prefs.with_untracked(|p| p.is_bailian_provider(&pk.get()));
         if trimmed.is_empty() {
             s.prefs.update(|p| {
-                if let Some(map) = p.provider_config.get_mut(&pk.get()) {
+                let pid = pk.get();
+                if let Some(map) = p.provider_config.get_mut(&pid) {
                     map.remove(&fk.get());
                 }
                 if is_bailian_ws {
-                    p.clear_bailian_vocab_binding();
-                    p.revoke_vision_consent_for_bailian_workspace();
+                    p.clear_bailian_vocab_binding_for(&pid);
+                    if pid == "bailian" {
+                        p.revoke_vision_consent_for_bailian_workspace();
+                    }
                 }
             });
             if is_bailian_ws {
@@ -405,13 +412,16 @@ pub(crate) fn config_field(
             }
         } else {
             s.prefs.update(|p| {
+                let pid = pk.get();
                 p.provider_config
-                    .entry(pk.get())
+                    .entry(pid.clone())
                     .or_default()
                     .insert(fk.get(), serde_json::Value::String(trimmed));
                 if is_bailian_ws {
-                    p.clear_bailian_vocab_binding();
-                    p.revoke_vision_consent_for_bailian_workspace();
+                    p.clear_bailian_vocab_binding_for(&pid);
+                    if pid == "bailian" {
+                        p.revoke_vision_consent_for_bailian_workspace();
+                    }
                 }
             });
             if is_bailian_ws {
@@ -1027,7 +1037,7 @@ fn llm_group(
                 cloud::account(id)
             };
             let ws = if adp == "bailian" {
-                p.bailian_workspace_id().map(str::to_owned)
+                p.bailian_workspace_id_for(id).map(str::to_owned)
             } else {
                 None
             };
@@ -1484,35 +1494,137 @@ fn llm_group(
         }))
 }
 
+fn shared_plugin_models(
+    p: &application::Preferences,
+    provider_id: &str,
+    match_cat: fn(&str) -> bool,
+) -> Vec<(String, String, String)> {
+    p.extensions
+        .iter()
+        .filter(|ext| ext.credential_provider.as_deref() == Some(provider_id))
+        .flat_map(|ext| ext.models.iter())
+        .filter(|m| match_cat(&m.category))
+        .map(|m| (m.id.clone(), m.label.clone(), m.category.clone()))
+        .collect()
+}
+
+fn is_asr_category(cat: &str) -> bool {
+    matches!(cat, "realtime" | "file")
+}
+
+fn shared_plugin_model_row(
+    s: Studio,
+    provider_id: &'static str,
+    mid: String,
+    label: String,
+    category: Option<String>,
+    allow_undo: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    let t = theme();
+    let disabled = move || s.mode_locked() || !s.prefs.with(|p| p.asr_keys.contains(provider_id));
+    let mid_slot = stored(mid);
+    let checked = move || {
+        s.prefs.with(|p| {
+            p.asr_visibility
+                .get(&mid_slot.get())
+                .copied()
+                .unwrap_or(true)
+        })
+    };
+    let lbl_for_cb = label.clone();
+    view()
+        .flex_row()
+        .items_center()
+        .min_h(px(42.))
+        .gap(px(10.))
+        .mx(px(-8.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .hover(move |v| v.bg(t.hover_bg()))
+        .opacity(move || if disabled() { 0.5_f32 } else { 1. })
+        .child(line(&label, 13.5, t.fg).truncate().min_w(px(0.)).flex_1())
+        .when_some(category, |v, cat| v.child(mode_badge(cat == "realtime")))
+        .child(
+            switch(&label, checked, move || {
+                let next = !untracked(checked);
+                s.prefs.update(|p| {
+                    p.asr_visibility.insert(mid_slot.get(), next);
+                });
+                if !next && allow_undo() {
+                    let lbl = lbl_for_cb.clone();
+                    let undo_key = mid_slot.get();
+                    s.show_toast_with_action(
+                        format!("已隐藏 {lbl}"),
+                        crate::state::ToastTone::Info,
+                        "撤销",
+                        move || {
+                            let k = undo_key.clone();
+                            s.update_models(|p| {
+                                p.asr_visibility.insert(k, true);
+                                p.sync_provider_services();
+                            });
+                        },
+                    );
+                }
+            })
+            .disabled(disabled),
+        )
+}
+
 pub fn panel(s: Studio, tab: usize, all: bool) -> View {
     let (id, _) = provider(tab).expect("供应商目录");
     let t = theme();
     let query = signal(String::new());
     let category = signal(0usize);
     let adapter = services::provider_adapter(id).unwrap_or(id);
-    let has_asr = cloud::models().any(|m| m.provider_id == id);
-    let has_translation = cloud::translations().any(|m| m.provider == id);
+    let has_builtin_asr = cloud::models().any(|m| m.provider_id == id);
+    let has_builtin_translation = cloud::translations().any(|m| m.provider == id);
     let has_llm = services::official_llm_endpoint(adapter).is_some();
+    let has_asr = computed(move || {
+        has_builtin_asr
+            || s.prefs
+                .with(|p| !shared_plugin_models(p, id, is_asr_category).is_empty())
+    });
+    let has_translation = computed(move || {
+        has_builtin_translation
+            || s.prefs
+                .with(|p| !shared_plugin_models(p, id, |c| c == "translation").is_empty())
+    });
     let has_live_interpret = computed(move || {
-        s.prefs.with(|p| {
-            p.extensions.iter().any(|ext| {
-                ext.credential_provider.as_deref() == Some(id)
-                    && ext.models.iter().any(|m| m.category == "liveInterpret")
-            })
-        })
+        s.prefs
+            .with(|p| !shared_plugin_models(p, id, |c| c == "liveInterpret").is_empty())
     });
 
     let count = move || {
         s.prefs.with(|p| {
-            cloud::models()
+            let builtin = cloud::models()
                 .filter(|m| m.provider_id == id && !p.visible_asr(m))
-                .count()
+                .count();
+            let plugin = shared_plugin_models(p, id, is_asr_category)
+                .into_iter()
+                .filter(|(mid, _, _)| !p.asr_visibility.get(mid).copied().unwrap_or(true))
+                .count();
+            builtin + plugin
         })
     };
     let filter = signal(usize::from(all && untracked(count) == 0));
-    let multiple = cloud::models().filter(|m| m.provider_id == id).count() > 1;
-    let both = cloud::models().any(|m| m.provider_id == id && m.category == "realtime")
-        && cloud::models().any(|m| m.provider_id == id && m.category == "file");
+    let multiple = move || {
+        s.prefs.with(|p| {
+            cloud::models().filter(|m| m.provider_id == id).count()
+                + shared_plugin_models(p, id, is_asr_category).len()
+                > 1
+        })
+    };
+    let both = move || {
+        s.prefs.with(|p| {
+            let extras = shared_plugin_models(p, id, is_asr_category);
+            let has_rt = cloud::models().any(|m| m.provider_id == id && m.category == "realtime")
+                || extras.iter().any(|(_, _, cat)| cat == "realtime");
+            let has_file = cloud::models().any(|m| m.provider_id == id && m.category == "file")
+                || extras.iter().any(|(_, _, cat)| cat == "file");
+            has_rt && has_file
+        })
+    };
 
     let sections = move || {
         let q = query.get();
@@ -1533,21 +1645,44 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                     }
             })
             .collect::<Vec<_>>();
-        if list.is_empty() {
+        let plugin_list: Vec<(String, String, String)> = s.prefs.with(|p| {
+            shared_plugin_models(p, id, is_asr_category)
+                .into_iter()
+                .filter(|(mid, label, cat)| {
+                    let visible = p.asr_visibility.get(mid).copied().unwrap_or(true);
+                    matches_query(&q, label, mid)
+                        && if all {
+                            match which {
+                                0 => !visible,
+                                2 => cat == "realtime",
+                                3 => cat == "file",
+                                _ => true,
+                            }
+                        } else {
+                            !q.trim().is_empty() || visible
+                        }
+                })
+                .collect()
+        });
+        if list.is_empty() && plugin_list.is_empty() {
             return view()
                 .pt(px(14.))
                 .child(line("没有匹配的模型", 13., t.muted));
         }
         let allow_undo = move || !all && query.with(|v| v.trim().is_empty());
-        view().children(list.into_iter().map(move |m| model_row(s, m, allow_undo)))
+        view()
+            .children(list.into_iter().map(move |m| model_row(s, m, allow_undo)))
+            .children(plugin_list.into_iter().map(move |(mid, label, cat)| {
+                shared_plugin_model_row(s, id, mid, label, Some(cat), allow_undo)
+            }))
     };
 
     let cat_kinds = computed(move || {
         let mut list: Vec<&'static str> = Vec::new();
-        if has_asr {
+        if has_asr.get() {
             list.push("asr");
         }
-        if has_translation {
+        if has_translation.get() {
             list.push("translation");
         }
         if has_llm {
@@ -1625,6 +1760,12 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                     cloud::models()
                                         .filter(|m| m.provider_id == id && p.visible_asr(m))
                                         .count()
+                                        + shared_plugin_models(p, id, is_asr_category)
+                                            .into_iter()
+                                            .filter(|(mid, _, _)| {
+                                                p.asr_visibility.get(mid).copied().unwrap_or(true)
+                                            })
+                                            .count()
                                 });
                                 let mt_n = s.prefs.with(|p| {
                                     cloud::translations()
@@ -1636,6 +1777,12 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                                     .unwrap_or(true)
                                         })
                                         .count()
+                                        + shared_plugin_models(p, id, |c| c == "translation")
+                                            .into_iter()
+                                            .filter(|(mid, _, _)| {
+                                                p.asr_visibility.get(mid).copied().unwrap_or(true)
+                                            })
+                                            .count()
                                 });
                                 let llm_n = s.prefs.with(|p| {
                                     provider_llm_entries(p, id, adapter, false)
@@ -1644,10 +1791,10 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                         .count()
                                 });
                                 let mut labels = vec!["全部".to_owned()];
-                                if has_asr {
+                                if has_asr.get() {
                                     labels.push(format!("识别 {asr_n}"));
                                 }
-                                if has_translation {
+                                if has_translation.get() {
                                     labels.push(format!("翻译 {mt_n}"));
                                 }
                                 if has_llm {
@@ -1685,13 +1832,21 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                 .when(all, |v| {
                     v.child(dynamic(move || {
                         let (hidden_n, all_n) = s.prefs.with(|p| {
-                            let all_n = cloud::models().filter(|m| m.provider_id == id).count();
+                            let extras = shared_plugin_models(p, id, is_asr_category);
+                            let all_n = cloud::models().filter(|m| m.provider_id == id).count()
+                                + extras.len();
                             let hidden_n = cloud::models()
                                 .filter(|m| m.provider_id == id && !p.visible_asr(m))
-                                .count();
+                                .count()
+                                + extras
+                                    .into_iter()
+                                    .filter(|(mid, _, _)| {
+                                        !p.asr_visibility.get(mid).copied().unwrap_or(true)
+                                    })
+                                    .count();
                             (hidden_n, all_n)
                         });
-                        let labels: Vec<String> = if both {
+                        let labels: Vec<String> = if both() {
                             vec![
                                 format!("未显示 {hidden_n}"),
                                 format!("全部 {all_n}"),
@@ -1736,65 +1891,75 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                         ),
                 ),
         )
-        .when(has_asr, |v| {
-            v.child(when(
-                move || {
-                    show_kind("asr")
-                        && (query.with(|v| v.trim().is_empty())
-                            || cloud::models()
-                                .any(|m| m.provider_id == id && matches_query(&query.get(), &m.label, &m.id)))
-                },
-                move || {
-                    view()
-                        .when(!all, |v| {
-                            v.child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .pt(px(24.))
-                                    .pb(px(4.))
-                                    .child(group("识别模型").pt(px(0.)).pb(px(0.)))
-                                    .child(when(
-                                        move || multiple || count() > 0,
-                                        move || {
-                                            action("添加模型", move || {
-                                                s.modal.set(Some((
-                                                    Page::Models,
-                                                    tab + PROVIDERS.len(),
-                                                )))
-                                            })
-                                            .disabled(move || {
-                                                !s.prefs.with(|p| p.asr_keys.contains(id))
-                                            })
-                                            .child(
-                                                text(move || {
-                                                    let raw = if count() == 0 {
-                                                        "＋ 添加模型".into()
-                                                    } else {
-                                                        format!("＋ 添加模型 · {}", count())
-                                                    };
-                                                    crate::i18n::t(&raw).into_owned()
-                                                })
-                                                .font_family(FONT)
-                                                .text_color(rgb(t.muted))
-                                                .text_size(px(12.)),
-                                            )
-                                        },
-                                    )),
-                            )
+        .child(when(
+            move || {
+                has_asr.get()
+                    && show_kind("asr")
+                    && (query.with(|v| v.trim().is_empty())
+                        || cloud::models().any(|m| {
+                            m.provider_id == id && matches_query(&query.get(), &m.label, &m.id)
                         })
-                        .child(dynamic(sections))
-                },
-            ))
-        })
-        .when(!all && has_translation, |v| {
+                        || s.prefs.with(|p| {
+                            shared_plugin_models(p, id, is_asr_category)
+                                .iter()
+                                .any(|(mid, label, _)| matches_query(&query.get(), label, mid))
+                        }))
+            },
+            move || {
+                view()
+                    .when(!all, |v| {
+                        v.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(24.))
+                                .pb(px(4.))
+                                .child(group("识别模型").pt(px(0.)).pb(px(0.)))
+                                .child(when(
+                                    move || multiple() || count() > 0,
+                                    move || {
+                                        action("添加模型", move || {
+                                            s.modal.set(Some((
+                                                Page::Models,
+                                                tab + PROVIDERS.len(),
+                                            )))
+                                        })
+                                        .disabled(move || {
+                                            !s.prefs.with(|p| p.asr_keys.contains(id))
+                                        })
+                                        .child(
+                                            text(move || {
+                                                let raw = if count() == 0 {
+                                                    "＋ 添加模型".into()
+                                                } else {
+                                                    format!("＋ 添加模型 · {}", count())
+                                                };
+                                                crate::i18n::t(&raw).into_owned()
+                                            })
+                                            .font_family(FONT)
+                                            .text_color(rgb(t.muted))
+                                            .text_size(px(12.)),
+                                        )
+                                    },
+                                )),
+                        )
+                    })
+                    .child(dynamic(sections))
+            },
+        ))
+        .when(!all, |v| {
             v.child(when(
                 move || {
-                    show_kind("translation")
-                        && cloud::translations().any(|m| {
+                    has_translation.get()
+                        && show_kind("translation")
+                        && (cloud::translations().any(|m| {
                             m.provider == id && matches_query(&query.get(), m.label, m.id)
-                        })
+                        }) || s.prefs.with(|p| {
+                            shared_plugin_models(p, id, |c| c == "translation")
+                                .iter()
+                                .any(|(mid, label, _)| matches_query(&query.get(), label, mid))
+                        }))
                 },
                 move || {
                     view()
@@ -1806,68 +1971,82 @@ pub fn panel(s: Studio, tab: usize, all: bool) -> View {
                                 .pt(px(28.))
                                 .pb(px(4.))
                                 .child(group("翻译模型").pt(px(0.)).pb(px(0.)))
-                                .child(line("每百万 token 输入 / 输出", 11.5, t.subtle)),
+                                .when(has_builtin_translation, |v| {
+                                    v.child(line("每百万 token 输入 / 输出", 11.5, t.subtle))
+                                }),
                         )
                         .child(dynamic(move || {
                             let q = query.get();
-                            view().children(
-                                cloud::translations()
-                                    .filter(|m| m.provider == id && matches_query(&q, m.label, m.id))
-                                    .map(|m| {
-                                        let disabled = move || {
-                                            s.mode_locked()
-                                                || !s.prefs.with(|p| p.asr_keys.contains(id))
-                                        };
-                                        let checked = move || {
-                                            s.prefs.with(|p| {
-                                                p.asr_visibility.get(m.id).copied().unwrap_or(true)
-                                            })
-                                        };
-                                        let price = translation_price(m.id);
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .min_h(px(42.))
-                                            .gap(px(10.))
-                                            .mx(px(-8.))
-                                            .px(px(8.))
-                                            .rounded(px(6.))
-                                            .hover(move |v| v.bg(t.hover_bg()))
-                                            .opacity(move || if disabled() { 0.5_f32 } else { 1. })
-                                            .child(
-                                                line(m.label, 13.5, t.fg)
-                                                    .truncate()
-                                                    .min_w(px(0.))
-                                                    .flex_1(),
-                                            )
-                                            .when(price.is_some(), |v| v.child(price_badge(price)))
-                                            .child(
-                                                switch(m.label, checked, move || {
-                                                    let value = !untracked(checked);
-                                                    s.prefs.update(|p| {
-                                                        p.asr_visibility
-                                                            .insert(m.id.into(), value);
-                                                    });
-                                                    if !value && query.with_untracked(|v| v.trim().is_empty()) {
-                                                        let undo_key = m.id.to_owned();
-                                                        s.show_toast_with_action(
-                                                            format!("已隐藏 {}", m.label),
-                                                            crate::state::ToastTone::Info,
-                                                            "撤销",
-                                                            move || {
-                                                                let k = undo_key.clone();
-                                                                s.update_models(|p| {
-                                                                    p.asr_visibility.insert(k, true);
-                                                                    p.sync_provider_services();
-                                                                });
-                                                            },
-                                                        );
-                                                    }
+                            let plugin_mt: Vec<(String, String)> = s.prefs.with(|p| {
+                                shared_plugin_models(p, id, |c| c == "translation")
+                                    .into_iter()
+                                    .filter(|(mid, label, _)| matches_query(&q, label, mid))
+                                    .map(|(mid, label, _)| (mid, label))
+                                    .collect()
+                            });
+                            let allow_undo = move || query.with(|v| v.trim().is_empty());
+                            view()
+                                .children(
+                                    cloud::translations()
+                                        .filter(|m| m.provider == id && matches_query(&q, m.label, m.id))
+                                        .map(|m| {
+                                            let disabled = move || {
+                                                s.mode_locked()
+                                                    || !s.prefs.with(|p| p.asr_keys.contains(id))
+                                            };
+                                            let checked = move || {
+                                                s.prefs.with(|p| {
+                                                    p.asr_visibility.get(m.id).copied().unwrap_or(true)
                                                 })
-                                                .disabled(disabled),
-                                            )
-                                    }),
-                            )
+                                            };
+                                            let price = translation_price(m.id);
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .min_h(px(42.))
+                                                .gap(px(10.))
+                                                .mx(px(-8.))
+                                                .px(px(8.))
+                                                .rounded(px(6.))
+                                                .hover(move |v| v.bg(t.hover_bg()))
+                                                .opacity(move || if disabled() { 0.5_f32 } else { 1. })
+                                                .child(
+                                                    line(m.label, 13.5, t.fg)
+                                                        .truncate()
+                                                        .min_w(px(0.))
+                                                        .flex_1(),
+                                                )
+                                                .when(price.is_some(), |v| v.child(price_badge(price)))
+                                                .child(
+                                                    switch(m.label, checked, move || {
+                                                        let value = !untracked(checked);
+                                                        s.prefs.update(|p| {
+                                                            p.asr_visibility
+                                                                .insert(m.id.into(), value);
+                                                        });
+                                                        if !value && query.with_untracked(|v| v.trim().is_empty()) {
+                                                            let undo_key = m.id.to_owned();
+                                                            s.show_toast_with_action(
+                                                                format!("已隐藏 {}", m.label),
+                                                                crate::state::ToastTone::Info,
+                                                                "撤销",
+                                                                move || {
+                                                                    let k = undo_key.clone();
+                                                                    s.update_models(|p| {
+                                                                        p.asr_visibility.insert(k, true);
+                                                                        p.sync_provider_services();
+                                                                    });
+                                                                },
+                                                            );
+                                                        }
+                                                    })
+                                                    .disabled(disabled),
+                                                )
+                                        }),
+                                )
+                                .children(plugin_mt.into_iter().map(move |(mid, label)| {
+                                    shared_plugin_model_row(s, id, mid, label, None, allow_undo)
+                                }))
                         }))
                 },
             ))
@@ -3078,6 +3257,9 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                                     }
                                     p.sync_provider_services();
                                 });
+                                if cid_confirm == "bailian" {
+                                    crate::lexicon_panel::invalidate_binding(s, false);
+                                }
                                 if s.page.get_untracked() == Page::Models {
                                     s.tab.set(0);
                                 }
@@ -3100,9 +3282,16 @@ pub fn remove_provider_dialog(s: Studio) -> View {
                                 let is_acp = removed_cp
                                     .as_ref()
                                     .is_some_and(|cp| cp.is_acp());
+                                let is_custom_bailian = removed_cp.as_ref().is_some_and(|cp| {
+                                    !cp.is_acp()
+                                        && matches!(cp.adapter(), "bailian" | "sdk:bailian")
+                                });
                                 s.update_models(|p| {
                                     remove_custom_provider_state(p, &cid_confirm);
                                 });
+                                if is_custom_bailian {
+                                    crate::lexicon_panel::invalidate_binding(s, false);
+                                }
                                 if !s.preview
                                     && s.can_save.get_untracked()
                                     && let Some(cp) = removed_cp.as_ref().filter(|c| !c.is_acp())
@@ -3672,5 +3861,55 @@ mod tests {
         assert_eq!(services::credential(Some(dir.clone()), &acc).unwrap(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_secret_saved_clears_base_provider_models_attempted_at() {
+        let mut p = application::Preferences::default();
+        p.models_attempted_at.insert("volcengine".into(), 12345);
+        p.models_attempted_at.insert("llm-deepseek".into(), 67890);
+        p.hidden_builtin_providers.push("llm-deepseek".into());
+
+        apply_secret_saved(&mut p, "volcengine:arkApiKey");
+        assert!(!p.models_attempted_at.contains_key("volcengine"));
+
+        apply_secret_saved(&mut p, "llm-deepseek");
+        assert!(!p.models_attempted_at.contains_key("llm-deepseek"));
+        assert!(!p.hidden_builtin_providers.iter().any(|h| h == "llm-deepseek"));
+    }
+
+    #[test]
+    fn shared_plugin_models_surfaces_asr_and_translation_on_parent_provider() {
+        let mut p = application::Preferences::default();
+        p.extensions.push(cloud::wire::Extension {
+            id: "ext-bailian-extra".into(),
+            digest: "abc".into(),
+            provider: "ext-bailian-extra".into(),
+            display_name: "百炼扩展".into(),
+            credential_provider: Some("bailian".into()),
+            models: vec![
+                cloud::wire::ExtensionModel {
+                    id: "ext-asr-1".into(),
+                    label: "扩展语音识别".into(),
+                    category: "realtime".into(),
+                    scenes: vec!["dictation".into()],
+                    supports_alignment_timestamps: false,
+                },
+                cloud::wire::ExtensionModel {
+                    id: "ext-mt-1".into(),
+                    label: "扩展翻译".into(),
+                    category: "translation".into(),
+                    scenes: vec![],
+                    supports_alignment_timestamps: false,
+                },
+            ],
+            ..Default::default()
+        });
+        let asr = shared_plugin_models(&p, "bailian", is_asr_category);
+        assert_eq!(asr.len(), 1);
+        assert_eq!(asr[0].0, "ext-asr-1");
+        let mt = shared_plugin_models(&p, "bailian", |c| c == "translation");
+        assert_eq!(mt.len(), 1);
+        assert_eq!(mt[0].0, "ext-mt-1");
     }
 }

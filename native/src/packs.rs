@@ -723,30 +723,40 @@ impl Pack {
         model_packs_root().map(|r| r.join(format!(".part-{}-{version}", self.source().0)))
     }
     pub fn partial_bytes_for(self, manifest: &Manifest) -> u64 {
-        if let Some(stage) = self.stage_dir_for(&manifest.version)
-            && stage.is_dir()
+        let data_root = crate::settings_ext::cached_effective_data_dir();
+        self.partial_bytes_in(manifest, data_root.as_deref())
+    }
+
+    fn partial_bytes_in(self, manifest: &Manifest, data_root: Option<&Path>) -> u64 {
+        if let Some(root) = data_root
+            && is_safe_pack_segment(&manifest.version)
         {
-            let mut bytes = 0u64;
-            for entry in &manifest.data.files {
-                let dest = stage.join(&entry.path);
-                if dest
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() == entry.size_bytes)
-                {
-                    bytes = bytes.saturating_add(entry.size_bytes);
-                    continue;
+            let stage = root
+                .join("model-packs")
+                .join(format!(".part-{}-{}", self.source().0, manifest.version));
+            if stage.is_dir() {
+                let mut bytes = 0u64;
+                for entry in &manifest.data.files {
+                    let dest = stage.join(&entry.path);
+                    if dest
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == entry.size_bytes)
+                    {
+                        bytes = bytes.saturating_add(entry.size_bytes);
+                        continue;
+                    }
+                    if let Ok(meta) = fs::metadata(partial_path(&dest))
+                        && meta.is_file()
+                    {
+                        bytes = bytes.saturating_add(meta.len().min(entry.size_bytes));
+                    }
                 }
-                if let Ok(meta) = fs::metadata(partial_path(&dest))
-                    && meta.is_file()
-                {
-                    bytes = bytes.saturating_add(meta.len().min(entry.size_bytes));
+                if bytes > 0 {
+                    return bytes;
                 }
-            }
-            if bytes > 0 {
-                return bytes;
             }
         }
-        if let Some(data_root) = crate::settings_ext::cached_effective_data_dir() {
+        if let Some(data_root) = data_root {
             let formal_dir = data_root.join("models").join(&manifest.id);
             if formal_dir.is_dir() {
                 let total: u64 = manifest.data.files.iter().map(|f| f.size_bytes).sum();
@@ -772,7 +782,7 @@ impl Pack {
                         part = part.saturating_add(meta.len().min(entry.size_bytes));
                     }
                 }
-                if ready < total && (has_part || ready > 0) {
+                if ready < total && has_part {
                     return ready.saturating_add(part).min(total);
                 }
             }
@@ -796,7 +806,51 @@ impl Pack {
         dir_bytes_no_symlink(&stage)
     }
     pub fn clear_partial(self, p: &Preferences) {
-        if let Some(root) = model_packs_root() {
+        let data_root = crate::settings_ext::cached_effective_data_dir();
+        self.clear_partial_in(p, data_root.as_deref());
+    }
+
+    fn formal_dir_has_installed_version(
+        self,
+        p: &Preferences,
+        data_root: &Path,
+        formal_dir: &Path,
+        active_manifest: &Manifest,
+    ) -> bool {
+        if Self::files_match_size(active_manifest, formal_dir)
+            || Self::files_match_size(self.manifest(), formal_dir)
+        {
+            return true;
+        }
+        if self == Self::Text(Polish::Balanced)
+            && formal_dir.join("sayit-polish-4b-intent-Q4_K_M.gguf").is_file()
+        {
+            return true;
+        }
+        let formal_manifest_path = data_root
+            .join("plugins")
+            .join(&self.manifest().id)
+            .join("manifest.json");
+        if formal_manifest_path.try_exists().unwrap_or(true) {
+            let Ok(bytes) = fs::read(&formal_manifest_path) else {
+                return true;
+            };
+            let Ok(old_manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
+                return true;
+            };
+            if !self.validate_manifest(&old_manifest)
+                || Self::files_match_size(&old_manifest, formal_dir)
+            {
+                return true;
+            }
+        }
+        self.external_manifest_in(p, Some(data_root))
+            .is_some_and(|ext| Self::files_match_size(&ext, formal_dir))
+    }
+
+    fn clear_partial_in(self, p: &Preferences, data_root: Option<&Path>) {
+        if let Some(data_root) = data_root {
+            let root = data_root.join("model-packs");
             let prefix = format!(".part-{}-", self.source().0);
             let expected_id = self.manifest().id.as_str();
             if let Ok(entries) = fs::read_dir(&root) {
@@ -812,19 +866,47 @@ impl Pack {
                     }
                 }
             }
-        }
-        if let Some(data_root) = crate::settings_ext::cached_effective_data_dir()
-            && !is_beta_data_dir(&data_root)
-        {
-            let formal_dir = data_root.join("models").join(&self.manifest().id);
-            if formal_dir.is_dir() {
-                let manifest = self.manifest_for(p);
-                for entry in &manifest.data.files {
-                    if let Some(rel) = safe_model_file_path(&entry.path) {
-                        let part = partial_path(&formal_dir.join(rel));
-                        if part.is_file() {
-                            let _ = fs::remove_file(part);
+            if !is_beta_data_dir(data_root) {
+                let formal_dir = data_root.join("models").join(&self.manifest().id);
+                if formal_dir.is_dir() {
+                    let manifest = self.manifest_for_in(p, Some(data_root));
+                    let mut has_part = false;
+                    let mut has_unexpected_file = false;
+                    for entry in &manifest.data.files {
+                        if let Some(rel) = safe_model_file_path(&entry.path) {
+                            let dest = formal_dir.join(&rel);
+                            let part = partial_path(&dest);
+                            if part.is_file() {
+                                has_part = true;
+                                let _ = fs::remove_file(part);
+                            }
+                            if let Ok(meta) = dest.metadata()
+                                && meta.is_file()
+                                && meta.len() != entry.size_bytes
+                            {
+                                has_unexpected_file = true;
+                            }
                         }
+                    }
+                    // 仅在目录确属该清单未完成的半下载状态（存在对应 .part、无任何已安装版本占用且无大小不符的旧版正式文件）时才清理已落盘正式文件。
+                    let can_clean_formal = has_part
+                        && !has_unexpected_file
+                        && !self.formal_dir_has_installed_version(
+                            p,
+                            data_root,
+                            &formal_dir,
+                            &manifest,
+                        );
+                    if can_clean_formal {
+                        for entry in &manifest.data.files {
+                            if let Some(rel) = safe_model_file_path(&entry.path) {
+                                let dest = formal_dir.join(&rel);
+                                if dest.is_file() {
+                                    let _ = fs::remove_file(&dest);
+                                }
+                            }
+                        }
+                        let _ = fs::remove_dir(&formal_dir);
                     }
                 }
             }
@@ -2543,7 +2625,14 @@ impl Manager {
                         m.remove(&pack);
                     });
                 }
-                Ok(TransferOutcome::Paused | TransferOutcome::Cancelled) => {}
+                Ok(TransferOutcome::Paused) => {}
+                Ok(TransferOutcome::Cancelled) => {
+                    let prefs = self.prefs.get_untracked();
+                    pack.clear_partial(&prefs);
+                    self.errors.update(|m| {
+                        m.remove(&pack);
+                    });
+                }
                 Err(e) => {
                     self.errors.update(|m| {
                         m.insert(pack, e);
@@ -2634,7 +2723,17 @@ fn install(
             Err(err) => {
                 return match *control.borrow() {
                     Command::Pause => Ok(TransferOutcome::Paused),
-                    Command::Cancel => Ok(TransferOutcome::Cancelled),
+                    Command::Cancel => {
+                        if is_safe_pack_segment(&upd.version) {
+                            let stage = root.join(format!(
+                                ".part-{}-{}",
+                                pack.source().0,
+                                upd.version
+                            ));
+                            let _ = fs::remove_dir_all(&stage);
+                        }
+                        Ok(TransferOutcome::Cancelled)
+                    }
                     Command::Run => Err(err),
                 };
             }
@@ -3543,6 +3642,212 @@ mod tests {
         assert!(new_ver.is_dir(), "当前新版本目录应保留");
         assert!(formal_models.is_dir(), "旧版 WebView models/<id> 必须保留以支持回退");
         assert!(formal_plugins.is_dir(), "旧版 WebView plugins/<id> 必须保留以支持回退");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_partial_removes_stage_dir_and_incomplete_formal_multifile_downloads_only() {
+        let root = std::env::temp_dir().join(format!(
+            "sayit-pack-clear-partial-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let pack = Pack::Speech(SpeechModel::SenseVoice);
+        let manifest = pack.manifest().clone();
+        assert!(manifest.data.files.len() >= 2, "SenseVoice 应为多文件模型");
+
+        // 1. 拉清单阶段取消场景：.part-<slug>-<ver> 暂存目录应被清除
+        let stage = root
+            .join("model-packs")
+            .join(format!(".part-{}-9.9.9", pack.source().0));
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("partial.bin.part"), b"1234").unwrap();
+
+        // 2. 正式版多文件半下载场景：小文件已完成、主权重仅 .part，取消后应全部清除使 partial_bytes 归零
+        let formal_dir = root.join("models").join(&manifest.id);
+        fs::create_dir_all(&formal_dir).unwrap();
+        let small = &manifest.data.files[0];
+        let main_file = &manifest.data.files[1];
+        let small_path = formal_dir.join(safe_model_file_path(&small.path).unwrap());
+        if let Some(parent) = small_path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&small_path, vec![0u8; small.size_bytes as usize]).unwrap();
+        let main_part = partial_path(&formal_dir.join(safe_model_file_path(&main_file.path).unwrap()));
+        if let Some(parent) = main_part.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&main_part, b"partial-weight").unwrap();
+
+        let prefs = Preferences::default();
+        assert!(pack.partial_bytes_in(&manifest, Some(&root)) > 0);
+        pack.clear_partial_in(&prefs, Some(&root));
+        assert!(!stage.exists(), "暂存更新目录应被清理");
+        assert!(!small_path.exists(), "半下载正式版已落盘小文件应一并清理");
+        assert!(!main_part.exists(), "半下载 .part 文件应被清理");
+        assert_eq!(pack.partial_bytes_in(&manifest, Some(&root)), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_partial_preserves_installed_old_version_and_partless_incomplete_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "sayit-pack-cancel-preserve-old-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let pack = Pack::Speech(SpeechModel::SenseVoice);
+        let new_manifest = pack.manifest().clone();
+        assert!(new_manifest.data.files.len() >= 2, "SenseVoice 应为多文件模型");
+
+        let formal_dir = root.join("models").join(&new_manifest.id);
+        fs::create_dir_all(&formal_dir).unwrap();
+        let mut old_files = Vec::new();
+        let mut manifest_files = Vec::new();
+        for (idx, entry) in new_manifest.data.files.iter().enumerate() {
+            let rel = safe_model_file_path(&entry.path).unwrap();
+            let full = formal_dir.join(&rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            // 旧版本文件大小刻意与新清单不同
+            let payload = format!("old-v1-weight-payload-{idx}-{}", entry.path).into_bytes();
+            assert_ne!(payload.len() as u64, entry.size_bytes);
+            fs::write(&full, &payload).unwrap();
+            let hash = {
+                let mut h = Sha256::new();
+                h.update(&payload);
+                h.finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            };
+            manifest_files.push(serde_json::json!({
+                "path": entry.path,
+                "sizeBytes": payload.len() as u64,
+                "sha256": hash,
+                "download": { "url": "" }
+            }));
+            old_files.push((full, payload));
+        }
+
+        // 写入正式版旧版清单 plugins/<id>/manifest.json
+        let formal_plugin_dir = root.join("plugins").join(&new_manifest.id);
+        fs::create_dir_all(&formal_plugin_dir).unwrap();
+        fs::write(
+            formal_plugin_dir.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": new_manifest.id,
+                "name": new_manifest.name,
+                "version": "1.0.0",
+                "runtime": { "kind": "model-pack" },
+                "models": [],
+                "modelPack": {
+                    "engine": new_manifest.data.engine,
+                    "params": new_manifest.data.params,
+                    "files": manifest_files
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 模拟更新到新版中途取消（暂存目录在 model-packs/.part-<slug>-<ver>）
+        let stage = root
+            .join("model-packs")
+            .join(format!(".part-{}-9.9.9", pack.source().0));
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("model.int8.onnx.part"), b"partial-new-version").unwrap();
+
+        let prefs = Preferences::default();
+        pack.clear_partial_in(&prefs, Some(&root));
+        assert!(!stage.exists(), "新版暂存目录应被清理");
+        for (path, expected) in &old_files {
+            assert!(path.is_file(), "旧版正式文件不得被删除：{}", path.display());
+            assert_eq!(&fs::read(path).unwrap(), expected);
+        }
+
+        // 即使已有 OTA v2 安装在 model-packs/（覆盖 manifest_for_in），再次更新到 v3 中途取消也绝不能删除 models/<id> 中的完整 v1
+        let ota_dir = root
+            .join("model-packs")
+            .join(format!("{}-2.0.0", pack.source().0));
+        fs::create_dir_all(&ota_dir).unwrap();
+        let ota_payload = b"ota-v2-weight";
+        let ota_hash = {
+            let mut h = Sha256::new();
+            h.update(ota_payload);
+            h.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let ota_file = &new_manifest.data.files[0];
+        let ota_file_path = ota_dir.join(safe_model_file_path(&ota_file.path).unwrap());
+        if let Some(parent) = ota_file_path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&ota_file_path, ota_payload).unwrap();
+        fs::write(
+            pack.beta_manifest_path_in(&root),
+            serde_json::to_vec(&serde_json::json!({
+                "id": new_manifest.id,
+                "name": new_manifest.name,
+                "version": "2.0.0",
+                "models": [],
+                "modelPack": {
+                    "engine": new_manifest.data.engine,
+                    "params": new_manifest.data.params,
+                    "files": [{
+                        "path": ota_file.path,
+                        "sizeBytes": ota_payload.len() as u64,
+                        "sha256": ota_hash,
+                        "download": { "url": "" }
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pack.manifest_for_in(&prefs, Some(&root)).version, "2.0.0");
+        let stray_part = partial_path(&old_files[0].0);
+        fs::write(&stray_part, b"stray-part").unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("model.int8.onnx.part"), b"partial-v3").unwrap();
+        pack.clear_partial_in(&prefs, Some(&root));
+        assert!(!stage.exists());
+        assert!(!stray_part.exists(), "残留 .part 应被清理");
+        for (path, expected) in &old_files {
+            assert!(path.is_file(), "OTA v2 覆盖清单下取消 v3 也绝不得删除旧版正式文件：{}", path.display());
+            assert_eq!(&fs::read(path).unwrap(), expected);
+        }
+
+        // 即使移除旧版 plugins/<id>/manifest.json（只剩 models/<id> 中的旧版文件，无 .part），取消也绝不能删正式文件
+        fs::remove_dir_all(&formal_plugin_dir).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("model.int8.onnx.part"), b"partial-new-version-2").unwrap();
+        pack.clear_partial_in(&prefs, Some(&root));
+        assert!(!stage.exists());
+        for (path, expected) in &old_files {
+            assert!(path.is_file(), "无旧版清单且无 .part 时也不得删除正式文件：{}", path.display());
+            assert_eq!(&fs::read(path).unwrap(), expected);
+        }
+
+        // 没有 .part 但缺文件（如仅保留新清单中的单个小文件）：不删正式文件，且 partial_bytes 为 0 不卡在继续下载
+        let _ = fs::remove_dir_all(&formal_dir);
+        fs::create_dir_all(&formal_dir).unwrap();
+        let small = &new_manifest.data.files[0];
+        let small_path = formal_dir.join(safe_model_file_path(&small.path).unwrap());
+        if let Some(parent) = small_path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&small_path, vec![0u8; small.size_bytes as usize]).unwrap();
+        assert_eq!(
+            pack.partial_bytes_in(&new_manifest, Some(&root)),
+            0,
+            "无 .part 但缺文件时不得上报半下载进度导致界面卡在继续下载"
+        );
+        pack.clear_partial_in(&prefs, Some(&root));
+        assert!(small_path.is_file(), "无 .part 时不删除正式文件");
 
         let _ = fs::remove_dir_all(&root);
     }

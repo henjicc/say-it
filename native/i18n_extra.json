@@ -6075,6 +6075,18 @@
     "外部模型目錄中的該模型未完整安裝，請檢查或重新下載",
     "This model in the external model directory is incomplete. Please inspect or re-download it."
   ],
+  "重新下载": [
+    "重新下載",
+    "Re-download"
+  ],
+  "发布者签名尚未受信任，暂无法启用；请重新导入 .sayit 包并在安装提示中确认信任发布者密钥": [
+    "發佈者簽章尚未受信任，暫無法啟用；請重新匯入 .sayit 套件並在安裝提示中確認信任發佈者金鑰",
+    "Publisher signature is not yet trusted and cannot be enabled; re-import the .sayit package and trust the publisher key in the install prompt."
+  ],
+  "该插件的发布者签名尚未受信任，无法启用；请重新导入 .sayit 包并在安装确认中信任该发布者密钥": [
+    "該外掛的發佈者簽章尚未受信任，無法啟用；請重新匯入 .sayit 套件並在安裝確認中信任該發佈者金鑰",
+    "This plugin's publisher signature is not yet trusted and cannot be enabled; re-import the .sayit package and trust the publisher key during installation."
+  ],
   "1.7B 的轻量版，内存小也能跑，支持热词和上下文，仅提供分段时间，可按句对齐。": [
     "1.7B 的輕量版，記憶體小也能跑，支援熱詞和上下文，僅提供分段時間，可按句對齊。",
     "Lightweight 1.7B variant that runs well with less memory. Supports hotwords and context; provides segment timestamps for sentence alignment."

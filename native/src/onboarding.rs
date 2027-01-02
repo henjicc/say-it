@@ -1470,24 +1470,30 @@ impl Guide {
             )))
     }
 
-    fn required(self) -> Vec<Pack> {
-        match self.mode.get() {
+    fn required_for(
+        mode: GuideMode,
+        hybrid_online_asr: bool,
+        full: bool,
+        asr_tier_17b: bool,
+        polish: Polish,
+    ) -> Vec<Pack> {
+        match mode {
             GuideMode::Cloud => Vec::new(),
             GuideMode::Hybrid => {
-                if self.hybrid_online_asr.get() {
-                    vec![Pack::Text(self.polish.get())]
+                if hybrid_online_asr {
+                    vec![Pack::Text(polish)]
                 } else {
                     vec![Pack::Speech(SpeechModel::FunAsr), Pack::Punctuation]
                 }
             }
             GuideMode::Local => {
-                if self.full.get() {
-                    let speech = if self.asr_tier_17b.get() {
+                if full {
+                    let speech = if asr_tier_17b {
                         SpeechModel::Qwen17
                     } else {
                         SpeechModel::Qwen06
                     };
-                    vec![Pack::Speech(speech), Pack::Text(self.polish.get())]
+                    vec![Pack::Speech(speech), Pack::Text(polish)]
                 } else {
                     vec![Pack::Speech(SpeechModel::FunAsr), Pack::Punctuation]
                 }
@@ -1495,16 +1501,29 @@ impl Guide {
         }
     }
 
+    fn required(self) -> Vec<Pack> {
+        Self::required_for(
+            self.mode.get(),
+            self.hybrid_online_asr.get(),
+            self.full.get(),
+            self.asr_tier_17b.get(),
+            self.polish.get(),
+        )
+    }
+
+    fn required_untracked(self) -> Vec<Pack> {
+        Self::required_for(
+            self.mode.get_untracked(),
+            self.hybrid_online_asr.get_untracked(),
+            self.full.get_untracked(),
+            self.asr_tier_17b.get_untracked(),
+            self.polish.get_untracked(),
+        )
+    }
+
     fn ready(self) -> bool {
         let req = self.required();
-        if req.is_empty() {
-            return true;
-        }
-        let models = self.s.available();
-        req.into_iter().all(|pack| match pack {
-            Pack::Text(model) => models.local(model) != Model::Missing,
-            _ => pack.status(models) == Model::Current,
-        })
+        required_packs_ready(&req, self.s.installed.get())
     }
 
     fn pack_download_section(
@@ -3737,7 +3756,10 @@ impl Guide {
             next = s.prefs.get_untracked();
         }
         let prev_exec = next.execution;
-        next.switch_execution(ExecutionMode::Custom, untracked(|| s.available()));
+        let req = self.required_untracked();
+        ensure_packs_enabled(&mut next, &req);
+        let models = s.installed.get_untracked().enabled(&next);
+        next.switch_execution(ExecutionMode::Custom, models);
         if online_asr {
             if !spec.asr_model.is_empty() {
                 next.selection
@@ -4102,8 +4124,8 @@ impl Guide {
                     s.message.set("请先结束当前任务".into());
                     return;
                 }
-                let p = s.prefs.get_untracked();
-                self.polish.set(p.selection.local_polish);
+                // 引导固定按 4B 润色档位校核显存与展示体积，重跑时保持默认 4B。
+                self.polish.set(Polish::Balanced);
             }
             3 => {
                 if s.mode_locked() {
@@ -4113,8 +4135,11 @@ impl Guide {
                 match self.mode.get_untracked() {
                     GuideMode::Local => {
                         let prev_exec = s.prefs.with_untracked(|p| p.execution);
-                        let models = untracked(|| s.available());
+                        let req = self.required_untracked();
+                        let installed = s.installed.get_untracked();
                         s.prefs.update(|p| {
+                            ensure_packs_enabled(p, &req);
+                            let models = installed.enabled(p);
                             p.switch_execution(ExecutionMode::Local, models);
                             let chosen_speech = if self.full.get_untracked() {
                                 if self.asr_tier_17b.get_untracked() {
@@ -4979,4 +5004,68 @@ pub fn show(s: Studio) -> AnyElement {
             .into_element()
     })
     .into_element()
+}
+
+/// 与下载区共用同一就绪判定：只看磁盘模型包是否为 Current，避免已停用或缺引擎时引导死锁。
+fn required_packs_ready(req: &[Pack], installed: engine::Models) -> bool {
+    req.iter().all(|pack| pack.status(installed) == Model::Current)
+}
+
+/// 引导选定本地方案时，自动恢复被用户先前停用（Off）的必需本地模型包。
+fn ensure_packs_enabled(p: &mut crate::application::Preferences, req: &[Pack]) {
+    for &pack in req {
+        if pack.mode(p) == crate::application::LocalModelMode::Off {
+            p.local_model_modes.remove(&pack.manifest().id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::{LocalModelMode, Preferences};
+
+    #[test]
+    fn required_packs_ready_uses_disk_status_and_reenables_off_packs() {
+        let mut installed = engine::Models {
+            speech: [false; SpeechModel::ALL.len()],
+            punctuation: false,
+            polish: [Model::Missing; 3],
+            text_engine: false,
+        };
+        installed.polish[Polish::Balanced as usize] = Model::Current;
+        let req = Guide::required_for(GuideMode::Hybrid, true, false, false, Polish::Balanced);
+
+        // 即使 text_engine 缺失或模型处于 Off，磁盘已就绪时引导不应死锁。
+        assert!(required_packs_ready(&req, installed));
+
+        let mut prefs = Preferences::default();
+        prefs.local_model_modes.insert(
+            Pack::Text(Polish::Balanced).manifest().id.clone(),
+            LocalModelMode::Off,
+        );
+        assert_eq!(
+            installed.enabled(&prefs).polish[Polish::Balanced as usize],
+            Model::Missing
+        );
+
+        ensure_packs_enabled(&mut prefs, &req);
+        assert_eq!(
+            Pack::Text(Polish::Balanced).mode(&prefs),
+            LocalModelMode::OnDemand
+        );
+        assert_eq!(
+            installed.enabled(&prefs).polish[Polish::Balanced as usize],
+            Model::Current
+        );
+    }
+
+    #[test]
+    fn guide_required_for_always_uses_balanced_4b_when_rerunning() {
+        let req = Guide::required_for(GuideMode::Local, false, true, false, Polish::Balanced);
+        assert_eq!(
+            req,
+            vec![Pack::Speech(SpeechModel::Qwen06), Pack::Text(Polish::Balanced)]
+        );
+    }
 }

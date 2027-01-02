@@ -972,8 +972,11 @@ impl Manager {
         }
         let next = self.pending_inspect.with(|q| q.pop_front());
         if let Some(path) = next {
-            if s.page.get_untracked() != Page::Models || s.tab.get_untracked() != TAB {
-                let _ = s.try_go(Page::Models);
+            if s.page.get_untracked() != Page::Models {
+                if s.try_go(Page::Models) {
+                    s.tab.set(TAB);
+                }
+            } else if s.tab.get_untracked() != TAB {
                 s.tab.set(TAB);
             }
             self.dispatch(Packages::Inspect(path));
@@ -1010,8 +1013,9 @@ impl Manager {
             if modal_closed {
                 self.preview_path.replace(None);
             }
+            let app_idle = s.busy.get().is_none();
             let idle = !self.busy.get();
-            if modal_closed && idle {
+            if modal_closed && app_idle && idle {
                 self.pump_inspect(s);
             }
         });
@@ -1756,7 +1760,12 @@ fn item(s: Studio, plugin: Connector, installed: bool, update: Option<Connector>
             ))
         })
         .when(installed && plugin.trust != "trusted", |v| {
-            v.child(line(trust(&plugin.trust), 12., t.err))
+            let msg = if plugin.trust == "signed-untrusted" {
+                "发布者签名尚未受信任，暂无法启用；请重新导入 .sayit 包并在安装提示中确认信任发布者密钥"
+            } else {
+                trust(&plugin.trust)
+            };
+            v.child(line(msg, 12., t.err))
         });
     let install = move |candidate: Connector, label: &'static str| {
         action(label, move || {
@@ -3442,5 +3451,50 @@ mod tests {
         assert!(is_silent_refresh_exempt_action("clearSession"));
         assert!(is_silent_refresh_exempt_action("clear-session"));
         assert!(!is_silent_refresh_exempt_action("syncModels"));
+    }
+
+    #[test]
+    fn pump_inspect_does_not_mutate_tab_when_try_go_fails_and_drains_after_app_idle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static VERIFIED: AtomicBool = AtomicBool::new(false);
+        VERIFIED.store(false, Ordering::Release);
+
+        #[component]
+        fn PumpInspectProbe() -> impl IntoElement {
+            let s = Studio::new(false);
+            // 切到字幕页并模拟阻止切页的状态（needs_setup = true），确保 try_go(Page::Models) 返回 false
+            s.page.set(Page::Captions);
+            s.tab.set(2);
+            s.prefs.update(|p| p.needs_setup = true);
+
+            let dir = std::env::temp_dir().join(format!(
+                "sayit-pump-inspect-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("Demo.sayit");
+            std::fs::write(&file, b"demo").unwrap();
+
+            // 忙态期间入队仅暂存不派发
+            s.busy.set(Some((Page::Dictation, crate::state::Activity::Mic)));
+            s.plugins.enqueue_inspect(s, vec![file.clone()]);
+            assert_eq!(s.plugins.pending_inspect.with(|q| q.len()), 1);
+
+            // 忙态解除后触发 pump_inspect，队列清空，且 try_go(Page::Models) 失败时不污染当前页 tab
+            s.busy.set(None);
+            s.plugins.pump_inspect(s);
+            assert_eq!(s.plugins.pending_inspect.with(|q| q.len()), 0);
+            assert_eq!(s.page.get_untracked(), Page::Captions);
+            assert_eq!(s.tab.get_untracked(), 2);
+
+            let _ = std::fs::remove_dir_all(&dir);
+            VERIFIED.store(true, Ordering::Release);
+            view()
+        }
+
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size(px(640.), px(480.)));
+        core.mount_root(&nsh_core::element::Root::new::<PumpInspectProbe>(|| ()));
+        core.commit().expect("pump_inspect 测试挂载");
+        assert!(VERIFIED.load(Ordering::Acquire));
     }
 }
