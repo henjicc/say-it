@@ -6330,5 +6330,9 @@
   "扫码或点击打开 QQ 加群链接": [
     "掃碼或點擊開啟 QQ 加群連結",
     "Scan QR code or click to open QQ group invite"
+  ],
+  "需云端模型": [
+    "需雲端模型",
+    "Cloud model required"
   ]
 }

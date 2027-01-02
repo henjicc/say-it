@@ -1885,7 +1885,9 @@ impl Timeline {
                                                             r.optimize_diff
                                                                 .as_ref()
                                                                 .filter(|d| !d.translated)
-                                                                .and_then(|d| d.orig_texts.get(i))
+                                                                .and_then(|d| {
+                                                                    d.original_for(start, c_end)
+                                                                })
                                                                 .filter(|orig| {
                                                                     let cur_plain = c
                                                                         .text
@@ -1895,7 +1897,6 @@ impl Timeline {
                                                                     orig.as_str() != cur_plain
                                                                         && orig.as_str() != c.text.as_str()
                                                                 })
-                                                                .cloned()
                                                         })
                                                     } else {
                                                         None
@@ -1912,7 +1913,7 @@ impl Timeline {
                                                                 .min_w(px(0.))
                                                                 .gap(px(2.))
                                                                 .child(if let Some((top_line, bottom_line)) = bilingual_parts {
-                                                                    // 双语字幕在列表内提供独立的两行行内编辑框，原文与译文均可直接单击修改并无损保留 \u{2028} 分隔符。
+                                                                    // 双语字幕在列表内提供独立的两行行内编辑框，输入时实时同步到 inline_draft，直接点拆分/合并也不会丢失刚输入的文字。
                                                                     let top_draft = signal(None::<String>);
                                                                     let bot_draft = signal(None::<String>);
                                                                     let top_ref = element_ref();
@@ -1921,6 +1922,10 @@ impl Timeline {
                                                                     let bot_init = bottom_line.clone();
                                                                     let top_init_commit = top_line.clone();
                                                                     let bot_init_commit = bottom_line.clone();
+                                                                    let bot_for_top_change = bottom_line.clone();
+                                                                    let top_for_bot_change = top_line.clone();
+                                                                    let top_for_esc = top_line.clone();
+                                                                    let bot_for_esc = bottom_line.clone();
                                                                     let commit_bilingual = std::rc::Rc::new(move || {
                                                                         if actions_hovered.get_untracked() {
                                                                             return;
@@ -1932,13 +1937,7 @@ impl Timeline {
                                                                         }
                                                                         let next_top = td.unwrap_or_else(|| top_init_commit.clone());
                                                                         let next_bot = bd.unwrap_or_else(|| bot_init_commit.clone());
-                                                                        let joined = match (next_top.trim().is_empty(), next_bot.trim().is_empty()) {
-                                                                            (false, false) => format!("{}\n{}", next_top.trim(), next_bot.trim()),
-                                                                            (false, true) => next_top.trim().to_owned(),
-                                                                            (true, false) => next_bot.trim().to_owned(),
-                                                                            (true, true) => String::new(),
-                                                                        };
-                                                                        inline_draft.set(Some(joined));
+                                                                        inline_draft.set(Some(compose_bilingual_draft(&next_top, &next_bot)));
                                                                         quick_commit(Change::Save);
                                                                         top_draft.set(None);
                                                                         bot_draft.set(None);
@@ -1959,16 +1958,33 @@ impl Timeline {
                                                                                         .get()
                                                                                         .unwrap_or_else(|| top_init.clone())
                                                                                 },
-                                                                                move |v| top_draft.set(Some(v.into())),
+                                                                                move |v| {
+                                                                                    let val: String = v.into();
+                                                                                    let cur_bot = bot_draft
+                                                                                        .get_untracked()
+                                                                                        .unwrap_or_else(|| bot_for_top_change.clone());
+                                                                                    inline_draft.set(Some(compose_bilingual_draft(&val, &cur_bot)));
+                                                                                    top_draft.set(Some(val));
+                                                                                },
                                                                             )
                                                                             .element_ref(&top_ref)
                                                                             .text_size(px(13.5))
                                                                             .w_full()
+                                                                            .on_selection_change(
+                                                                                move |e: &nsh_core::element::Selection| {
+                                                                                    inline_caret.replace(e.start);
+                                                                                },
+                                                                            )
                                                                             .on_submit(move |_: &str| top_ref.blur())
                                                                             .on_blur(move || commit_top())
                                                                             .on_key_down(move |e: &KeyEvent| {
                                                                                 if e.key.as_ref() == "Escape" {
                                                                                     top_draft.set(None);
+                                                                                    if let Some(bd) = bot_draft.get_untracked() {
+                                                                                        inline_draft.set(Some(compose_bilingual_draft(&top_for_esc, &bd)));
+                                                                                    } else {
+                                                                                        inline_draft.set(None);
+                                                                                    }
                                                                                     top_ref.blur();
                                                                                 }
                                                                             }),
@@ -1983,7 +1999,14 @@ impl Timeline {
                                                                                         .get()
                                                                                         .unwrap_or_else(|| bot_init.clone())
                                                                                 },
-                                                                                move |v| bot_draft.set(Some(v.into())),
+                                                                                move |v| {
+                                                                                    let val: String = v.into();
+                                                                                    let cur_top = top_draft
+                                                                                        .get_untracked()
+                                                                                        .unwrap_or_else(|| top_for_bot_change.clone());
+                                                                                    inline_draft.set(Some(compose_bilingual_draft(&cur_top, &val)));
+                                                                                    bot_draft.set(Some(val));
+                                                                                },
                                                                             )
                                                                             .element_ref(&bot_ref)
                                                                             .text_size(px(12.))
@@ -1994,6 +2017,11 @@ impl Timeline {
                                                                             .on_key_down(move |e: &KeyEvent| {
                                                                                 if e.key.as_ref() == "Escape" {
                                                                                     bot_draft.set(None);
+                                                                                    if let Some(td) = top_draft.get_untracked() {
+                                                                                        inline_draft.set(Some(compose_bilingual_draft(&td, &bot_for_esc)));
+                                                                                    } else {
+                                                                                        inline_draft.set(None);
+                                                                                    }
                                                                                     bot_ref.blur();
                                                                                 }
                                                                             }),
@@ -2226,6 +2254,15 @@ impl Timeline {
                         })
                     })),
             )
+    }
+}
+
+fn compose_bilingual_draft(top: &str, bot: &str) -> String {
+    match (top.trim().is_empty(), bot.trim().is_empty()) {
+        (false, false) => format!("{}\n{}", top.trim(), bot.trim()),
+        (false, true) => top.trim().to_owned(),
+        (true, false) => bot.trim().to_owned(),
+        (true, true) => String::new(),
     }
 }
 
@@ -2714,7 +2751,10 @@ pub fn workbench(s: Studio, doc: Document, tab: usize, inline: bool) -> View {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_waveform_gain, drag, parse_clock, precise_clock, replace_cue_layer};
+    use super::{
+        auto_waveform_gain, compose_bilingual_draft, drag, parse_clock, precise_clock,
+        replace_cue_layer,
+    };
     #[test]
     fn time_input_accepts_fractional_seconds_and_hours() {
         assert_eq!(parse_clock(&precise_clock(3723456)), Some(3723456));
@@ -2751,5 +2791,15 @@ mod tests {
             "Hello world\n世界你好"
         );
         assert_eq!(replace_cue_layer("Single line", 0, "Updated"), "Updated");
+    }
+    #[test]
+    fn compose_bilingual_draft_preserves_inline_edits_for_immediate_split_or_join() {
+        assert_eq!(
+            compose_bilingual_draft("修改后的主行", "修改后的次行"),
+            "修改后的主行\n修改后的次行"
+        );
+        assert_eq!(compose_bilingual_draft("仅主行", "  "), "仅主行");
+        assert_eq!(compose_bilingual_draft(" ", "仅次行"), "仅次行");
+        assert_eq!(compose_bilingual_draft("", "  "), "");
     }
 }

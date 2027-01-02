@@ -97,6 +97,40 @@ impl SubtitleOptimizePlan {
     pub fn needs_llm(&self) -> bool {
         self.needs_text_proofread_llm() || self.translate
     }
+
+    /// 本地整理模型仅支持断句校对、波形贴合与节奏规范，云端独占项在本地模式下不生效。
+    pub fn for_model(&self, is_cloud: bool) -> Self {
+        let mut out = self.clone();
+        if !is_cloud {
+            out.vision_check = false;
+            out.translate = false;
+            out.fillers = false;
+            out.punctuation = false;
+        }
+        out
+    }
+
+    pub fn selected_count_for(&self, is_cloud: bool) -> usize {
+        self.for_model(is_cloud).selected_count()
+    }
+
+    pub fn all_selected_for(&self, is_cloud: bool) -> bool {
+        if is_cloud {
+            self.all_selected()
+        } else {
+            self.proofread && self.timeline && self.pacing
+        }
+    }
+
+    pub fn set_all_for(&mut self, checked: bool, is_cloud: bool) {
+        if is_cloud {
+            self.set_all(checked);
+        } else {
+            self.proofread = checked;
+            self.timeline = checked;
+            self.pacing = checked;
+        }
+    }
 }
 
 pub struct SubtitleOptimizeInput {
@@ -107,6 +141,7 @@ pub struct SubtitleOptimizeInput {
     pub edited_text: String,
     pub user_edited: bool,
     pub use_raw_timing: bool,
+    pub bilingual_layout: Option<BilingualLayout>,
     pub peaks: Vec<f32>,
     pub duration_ms: u64,
     pub offset_ms: i64,
@@ -116,11 +151,13 @@ pub struct SubtitleOptimizeInput {
 
 pub struct SubtitleOptimizeOutcome {
     pub cues: Vec<Cue>,
+    pub words: Option<Vec<Vec<Cue>>>,
     pub timeline_refined: usize,
     pub pacing_adjusted: usize,
     pub translated: bool,
     pub used_model_alignment: bool,
     pub vision_used: bool,
+    pub warning: Option<String>,
 }
 
 /// 将高精度波形包络与当前字幕边界渲染为高细节 PNG（data URL），保留动态起伏与音节谷底，供多模态模型辅助判断语音停顿与语段切分。
@@ -221,22 +258,70 @@ pub(crate) fn render_waveform_overview_png(
     Some(format!("data:image/png;base64,{b64}"))
 }
 
+/// 仅在服务端明确以参数/媒体类 4xx 拒绝图像输入时才允许退回纯文本重发，避免鉴权、限流、超时或 5xx 错误导致重复计费。
+fn is_vision_input_rejection(err: &str) -> bool {
+    let Some(pos) = err.find("HTTP ") else {
+        return false;
+    };
+    let rest = &err[pos + 5..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let Ok(code) = digits.parse::<u16>() else {
+        return false;
+    };
+    matches!(code, 400 | 413 | 415 | 422)
+}
+
+fn should_attach_waveform_vision(
+    plan: &SubtitleOptimizePlan,
+    chunk_count: usize,
+    is_cloud_http: bool,
+) -> bool {
+    plan.timeline && plan.vision_check && chunk_count == 1 && is_cloud_http
+}
+
+pub(crate) fn extract_original_from_cue_text(
+    text: &str,
+    prev_layout: Option<BilingualLayout>,
+) -> String {
+    let Some((first, second)) = text.split_once('\u{2028}') else {
+        return text.to_owned();
+    };
+    match prev_layout {
+        Some(BilingualLayout::TranslationTop) => second.to_owned(),
+        _ => first.to_owned(),
+    }
+}
+
+fn handle_translation_stage_failure(
+    has_prior_changes: bool,
+    detail: &str,
+) -> Result<String, String> {
+    if has_prior_changes {
+        Ok(format!(
+            "字幕翻译未完成（{detail}），已保留校对与时间轴优化结果，可单独勾选「字幕翻译」重试"
+        ))
+    } else {
+        Err(detail.to_owned())
+    }
+}
+
 async fn run_llm_call(
     p: &Preferences,
     credentials: Option<PathBuf>,
     system: &str,
+    fallback_system: Option<&str>,
     user: &str,
     images: &[String],
     thinking: services::Thinking,
     cancel: &Arc<crate::cancellation::CancellationFlag>,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     if p.uses_service(Task::Optimize) {
         if p.is_acp_route(Task::Optimize) {
             return Err("字幕优化不支持 Agent（ACP），请在设置中改选云端或本地大模型".into());
         }
         let service = p.service(Task::Optimize).ok_or("请先选择 AI 优化模型")?;
         if service.endpoint.starts_with("plugin:") {
-            return services::run_plugin_llm_text(
+            let out = services::run_plugin_llm_text(
                 p,
                 service,
                 credentials,
@@ -246,7 +331,8 @@ async fn run_llm_call(
                 false,
                 cancel,
             )
-            .await;
+            .await?;
+            return Ok((out, false));
         }
         async fn call_cloud_once(
             service: &crate::application::Service,
@@ -290,25 +376,29 @@ async fn run_llm_call(
             )
             .await
             {
-                Ok(out) => return Ok(out),
-                Err(_) if !cancel.load(Ordering::Acquire) => {
-                    // 所选云端模型不支持图像输入时自动平滑回退到纯文本 + 20ms 时间戳模式。
-                    return call_cloud_once(
+                Ok(out) => return Ok((out, true)),
+                Err(err) if !cancel.load(Ordering::Acquire) && is_vision_input_rejection(&err) => {
+                    // 仅当服务端明确拒绝图像载荷时，退回不含波形图声明的纯文本系统提示词重发一次。
+                    let text_system = fallback_system.unwrap_or(system);
+                    let out = call_cloud_once(
                         service,
                         credentials,
-                        system,
+                        text_system,
                         user,
                         &[],
                         thinking,
                         ws,
                         cancel,
                     )
-                    .await;
+                    .await?;
+                    return Ok((out, false));
                 }
                 Err(e) => return Err(e),
             }
         }
-        call_cloud_once(service, credentials, system, user, &[], thinking, ws, cancel).await
+        let out = call_cloud_once(service, credentials, system, user, &[], thinking, ws, cancel)
+            .await?;
+        Ok((out, false))
     } else {
         let (model, kind) = llm_model_for_task(p, Some(Task::Optimize))?;
         if kind != Model::Current {
@@ -320,7 +410,8 @@ async fn run_llm_call(
             user.to_owned(),
             "<|im_end|>\n<|im_start|>assistant\n".to_owned(),
         );
-        client.generate(user, &head, &body, &tail).await
+        let out = client.generate(user, &head, &body, &tail).await?;
+        Ok((out, false))
     }
 }
 
@@ -339,22 +430,14 @@ pub(crate) fn budget_from_limits(
     max_output_tokens: Option<u64>,
 ) -> OptimizeBatchBudget {
     let ctx = context_window.unwrap_or(128_000).max(16_000);
-    // 若 SDK 仅登记了上下文窗口而未显式标出 maxOutputTokens，按上下文 1/4 与 64K 取较小值作稳健估计。
-    let max_out = max_output_tokens
-        .unwrap_or_else(|| {
-            if context_window.is_some() {
-                (ctx / 4).min(65_536)
-            } else {
-                16_384
-            }
-        })
-        .max(4_096);
+    // 目录未登记输出上限时按保守 8K 输出计算，防止超出实际仅支持 8K 输出模型的生成上限导致截断。
+    let max_out = max_output_tokens.unwrap_or(8_192).max(4_096);
     // 字幕校对与翻译属于 1:1 文本重排，且高思考模式下推理过程也占用输出额度：
     // 上下文按 1/4、最大输出按 1/2 取较小值作为单批安全 Token 预算。
-    let safe_tokens = (ctx / 4).min(max_out / 2).max(4_000);
-    let single_limit_chars = ((safe_tokens as f64 * 1.25) as usize).clamp(4_000, 300_000);
-    let target_chars = ((single_limit_chars as f64 * 0.85) as usize).clamp(3_200, 260_000);
-    let translate_batch = ((safe_tokens / 40) as usize).clamp(120, 4_000);
+    let safe_tokens = (ctx / 4).min(max_out / 2).max(2_048);
+    let single_limit_chars = ((safe_tokens as f64 * 1.25) as usize).clamp(2_500, 300_000);
+    let target_chars = ((single_limit_chars as f64 * 0.85) as usize).clamp(2_000, 260_000);
+    let translate_batch = ((safe_tokens / 40) as usize).clamp(60, 4_000);
     OptimizeBatchBudget {
         single_limit_chars,
         target_chars,
@@ -397,20 +480,21 @@ pub(crate) fn run_subtitle_optimize_pipeline(
     if input.track.is_empty() {
         return Err("当前没有可优化的字幕".into());
     }
-
-    let has_word_timing = input.words.iter().any(|w| !w.is_empty())
-        || input.raw_file_finals.iter().any(|(_, w)| !w.is_empty());
+    let is_cloud = prefs.uses_service(Task::Optimize);
+    if !is_cloud && (plan.translate || plan.fillers || plan.punctuation) {
+        return Err(
+            "本地整理模型不支持字幕翻译、去除语气词或独立标点排版，请改选云端大模型".into(),
+        );
+    }
 
     let budget = resolve_optimize_budget(prefs);
     let mut cues = input.track.clone();
     let mut used_model_alignment = false;
     let mut vision_used = false;
+    let mut stage1_source_words: Vec<Vec<Cue>> = Vec::new();
 
-    // 阶段 1：文本断句 / 错字校对 / 去语气词 / 排版标点（基于逐字时间戳 + 高精度波形停顿标注）
+    // 阶段 1：文本断句 / 错字校对 / 去语气词 / 排版标点（有逐字时间时注入波形停顿标记，缺失时按句级时间平滑对齐）
     if plan.needs_text_proofread_llm() {
-        if !has_word_timing {
-            return Err("当前转写结果缺少逐字时间戳，无法执行断句与校对（仍可单独勾选「时间轴精修」「节奏规范」或「字幕翻译」）".into());
-        }
         on_status("正在结合逐字时间戳校对与断句…");
         let (timing_track, timing_words, timing_text) = if input.use_raw_timing
             && !input.raw_file_finals.is_empty()
@@ -432,13 +516,31 @@ pub(crate) fn run_subtitle_optimize_pipeline(
                 .join("\n");
             (rt, rw, txt)
         } else {
-            (
-                input.track.clone(),
-                input.words.clone(),
-                input.edited_text.clone(),
-            )
+            let has_bilingual = input.track.iter().any(|c| c.text.contains('\u{2028}'));
+            if has_bilingual {
+                let stripped_track: Vec<Cue> = input
+                    .track
+                    .iter()
+                    .map(|c| Cue {
+                        text: extract_original_from_cue_text(&c.text, input.bilingual_layout),
+                        ..c.clone()
+                    })
+                    .collect();
+                let stripped_text = stripped_track
+                    .iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (stripped_track, input.words.clone(), stripped_text)
+            } else {
+                (
+                    input.track.clone(),
+                    input.words.clone(),
+                    input.edited_text.clone(),
+                )
+            }
         };
-        let annotated = crate::application::subtitle_lines::annotated(
+        let annotated = crate::application::subtitle_lines::annotated_optional(
             &timing_track,
             &timing_words,
             &timing_text,
@@ -454,25 +556,40 @@ pub(crate) fn run_subtitle_optimize_pipeline(
         if chunks.is_empty() {
             return Err("转写内容为空，无法优化字幕".into());
         }
-        let wave_img = if plan.timeline && plan.vision_check && prefs.uses_service(Task::Optimize) {
+        let is_cloud_http = is_cloud
+            && prefs.service(Task::Optimize).is_some_and(|svc| {
+                !svc.endpoint.starts_with("plugin:") && !svc.endpoint.starts_with("acp:")
+            });
+        let wave_img = if should_attach_waveform_vision(plan, chunks.len(), is_cloud_http) {
             render_waveform_overview_png(&input.peaks, &timing_track, input.duration_ms)
         } else {
             None
         };
-        vision_used = wave_img.is_some();
-        let prompt_opts = subtitle::OptimizePromptOptions {
+        let strip = plan.punctuation && !prefs.keep_caption_punctuation;
+        let base_prompt_opts = subtitle::OptimizePromptOptions {
             proofread: plan.proofread,
             timeline_hints: plan.timeline,
             fillers: plan.fillers,
             punctuation: plan.punctuation,
-            vision_attached: vision_used,
+            vision_attached: false,
         };
-        let strip = plan.punctuation && !prefs.keep_caption_punctuation;
-        let system = subtitle::build_system_prompt_with_options(
+        let system_text_only = subtitle::build_system_prompt_with_options(
             input.width.max(12) as usize,
             strip,
-            prompt_opts,
+            base_prompt_opts,
         );
+        let system_active = if wave_img.is_some() {
+            subtitle::build_system_prompt_with_options(
+                input.width.max(12) as usize,
+                strip,
+                subtitle::OptimizePromptOptions {
+                    vision_attached: true,
+                    ..base_prompt_opts
+                },
+            )
+        } else {
+            system_text_only.clone()
+        };
         let terms = prefs
             .hotwords()
             .take(prompt::MAX_HOTWORDS)
@@ -493,21 +610,22 @@ pub(crate) fn run_subtitle_optimize_pipeline(
                 ));
             }
             let user = subtitle::build_user_prompt(&chunk, &terms);
-            let imgs: Vec<String> = if idx == 0 {
-                wave_img.clone().into_iter().collect()
-            } else {
-                Vec::new()
-            };
-            let out = if prefs.uses_service(Task::Optimize) {
-                rt.block_on(run_llm_call(
+            let imgs: Vec<String> = wave_img.clone().into_iter().collect();
+            let out = if is_cloud {
+                let (text_out, used_img) = rt.block_on(run_llm_call(
                     prefs,
                     credentials.clone(),
-                    &system,
+                    &system_active,
+                    wave_img.as_ref().map(|_| system_text_only.as_str()),
                     &user,
                     &imgs,
                     plan.thinking,
                     cancel,
-                ))?
+                ))?;
+                if used_img {
+                    vision_used = true;
+                }
+                text_out
             } else {
                 let terms_vec: Vec<String> = prefs
                     .hotwords()
@@ -541,6 +659,7 @@ pub(crate) fn run_subtitle_optimize_pipeline(
             input.typography.as_ref(),
         )?;
         cues = exact;
+        stage1_source_words = timing_words;
         used_model_alignment = true;
     }
 
@@ -570,22 +689,64 @@ pub(crate) fn run_subtitle_optimize_pipeline(
             crate::application::subtitle_lines::normalize_cue_pacing(&mut cues, input.duration_ms);
     }
 
+    // 在进入双语翻译前同步逐字时间：重断句以及仅做波形精修/节奏规范后均保持与新字幕起止一致。
+    let rebuilt_words = if used_model_alignment {
+        let rebuilt =
+            crate::application::subtitle_lines::rebuild_cue_words(&stage1_source_words, &cues);
+        Some(if rebuilt.iter().any(|v| !v.is_empty()) {
+            rebuilt
+        } else {
+            Vec::new()
+        })
+    } else if (timeline_refined > 0 || pacing_adjusted > 0)
+        && input.words.iter().any(|v| !v.is_empty())
+    {
+        let sync_cues: Vec<Cue> = if cues.iter().any(|c| c.text.contains('\u{2028}')) {
+            cues.iter()
+                .map(|c| Cue {
+                    text: extract_original_from_cue_text(&c.text, input.bilingual_layout),
+                    ..c.clone()
+                })
+                .collect()
+        } else {
+            cues.clone()
+        };
+        let rebuilt =
+            crate::application::subtitle_lines::rebuild_cue_words(&input.words, &sync_cues);
+        Some(if rebuilt.iter().any(|v| !v.is_empty()) {
+            rebuilt
+        } else {
+            Vec::new()
+        })
+    } else {
+        None
+    };
+
     // 阶段 4：上下文批量字幕翻译（支持双语对照与仅译文）
     let mut translated = false;
+    let mut warning = None;
     if plan.translate {
         if cancel.load(Ordering::Acquire) {
             return Err("已取消字幕优化".into());
         }
+        let has_prior_changes =
+            used_model_alignment || timeline_refined > 0 || pacing_adjusted > 0;
         let lang_label = optimize_target_lang_label(&plan.target_lang);
         on_status(&format!("正在翻译字幕为{lang_label}…"));
+        let prev_layout = if used_model_alignment {
+            None
+        } else {
+            input.bilingual_layout
+        };
         let originals: Vec<String> = cues
             .iter()
-            .map(|c| c.text.split('\u{2028}').next().unwrap_or(&c.text).to_owned())
+            .map(|c| extract_original_from_cue_text(&c.text, prev_layout))
             .collect();
         let rt = local_runtime()?;
         let mut all_trans = Vec::with_capacity(originals.len());
         let batch_size = budget.translate_batch;
         let total_batches = originals.len().div_ceil(batch_size);
+        let mut batch_failed: Option<String> = None;
         for (bi, slice) in originals.chunks(batch_size).enumerate() {
             if cancel.load(Ordering::Acquire) {
                 return Err("已取消字幕优化".into());
@@ -598,39 +759,60 @@ pub(crate) fn run_subtitle_optimize_pipeline(
                 ));
             }
             let (sys, usr) = subtitle::build_translation_prompts(lang_label, slice);
-            let out = rt.block_on(run_llm_call(
+            let out = match rt.block_on(run_llm_call(
                 prefs,
                 credentials.clone(),
                 &sys,
+                None,
                 &usr,
                 &[],
                 plan.thinking,
                 cancel,
-            ))?;
-            let parsed = subtitle::parse_numbered_translations(&out, slice.len())
-                .ok_or_else(|| "字幕翻译返回行数不匹配，请重试或更换模型".to_owned())?;
+            )) {
+                Ok((text_out, _)) => text_out,
+                Err(err) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("已取消字幕优化".into());
+                    }
+                    batch_failed = Some(handle_translation_stage_failure(has_prior_changes, &err)?);
+                    break;
+                }
+            };
+            let Some(parsed) = subtitle::parse_numbered_translations(&out, slice.len()) else {
+                batch_failed = Some(handle_translation_stage_failure(
+                    has_prior_changes,
+                    "字幕翻译返回行数不匹配，请重试或更换模型",
+                )?);
+                break;
+            };
             all_trans.extend(parsed);
         }
-        for (cue, (orig, trans)) in cues
-            .iter_mut()
-            .zip(originals.into_iter().zip(all_trans.into_iter()))
-        {
-            cue.text = match plan.bilingual {
-                BilingualLayout::OriginalTop => format!("{orig}\u{2028}{trans}"),
-                BilingualLayout::TranslationTop => format!("{trans}\u{2028}{orig}"),
-                BilingualLayout::TranslationOnly => trans,
-            };
+        if let Some(warn) = batch_failed {
+            warning = Some(warn);
+        } else {
+            for (cue, (orig, trans)) in cues
+                .iter_mut()
+                .zip(originals.into_iter().zip(all_trans.into_iter()))
+            {
+                cue.text = match plan.bilingual {
+                    BilingualLayout::OriginalTop => format!("{orig}\u{2028}{trans}"),
+                    BilingualLayout::TranslationTop => format!("{trans}\u{2028}{orig}"),
+                    BilingualLayout::TranslationOnly => trans,
+                };
+            }
+            translated = true;
         }
-        translated = true;
     }
 
     Ok(SubtitleOptimizeOutcome {
         cues,
+        words: rebuilt_words,
         timeline_refined,
         pacing_adjusted,
         translated,
         used_model_alignment,
         vision_used,
+        warning,
     })
 }
 
@@ -660,10 +842,11 @@ impl Job {
             let terms = terms.join("、");
             for chunk in chunks {
                 let user = subtitle::build_user_prompt(&chunk, &terms);
-                let out = run_llm_call(
+                let (out, _) = run_llm_call(
                     p,
                     self.credentials.clone(),
                     &system,
+                    None,
                     &user,
                     &[],
                     services::Thinking::High,
@@ -749,10 +932,20 @@ mod tests {
         assert_eq!(gem_budget.single_limit_chars, 40_960);
         assert_eq!(gem_budget.translate_batch, 819);
 
-        // 未知自定义云端模型退回稳健默认值（128K / 16K）。
+        // 目录未登记 max_output_tokens 时，按保守 8K 输出计算预算（即使已知上下文窗口）。
         let fallback = budget_from_limits(None, None);
-        assert_eq!(fallback.single_limit_chars, 10_240);
-        assert!(fallback.translate_batch >= 200);
+        assert_eq!(fallback.max_output_tokens, 8_192);
+        assert_eq!(fallback.single_limit_chars, 5_120);
+        assert_eq!(fallback.translate_batch, 102);
+
+        let ctx_only = budget_from_limits(Some(128_000), None);
+        assert_eq!(ctx_only.max_output_tokens, 8_192);
+        assert_eq!(ctx_only.single_limit_chars, 5_120);
+        assert_eq!(ctx_only.translate_batch, 102);
+
+        let small_out = budget_from_limits(Some(128_000), Some(4_096));
+        assert_eq!(small_out.single_limit_chars, 2_560);
+        assert_eq!(small_out.translate_batch, 60);
 
         // 3000 字字幕在云端仅 1 批，在本地小模型仍安全分多批。
         let sentence = "这是一段用于测试云端大模型上下文分块上限的字幕语句。";
@@ -765,5 +958,127 @@ mod tests {
         let local_chunks = subtitle::split_transcript_chunks(&medium);
         assert_eq!(cloud_chunks.len(), 1);
         assert!(local_chunks.len() > 2);
+    }
+
+    #[test]
+    fn vision_fallback_triggers_only_for_payload_4xx_and_single_chunk() {
+        assert!(is_vision_input_rejection("模型请求失败（HTTP 400）"));
+        assert!(is_vision_input_rejection("模型请求失败（HTTP 413）"));
+        assert!(is_vision_input_rejection("模型请求失败（HTTP 415）"));
+        assert!(is_vision_input_rejection("模型请求失败（HTTP 422）"));
+        assert!(!is_vision_input_rejection("模型请求失败（HTTP 401）"));
+        assert!(!is_vision_input_rejection("模型请求失败（HTTP 403）"));
+        assert!(!is_vision_input_rejection("模型请求失败（HTTP 408）"));
+        assert!(!is_vision_input_rejection("模型请求失败（HTTP 429）"));
+        assert!(!is_vision_input_rejection("模型请求失败（HTTP 500）"));
+        assert!(!is_vision_input_rejection("模型响应超时"));
+
+        let mut plan = SubtitleOptimizePlan::default();
+        plan.timeline = true;
+        plan.vision_check = true;
+        assert!(should_attach_waveform_vision(&plan, 1, true));
+        assert!(!should_attach_waveform_vision(&plan, 2, true));
+        assert!(!should_attach_waveform_vision(&plan, 1, false));
+    }
+
+    #[test]
+    fn bilingual_retranslate_extracts_true_original_and_preserves_prior_work_on_mismatch() {
+        let top_orig = "你好世界\u{2028}Hello world";
+        let top_trans = "Hello world\u{2028}你好世界";
+        assert_eq!(
+            extract_original_from_cue_text(top_orig, Some(BilingualLayout::OriginalTop)),
+            "你好世界"
+        );
+        assert_eq!(
+            extract_original_from_cue_text(top_trans, Some(BilingualLayout::TranslationTop)),
+            "你好世界"
+        );
+        assert_eq!(
+            extract_original_from_cue_text("纯单语字幕", Some(BilingualLayout::TranslationTop)),
+            "纯单语字幕"
+        );
+
+        let warn = handle_translation_stage_failure(true, "字幕翻译返回行数不匹配").unwrap();
+        assert!(warn.contains("字幕翻译未完成"));
+        assert!(warn.contains("已保留"));
+        assert!(handle_translation_stage_failure(false, "字幕翻译返回行数不匹配").is_err());
+    }
+
+    #[test]
+    fn local_model_plan_disables_cloud_only_options() {
+        let mut plan = SubtitleOptimizePlan::default();
+        plan.set_all(true);
+        plan.vision_check = true;
+        assert_eq!(plan.selected_count_for(true), 6);
+        assert_eq!(plan.selected_count_for(false), 3);
+        assert!(plan.all_selected_for(false));
+
+        let local = plan.for_model(false);
+        assert!(local.proofread && local.timeline && local.pacing);
+        assert!(!local.translate && !local.fillers && !local.punctuation && !local.vision_check);
+
+        plan.set_all_for(false, false);
+        assert_eq!(plan.selected_count_for(false), 0);
+        // 切换本地全选/取消全选不抹掉云端选项记忆
+        assert!(plan.translate);
+    }
+
+    #[test]
+    fn timeline_and_pacing_only_optimize_syncs_words_and_keeps_real_pauses() {
+        let cue = |start, end, text: &str| Cue {
+            start,
+            end,
+            text: text.into(),
+            speaker: None,
+        };
+        // 20ms 一桶，共 150 桶（3000ms），第一句人声集中在 400..1200ms
+        let mut peaks = vec![0.005f32; 150];
+        for p in &mut peaks[20..60] {
+            *p = 0.65;
+        }
+        let mut plan = SubtitleOptimizePlan::default();
+        plan.set_all(false);
+        plan.timeline = true;
+        plan.pacing = true;
+
+        let track = vec![cue(260, 1380, "测试字幕"), cue(1500, 1900, "短句")];
+        let words = vec![
+            vec![
+                cue(280, 420, "测"),
+                cue(420, 520, "试"),
+                cue(880, 1020, "字"),
+                cue(1020, 1350, "幕"),
+            ],
+            Vec::new(),
+        ];
+        let input = SubtitleOptimizeInput {
+            plan,
+            track: track.clone(),
+            words,
+            raw_file_finals: Vec::new(),
+            edited_text: "测试字幕\n短句".into(),
+            user_edited: false,
+            use_raw_timing: false,
+            bilingual_layout: None,
+            peaks,
+            duration_ms: 3000,
+            offset_ms: 0,
+            width: 22,
+            typography: None,
+        };
+        let cancel = Arc::new(crate::cancellation::CancellationFlag::new(false));
+        let outcome =
+            run_subtitle_optimize_pipeline(&Preferences::default(), None, input, &cancel, |_| {})
+                .unwrap();
+        assert_eq!(outcome.timeline_refined, 1);
+        assert_eq!(outcome.pacing_adjusted, 1);
+        let synced = outcome.words.expect("refinement must sync words");
+        assert_eq!(synced.len(), 2);
+        let c0 = &outcome.cues[0];
+        assert!(synced[0]
+            .iter()
+            .all(|w| w.start >= c0.start && w.end <= c0.end));
+        assert_eq!((synced[0][1].end, synced[0][2].start), (520, 880));
+        assert!(synced[1].is_empty());
     }
 }

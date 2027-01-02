@@ -1094,6 +1094,14 @@ pub(crate) enum AskEvent {
     Started,
 }
 
+fn llm_stream_timeout(reasoning: &str) -> Duration {
+    if matches!(reasoning.trim(), "high" | "xhigh" | "max") {
+        Duration::from_secs(300)
+    } else {
+        Duration::from_secs(195)
+    }
+}
+
 pub(crate) fn sdk_llm_stream(
     request: wire::SdkLlmRequest,
     cancel: &crate::cancellation::CancellationFlag,
@@ -1105,6 +1113,7 @@ pub(crate) fn sdk_llm_stream(
         drop(key);
         return Err("已取消处理".into());
     }
+    let timeout = llm_stream_timeout(&request.reasoning);
     let host_req = host::SdkLlmRequest {
         adapter: request.adapter,
         model: request.model,
@@ -1145,7 +1154,7 @@ pub(crate) fn sdk_llm_stream(
                 cancel,
                 done_ref,
                 done_rx,
-                Some(Duration::from_secs(195)),
+                Some(timeout),
                 move || cancel_watch.cancel(),
                 move || {
                     timed_out_ref.store(true, Ordering::Release);
@@ -1178,6 +1187,7 @@ pub(crate) fn plugin_llm_stream(
     if cancel.load(Ordering::Acquire) {
         return Err("已取消处理".into());
     }
+    let timeout = llm_stream_timeout(&request.reasoning);
     let host_req = host::PluginLlmRequest {
         plugin_id: request.plugin_id,
         digest: request.digest,
@@ -1228,7 +1238,7 @@ pub(crate) fn plugin_llm_stream(
                 cancel,
                 done_ref,
                 done_rx,
-                Some(Duration::from_secs(195)),
+                Some(timeout),
                 move || cancel_watch.cancel(),
                 move || {
                     timed_out_ref.store(true, Ordering::Release);
@@ -2845,40 +2855,46 @@ impl Session {
                                 .map(|meta| meta.len())
                                 .unwrap_or(0);
                             let fmt = if use_ogg { "ogg" } else { "wav" };
-                            let orig_allowed =
-                                file_recognition_issue_raw(path, Some(&m.model)).is_none();
-                            if audio_bytes > 0 && (audio_bytes < orig_bytes || !orig_allowed) {
-                                crate::settings_ext::record_bg_diag(
-                                    "file_asr",
-                                    &format!(
-                                        "extract_audio ok fmt={fmt} orig_kb={} audio_kb={} duration_ms={} elapsed_ms={}",
-                                        orig_bytes / 1024,
-                                        audio_bytes / 1024,
-                                        wf.1,
-                                        extract_started.elapsed().as_millis()
-                                    ),
-                                );
-                                req.audio = Some(tmp.readable_path().to_path_buf());
-                                Input::DirectFile {
-                                    req,
-                                    extracted: Some(tmp),
-                                    waveform: Some(wf),
+                            match decide_video_upload(
+                                Ok((tmp.readable_path(), audio_bytes)),
+                                path,
+                                orig_bytes,
+                                &m.model,
+                            )? {
+                                VideoUploadDecision::UseExtracted => {
+                                    crate::settings_ext::record_bg_diag(
+                                        "file_asr",
+                                        &format!(
+                                            "extract_audio ok fmt={fmt} orig_kb={} audio_kb={} duration_ms={} elapsed_ms={}",
+                                            orig_bytes / 1024,
+                                            audio_bytes / 1024,
+                                            wf.1,
+                                            extract_started.elapsed().as_millis()
+                                        ),
+                                    );
+                                    req.audio = Some(tmp.readable_path().to_path_buf());
+                                    Input::DirectFile {
+                                        req,
+                                        extracted: Some(tmp),
+                                        waveform: Some(wf),
+                                    }
                                 }
-                            } else {
-                                crate::settings_ext::record_bg_diag(
-                                    "file_asr",
-                                    &format!(
-                                        "extract_audio skipped_larger fmt={fmt} orig_kb={} audio_kb={} elapsed_ms={}",
-                                        orig_bytes / 1024,
-                                        audio_bytes / 1024,
-                                        extract_started.elapsed().as_millis()
-                                    ),
-                                );
-                                req.audio = Some(path.clone());
-                                Input::DirectFile {
-                                    req,
-                                    extracted: None,
-                                    waveform: Some(wf),
+                                VideoUploadDecision::UseOriginal => {
+                                    crate::settings_ext::record_bg_diag(
+                                        "file_asr",
+                                        &format!(
+                                            "extract_audio use_original fmt={fmt} orig_kb={} audio_kb={} elapsed_ms={}",
+                                            orig_bytes / 1024,
+                                            audio_bytes / 1024,
+                                            extract_started.elapsed().as_millis()
+                                        ),
+                                    );
+                                    req.audio = Some(path.clone());
+                                    Input::DirectFile {
+                                        req,
+                                        extracted: None,
+                                        waveform: Some(wf),
+                                    }
                                 }
                             }
                         }
@@ -2886,6 +2902,7 @@ impl Session {
                             if cancel.load(Ordering::Acquire) {
                                 return Err("已取消识别".into());
                             }
+                            decide_video_upload(Err(&err), path, orig_bytes, &m.model)?;
                             crate::settings_ext::record_bg_diag(
                                 "file_asr",
                                 &format!(
@@ -3805,6 +3822,51 @@ fn file_recognition_issue_raw(
         return Some(format!("当前模型仅支持 {exts} 格式"));
     }
     None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VideoUploadDecision {
+    UseExtracted,
+    UseOriginal,
+}
+
+/// 视频抽音后对实际待上传文件复核模型格式与体积限制，均不合格或抽音失败且原文件不被允许时直接报错拦截。
+fn decide_video_upload(
+    extracted_result: Result<(&std::path::Path, u64), &str>,
+    orig_path: &std::path::Path,
+    orig_bytes: u64,
+    model_id: &str,
+) -> Result<VideoUploadDecision, String> {
+    let orig_issue = file_recognition_issue_raw(orig_path, Some(model_id));
+    match extracted_result {
+        Ok((audio_path, audio_bytes)) => {
+            let audio_issue = if audio_bytes == 0 {
+                Some("提取出的音频为空".to_owned())
+            } else {
+                file_recognition_issue_raw(audio_path, Some(model_id))
+            };
+            match (audio_issue, orig_issue) {
+                (None, None) => {
+                    if audio_bytes < orig_bytes {
+                        Ok(VideoUploadDecision::UseExtracted)
+                    } else {
+                        Ok(VideoUploadDecision::UseOriginal)
+                    }
+                }
+                (None, Some(_)) => Ok(VideoUploadDecision::UseExtracted),
+                (Some(_), None) => Ok(VideoUploadDecision::UseOriginal),
+                (Some(issue), Some(_)) => Err(format!(
+                    "已从视频提取音频，但仍不符合当前模型限制：{issue}"
+                )),
+            }
+        }
+        Err(extract_err) => match orig_issue {
+            None => Ok(VideoUploadDecision::UseOriginal),
+            Some(issue) => Err(format!(
+                "从视频提取音频失败（{extract_err}），且原视频不符合当前模型限制：{issue}"
+            )),
+        },
+    }
 }
 
 pub(crate) fn file_recognition_issue(
@@ -4828,5 +4890,48 @@ mod tests {
         );
         assert!(max_amp > 0.2, "max_amp={max_amp}");
         let _ = std::fs::remove_file(&wav_path);
+    }
+
+    #[test]
+    fn video_upload_rechecks_extracted_audio_and_rejects_disallowed_fallback() {
+        let dir = std::env::temp_dir().join(format!("sayit-vid-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig_mkv = dir.join("clip.mkv");
+        std::fs::write(&orig_mkv, vec![0u8; 64]).unwrap();
+
+        // 1. 抽出的 WAV 超过 mimo-v2.5-asr 体积上限（> 7.5 MB），且原 .mkv 不被允许：必须直接报错拦截。
+        let huge_wav = dir.join("huge.wav");
+        let f = std::fs::File::create(&huge_wav).unwrap();
+        f.set_len(12 * 1024 * 1024).unwrap();
+        drop(f);
+        let err = decide_video_upload(
+            Ok((&huge_wav, 12 * 1024 * 1024)),
+            &orig_mkv,
+            64,
+            "mimo-v2.5-asr",
+        )
+        .unwrap_err();
+        assert!(err.contains("已从视频提取音频"), "err={err}");
+
+        // 2. 抽出的合规小 WAV：优先上传抽出音频。
+        let small_wav = dir.join("small.wav");
+        std::fs::write(&small_wav, vec![0u8; 1024]).unwrap();
+        assert_eq!(
+            decide_video_upload(Ok((&small_wav, 1024)), &orig_mkv, 64, "mimo-v2.5-asr").unwrap(),
+            VideoUploadDecision::UseExtracted
+        );
+
+        // 3. 抽音失败且原 .mkv 不被模型允许：直接报错，不盲目上传原视频。
+        let fail_err =
+            decide_video_upload(Err("不支持的音轨编码"), &orig_mkv, 64, "mimo-v2.5-asr")
+                .unwrap_err();
+        assert!(fail_err.contains("从视频提取音频失败"), "err={fail_err}");
+
+        // 4. 高思考流式包装超时与直连一致（300 秒）。
+        assert_eq!(llm_stream_timeout("high"), Duration::from_secs(300));
+        assert_eq!(llm_stream_timeout("xhigh"), Duration::from_secs(300));
+        assert_eq!(llm_stream_timeout("medium"), Duration::from_secs(195));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2816,6 +2816,81 @@ pub(crate) async fn fetch_remote_llm_models(
     Ok(ids)
 }
 
+/// 高思考档位下非流式与流式保持一致的 300 秒超时，避免长文总结或表达分析在中途超时中断。
+fn chat_timeout_secs(
+    stream: bool,
+    thinking: Option<Thinking>,
+    model_thinking: Option<&str>,
+) -> u64 {
+    let active_effort = match thinking {
+        Some(Thinking::Off) => None,
+        Some(t) => Some(t.effort()),
+        None => openai_model_effort(model_thinking),
+    };
+    if matches!(active_effort, Some("high" | "xhigh" | "max")) {
+        300
+    } else if stream {
+        180
+    } else {
+        90
+    }
+}
+
+/// 计算 Anthropic Messages 请求的 `(max_tokens, thinking_budget)`：
+/// 有目录上限时正文至少留 `eff_cap / 2` 并相应收缩思考预算；目录未登记上限时正文固定 4096；
+/// 非流式任何档位均不超过 `NON_STREAM_SOFT_CAP`。
+fn anthropic_token_limits(
+    model_max_output: Option<u64>,
+    thinking_effort: Option<&str>,
+    stream: bool,
+) -> (u32, Option<u32>) {
+    const UNLISTED_BODY_TOKENS: u32 = 4_096;
+    const MIN_THINKING_BUDGET: u32 = 1_024;
+    // Anthropic 非流式请求过大的 max_tokens 可能触发强制流式校验，非流式路径维持安全上限。
+    const NON_STREAM_SOFT_CAP: u32 = 20_480;
+
+    let eff_cap = model_max_output.map(|v| {
+        let cap = (v.min(u32::MAX as u64) as u32).max(MIN_THINKING_BUDGET);
+        if stream {
+            cap
+        } else {
+            cap.min(NON_STREAM_SOFT_CAP)
+        }
+    });
+
+    let Some(eff) = thinking_effort else {
+        return (eff_cap.unwrap_or(UNLISTED_BODY_TOKENS), None);
+    };
+
+    let desired_budget: u32 = match eff {
+        "low" => 2_048,
+        "medium" => 8_192,
+        "high" => 16_384,
+        "xhigh" | "max" => 32_768,
+        _ => 8_192,
+    };
+
+    match eff_cap {
+        Some(cap) => {
+            let body = cap / 2;
+            let max_budget = cap - body;
+            if max_budget < MIN_THINKING_BUDGET {
+                return (cap, None);
+            }
+            let budget = desired_budget.min(max_budget);
+            (budget.saturating_add(body).min(cap), Some(budget))
+        }
+        None => {
+            let budget = if stream {
+                desired_budget
+            } else {
+                desired_budget.min(NON_STREAM_SOFT_CAP - UNLISTED_BODY_TOKENS)
+            };
+            (budget.saturating_add(UNLISTED_BODY_TOKENS), Some(budget))
+        }
+    }
+}
+
 pub(crate) async fn chat_with_full_options(
     service: &Service,
     dir: Option<PathBuf>,
@@ -2836,17 +2911,7 @@ pub(crate) async fn chat_with_full_options(
         vault_get_with_legacy(&vault, &service.account())?.ok_or("请重新填写 API Key")?,
     );
     let adapter = service_adapter(service);
-    let timeout_secs = if stream
-        && matches!(
-            thinking,
-            Some(Thinking::High | Thinking::XHigh | Thinking::Max)
-        ) {
-        300
-    } else if stream {
-        180
-    } else {
-        90
-    };
+    let timeout_secs = chat_timeout_secs(stream, thinking, service.thinking.as_deref());
     let build_and_send = |no_proxy: bool| {
         let client = build_http_client(no_proxy, timeout_secs);
         let url = url.clone();
@@ -2865,30 +2930,26 @@ pub(crate) async fn chat_with_full_options(
                         .filter(|s| !s.is_empty())
                         .unwrap_or("zero")
                         == "zero");
-            let thinking_budget = |eff: &str| -> u32 {
-                match eff {
-                    "low" => 2048,
-                    "medium" => 8192,
-                    "high" => 16384,
-                    "xhigh" | "max" => 32768,
-                    _ => 8192,
-                }
-            };
             let req_builder = if is_anthropic_messages(&url) {
                 let user_content = build_user_content_anthropic(text, images);
+                let model_max_output = crate::provider::llm_model_limits(&service.model)
+                    .and_then(|l| l.max_output_tokens);
+                let (max_tokens, thinking_budget_tokens) = anthropic_token_limits(
+                    model_max_output,
+                    active_effort.filter(|_| !explicitly_off),
+                    stream,
+                );
                 let mut request = serde_json::json!({
                     "model": service.model,
-                    "max_tokens": 4096,
+                    "max_tokens": max_tokens,
                     "system": system,
                     "messages": [{"role": "user", "content": user_content}]
                 });
-                if let Some(eff) = active_effort.filter(|_| !explicitly_off) {
-                    let budget = thinking_budget(eff);
+                if let Some(budget) = thinking_budget_tokens {
                     request["thinking"] = serde_json::json!({
                         "type": "enabled",
                         "budget_tokens": budget
                     });
-                    request["max_tokens"] = (budget + 4096).into();
                 } else {
                     request["temperature"] = DEFAULT_LLM_TEMPERATURE.into();
                 }
@@ -5945,5 +6006,59 @@ pub(crate) mod tests {
         assert_eq!(resolve_task_thinking(Task::Polish, &p), None);
         assert_eq!(resolve_task_thinking(Task::Translate, &p), None);
         assert_eq!(resolve_task_thinking(Task::Edit, &p), None);
+    }
+
+    #[test]
+    fn high_thinking_non_stream_matches_stream_timeout() {
+        assert_eq!(chat_timeout_secs(false, Some(Thinking::High), None), 300);
+        assert_eq!(chat_timeout_secs(true, Some(Thinking::High), None), 300);
+        assert_eq!(chat_timeout_secs(false, Some(Thinking::XHigh), None), 300);
+        assert_eq!(chat_timeout_secs(false, None, Some("high")), 300);
+        assert_eq!(chat_timeout_secs(false, Some(Thinking::Off), Some("high")), 90);
+        assert_eq!(chat_timeout_secs(false, Some(Thinking::Medium), None), 90);
+        assert_eq!(chat_timeout_secs(true, Some(Thinking::Medium), None), 180);
+    }
+
+    #[test]
+    fn anthropic_token_limits_match_batch_budget_and_respect_catalog_caps() {
+        // 64K 输出模型：流式正文留 cap/2，非流式不超过 NON_STREAM_SOFT_CAP
+        assert_eq!(anthropic_token_limits(Some(64_000), None, true), (64_000, None));
+        assert_eq!(
+            anthropic_token_limits(Some(64_000), Some("high"), true),
+            (16_384 + 32_000, Some(16_384))
+        );
+        assert_eq!(
+            anthropic_token_limits(Some(64_000), Some("xhigh"), false),
+            (20_480, Some(10_240))
+        );
+
+        // 16K 与 8K 输出模型开启高思考：正文至少留 cap/2，思考预算相应收缩
+        assert_eq!(
+            anthropic_token_limits(Some(16_384), Some("high"), true),
+            (16_384, Some(8_192))
+        );
+        assert_eq!(
+            anthropic_token_limits(Some(8_192), Some("high"), true),
+            (8_192, Some(4_096))
+        );
+
+        // 目录未登记输出上限：正文固定 4096，流式为思考预算 + 4096，非流式任何档位不超过 20480
+        assert_eq!(anthropic_token_limits(None, None, true), (4_096, None));
+        assert_eq!(
+            anthropic_token_limits(None, Some("high"), true),
+            (16_384 + 4_096, Some(16_384))
+        );
+        assert_eq!(
+            anthropic_token_limits(None, Some("xhigh"), true),
+            (32_768 + 4_096, Some(32_768))
+        );
+        assert_eq!(
+            anthropic_token_limits(None, Some("high"), false),
+            (20_480, Some(16_384))
+        );
+        assert_eq!(
+            anthropic_token_limits(None, Some("xhigh"), false),
+            (20_480, Some(16_384))
+        );
     }
 }

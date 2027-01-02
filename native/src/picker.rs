@@ -1557,25 +1557,28 @@ pub fn optimize(s: Studio) -> View {
     crate::timeline::menu(s, shown, trigger, false, 396., move || {
         let t = theme();
         let timed = s.timed_subtitles();
+        let is_cloud = move || s.prefs.with(|p| p.uses_service(engine::Task::Optimize));
 
         fn item_card(
             t: Theme,
             title: &'static str,
             desc: &'static str,
             badge: Option<&'static str>,
+            enabled: impl Fn() -> bool + Copy + 'static,
             checked: impl Fn() -> bool + Copy + 'static,
             on_toggle: impl Fn() + 'static,
             extra: Option<AnyElement>,
         ) -> View {
+            let active = move || enabled() && checked();
             let box_mark = view()
                 .w(px(15.))
                 .h(px(15.))
                 .mt(px(2.))
                 .rounded(px(4.))
                 .border_1()
-                .border_color(move || rgb(if checked() { t.accent } else { t.edge }))
+                .border_color(move || rgb(if active() { t.accent } else { t.edge }))
                 .bg(move || {
-                    if checked() {
+                    if active() {
                         rgb(t.accent)
                     } else {
                         t.surface_bg()
@@ -1584,64 +1587,78 @@ pub fn optimize(s: Studio) -> View {
                 .items_center()
                 .justify_center()
                 .flex_none()
-                .child(when(checked, move || glyph(CHECK, on_accent(), 10.5)));
+                .child(when(active, move || glyph(CHECK, on_accent(), 10.5)));
             view()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(move || {
-                    if checked() {
+                    if active() {
                         rgb(t.soft_border)
                     } else {
                         rgba(0)
                     }
                 })
                 .bg(move || {
-                    if checked() {
+                    if active() {
                         rgb(t.soft)
                     } else {
                         rgb(t.subpanel)
                     }
                 })
+                .opacity(move || if enabled() { 1.0_f32 } else { 0.5_f32 })
                 .px(px(10.))
                 .py(px(8.))
                 .gap(px(8.))
                 .child(
-                    action(title, on_toggle)
-                        .w_full()
-                        .p(px(0.))
-                        .items_start()
-                        .justify_start()
-                        .gap(px(8.))
-                        .hover(|v| v.bg(rgba(0)))
-                        .child(box_mark)
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .gap(px(2.))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.))
-                                        .child(
-                                            line(title, 12.5, t.fg)
-                                                .font_weight(FontWeight::MEDIUM),
-                                        )
-                                        .when_some(badge, |v, b| {
-                                            v.child(
-                                                view()
-                                                    .px(px(5.))
-                                                    .py(px(1.))
-                                                    .rounded(px(4.))
-                                                    .bg(t.surface_bg())
-                                                    .child(line(b, 10.5, t.accent)),
-                                            )
-                                        }),
-                                )
-                                .child(line(desc, 11.5, t.subtle)),
-                        ),
+                    action(title, move || {
+                        if enabled() {
+                            on_toggle();
+                        }
+                    })
+                    .disabled(move || !enabled())
+                    .w_full()
+                    .p(px(0.))
+                    .items_start()
+                    .justify_start()
+                    .gap(px(8.))
+                    .hover(|v| v.bg(rgba(0)))
+                    .child(box_mark)
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        line(title, 12.5, t.fg).font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .child(dynamic(move || {
+                                        if !enabled() {
+                                            view()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(t.surface_bg())
+                                                .child(line("需云端模型", 10.5, t.subtle))
+                                        } else if let Some(b) = badge {
+                                            view()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(t.surface_bg())
+                                                .child(line(b, 10.5, t.accent))
+                                        } else {
+                                            view()
+                                        }
+                                    })),
+                            )
+                            .child(line(desc, 11.5, t.subtle)),
+                    ),
                 )
                 .when_some(extra, |v, ext| v.child(ext))
         }
@@ -1680,14 +1697,18 @@ pub fn optimize(s: Studio) -> View {
                     )
                     .child(
                         action("全选所有项", move || {
-                            let all_on = s.optimize_plan.with_untracked(|p| p.all_selected());
-                            s.optimize_plan.update(|p| p.set_all(!all_on));
+                            let cloud = is_cloud();
+                            let all_on = s
+                                .optimize_plan
+                                .with_untracked(|p| p.all_selected_for(cloud));
+                            s.optimize_plan.update(|p| p.set_all_for(!all_on, cloud));
                         })
                         .h(px(24.))
                         .px(px(6.))
                         .child(
                             text(move || {
-                                let lbl = if s.optimize_plan.with(|p| p.all_selected()) {
+                                let cloud = is_cloud();
+                                let lbl = if s.optimize_plan.with(|p| p.all_selected_for(cloud)) {
                                     "取消全选"
                                 } else {
                                     "全选所有项"
@@ -1845,6 +1866,7 @@ pub fn optimize(s: Studio) -> View {
                         "智能断句与错字校对",
                         "结合热词词库与逐字时间戳修正同音错字并按语义断句",
                         Some("推荐"),
+                        move || true,
                         move || s.optimize_plan.with(|p| p.proofread),
                         move || s.optimize_plan.update(|p| p.proofread = !p.proofread),
                         None,
@@ -1854,6 +1876,7 @@ pub fn optimize(s: Studio) -> View {
                         "时间轴精修（波形贴合）",
                         "基于 20ms 波形能量起止点贴合字幕边界，消除早出与尾音拖尾",
                         Some("20ms 精度"),
+                        move || true,
                         move || s.optimize_plan.with(|p| p.timeline),
                         move || s.optimize_plan.update(|p| p.timeline = !p.timeline),
                         Some(
@@ -1869,6 +1892,7 @@ pub fn optimize(s: Studio) -> View {
                                         .items_center()
                                         .justify_between()
                                         .gap(px(8.))
+                                        .opacity(move || if is_cloud() { 1.0_f32 } else { 0.5_f32 })
                                         .child(
                                             line(
                                                 "附带波形概览图辅助模型判断（多模态）",
@@ -1877,14 +1901,24 @@ pub fn optimize(s: Studio) -> View {
                                             )
                                             .flex_1(),
                                         )
-                                        .child(switch(
-                                            "波形图辅助",
-                                            move || s.optimize_plan.with(|p| p.vision_check),
-                                            move || {
-                                                s.optimize_plan
-                                                    .update(|p| p.vision_check = !p.vision_check)
-                                            },
-                                        ))
+                                        .child(
+                                            switch(
+                                                "波形图辅助",
+                                                move || {
+                                                    is_cloud()
+                                                        && s.optimize_plan
+                                                            .with(|p| p.vision_check)
+                                                },
+                                                move || {
+                                                    if is_cloud() {
+                                                        s.optimize_plan.update(|p| {
+                                                            p.vision_check = !p.vision_check
+                                                        })
+                                                    }
+                                                },
+                                            )
+                                            .disabled(move || !is_cloud()),
+                                        )
                                 },
                             )
                             .into_element(),
@@ -1895,11 +1929,12 @@ pub fn optimize(s: Studio) -> View {
                         "字幕翻译（支持双语）",
                         "结合上下文逐句翻译，保持与原时间轴精准对齐",
                         None,
+                        is_cloud,
                         move || s.optimize_plan.with(|p| p.translate),
                         move || s.optimize_plan.update(|p| p.translate = !p.translate),
                         Some(
                             when(
-                                move || s.optimize_plan.with(|p| p.translate),
+                                move || is_cloud() && s.optimize_plan.with(|p| p.translate),
                                 move || {
                                     view()
                                         .pt(px(7.))
@@ -2019,6 +2054,7 @@ pub fn optimize(s: Studio) -> View {
                         "去除语气词与口语顺滑",
                         "清理「嗯、啊、那个」及结巴重复，完整保留原话信息",
                         None,
+                        is_cloud,
                         move || s.optimize_plan.with(|p| p.fillers),
                         move || s.optimize_plan.update(|p| p.fillers = !p.fillers),
                         None,
@@ -2028,6 +2064,7 @@ pub fn optimize(s: Studio) -> View {
                         "节奏与时长规范",
                         "自动补足过短一闪而过字幕（<0.8s）并弥合极小闪烁间隙",
                         None,
+                        move || true,
                         move || s.optimize_plan.with(|p| p.pacing),
                         move || s.optimize_plan.update(|p| p.pacing = !p.pacing),
                         None,
@@ -2037,6 +2074,7 @@ pub fn optimize(s: Studio) -> View {
                         "标点与排版规范",
                         "去除行尾句号逗号（保留？！），规范中英文空格与大小写",
                         None,
+                        is_cloud,
                         move || s.optimize_plan.with(|p| p.punctuation),
                         move || s.optimize_plan.update(|p| p.punctuation = !p.punctuation),
                         None,
@@ -2054,7 +2092,9 @@ pub fn optimize(s: Studio) -> View {
                     .gap(px(8.))
                     .child(
                         text(move || {
-                            let count = s.optimize_plan.with(|p| p.selected_count());
+                            let count = s
+                                .optimize_plan
+                                .with(|p| p.selected_count_for(is_cloud()));
                             if count == 0 {
                                 crate::i18n::t("请至少选择一项").into_owned()
                             } else {
@@ -2067,13 +2107,19 @@ pub fn optimize(s: Studio) -> View {
                     )
                     .child(
                         button("开始优化", true, move || {
-                            let chosen = s.optimize_plan.get_untracked();
+                            let chosen = s
+                                .optimize_plan
+                                .get_untracked()
+                                .for_model(is_cloud());
                             close();
                             s.optimize_with_plan(chosen);
                         })
                         .h(px(30.))
                         .px(px(14.))
-                        .disabled(move || s.optimize_plan.with(|p| p.selected_count() == 0)),
+                        .disabled(move || {
+                            s.optimize_plan
+                                .with(|p| p.selected_count_for(is_cloud()) == 0)
+                        }),
                     ),
             )
     })
@@ -2981,7 +3027,9 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                     .gap(px(5.))
                     .px(px(6.))
                     .h(px(28.))
-                    .disabled(move || !optimizing() && (!s.timed_subtitles() || disabled()))
+                    .disabled(move || {
+                        !optimizing() && (s.captions.track.with(Vec::is_empty) || disabled())
+                    })
                     .child(dynamic(move || {
                         if optimizing() {
                             glyph(CLOSE, t.err, 13.).into_element()
@@ -3012,8 +3060,8 @@ fn selector(s: Studio, kind: Picker, toolbar: bool) -> View {
                         line(
                             if optimizing() {
                                 "点击取消当前字幕优化".to_owned()
-                            } else if !s.timed_subtitles() {
-                                "当前结果缺少逐字时间戳".to_owned()
+                            } else if s.captions.track.with(Vec::is_empty) {
+                                "当前没有可优化的字幕".to_owned()
                             } else if s.prefs.with(|p| p.is_acp_route(task)) {
                                 "字幕优化不支持 Agent（ACP），请在设置中改选云端或本地大模型"
                                     .to_owned()
