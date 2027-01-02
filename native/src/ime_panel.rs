@@ -1706,6 +1706,7 @@ mod tests {
             confirmed_count: 3,
             negative_count: 1,
             created_at: now - 3_600,
+            updated_at: None,
             last_used_at: Some(now - 60),
             seen_apps: vec!["Code.exe".into()],
         };

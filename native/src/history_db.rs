@@ -1277,7 +1277,7 @@ fn sync_formal_tables_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), OpenDb
         let formal_rules = {
             let mut stmt = tx.prepare(
                 "SELECT id, before_text, after_text, app_name, scope, origin, status,
-                        evidence_count, confirmed_count, negative_count, created_at, last_used_at
+                        evidence_count, confirmed_count, negative_count, created_at, updated_at, last_used_at
                  FROM correction_rules
                  ORDER BY created_at DESC",
             )?;
@@ -1295,6 +1295,7 @@ fn sync_formal_tables_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), OpenDb
                     row.get::<_, i64>(9)?,
                     row.get::<_, i64>(10)?,
                     row.get::<_, Option<i64>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
                 ))
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
@@ -1317,6 +1318,7 @@ fn sync_formal_tables_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), OpenDb
             confirmed_count,
             negative_count,
             created_at,
+            updated_at,
             last_used_at,
         ) in formal_rules
         {
@@ -1374,6 +1376,7 @@ fn sync_formal_tables_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), OpenDb
                 confirmed_count: confirmed_count.max(0) as u32,
                 negative_count: negative_count.max(0) as u32,
                 created_at: created_secs,
+                updated_at: updated_at.filter(|&v| v > 0).map(normalize_unix_secs),
                 last_used_at: last_used_at.map(normalize_unix_secs),
                 seen_apps,
             };
@@ -1562,10 +1565,13 @@ fn backfill_formal_learning_v1_in_tx(conn: &mut Connection) -> Result<(), rusqli
             }
         }
     }
-    for (_, raw) in existing_rules {
-        if let Ok(rule) = serde_json::from_str::<LearnedRule>(&raw) {
-            upsert_formal_correction_rule(&tx, &rule)?;
-        }
+    let mut parsed_rules: Vec<LearnedRule> = existing_rules
+        .iter()
+        .filter_map(|(_, raw)| serde_json::from_str::<LearnedRule>(raw).ok())
+        .collect();
+    backfill_rule_updated_at_from_formal(&tx, &mut parsed_rules)?;
+    for rule in &parsed_rules {
+        upsert_formal_correction_rule(&tx, rule)?;
     }
     let existing_draft = load_expression_draft(&tx)?;
     if !existing_draft.trim().is_empty() {
@@ -1954,6 +1960,55 @@ fn load_records(conn: &Connection) -> Result<Vec<Record>, rusqlite::Error> {
     Ok(out)
 }
 
+fn backfill_rule_updated_at_from_formal(
+    conn: &Connection,
+    rules: &mut [LearnedRule],
+) -> Result<(), rusqlite::Error> {
+    if !rules.iter().any(|r| r.updated_at.is_none()) || !table_exists(conn, "correction_rules")? {
+        return Ok(());
+    }
+    if !table_columns(conn, "correction_rules")?.contains("updated_at") {
+        return Ok(());
+    }
+    let mut updated_by_rule_id = std::collections::HashMap::<String, i64>::new();
+    let has_map = table_exists(conn, "nsh_formal_rule_id_map")?;
+    let mut stmt = if has_map {
+        conn.prepare(
+            "SELECT c.id, m.rule_id, c.updated_at
+             FROM correction_rules c
+             LEFT JOIN nsh_formal_rule_id_map m ON m.formal_id = c.id
+             WHERE c.updated_at > 0",
+        )?
+    } else {
+        conn.prepare("SELECT id, NULL, updated_at FROM correction_rules WHERE updated_at > 0")?
+    };
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (formal_id, mapped_rule_id, updated_at) = row?;
+        let rule_id =
+            mapped_rule_id.unwrap_or_else(|| parse_or_derive_uuid(&formal_id).to_string());
+        let norm = normalize_unix_secs(updated_at);
+        updated_by_rule_id
+            .entry(rule_id)
+            .and_modify(|cur| *cur = (*cur).max(norm))
+            .or_insert(norm);
+    }
+    for rule in rules.iter_mut() {
+        if rule.updated_at.is_none()
+            && let Some(&ts) = updated_by_rule_id.get(&rule.id.to_string())
+        {
+            rule.updated_at = Some(ts);
+        }
+    }
+    Ok(())
+}
+
 fn load_rules(conn: &Connection) -> Result<Vec<LearnedRule>, rusqlite::Error> {
     let mut stmt =
         conn.prepare("SELECT payload_json FROM nsh_learned_rules ORDER BY created_at DESC")?;
@@ -1965,6 +2020,7 @@ fn load_rules(conn: &Connection) -> Result<Vec<LearnedRule>, rusqlite::Error> {
             out.push(rule);
         }
     }
+    backfill_rule_updated_at_from_formal(conn, &mut out)?;
     Ok(out)
 }
 
@@ -2118,8 +2174,20 @@ fn upsert_formal_correction_rule(
         "disabled"
     };
     let created_at = normalize_unix_secs(rule.created_at);
-    let updated_at = now_unix_secs().max(created_at);
     let last_used_at = rule.last_used_at.map(normalize_unix_secs);
+    let updated_at = rule
+        .updated_at
+        .filter(|&ts| ts > 0)
+        .map(normalize_unix_secs)
+        .or_else(|| last_used_at.filter(|&ts| ts > 0))
+        .unwrap_or_else(|| {
+            if created_at > 0 {
+                created_at
+            } else {
+                now_unix_secs()
+            }
+        })
+        .max(created_at);
 
     let mut kept_formal_ids = HashSet::new();
     for (idx, (before, after)) in rule
@@ -3735,6 +3803,7 @@ mod tests {
             confirmed_count: 2,
             negative_count: 0,
             created_at: 1_740_010_000,
+            updated_at: None,
             last_used_at: Some(1_740_010_050),
             seen_apps: vec!["Cursor".into()],
         };
@@ -3752,6 +3821,7 @@ mod tests {
             confirmed_count: 0,
             negative_count: 0,
             created_at: 1_740_010_100,
+            updated_at: None,
             last_used_at: None,
             seen_apps: Vec::new(),
         };
@@ -3903,6 +3973,7 @@ mod tests {
             confirmed_count: 1,
             negative_count: 0,
             created_at: 1_740_020_100,
+            updated_at: None,
             last_used_at: None,
             seen_apps: vec!["Cursor".into()],
         };
@@ -3920,6 +3991,7 @@ mod tests {
             confirmed_count: 3,
             negative_count: 0,
             created_at: 1_740_020_000,
+            updated_at: None,
             last_used_at: Some(1_740_020_050),
             seen_apps: vec!["WeChat".into()],
         };
@@ -4369,6 +4441,88 @@ mod tests {
 
         release_cached_connection();
         let _ = std::fs::remove_dir_all(&bad_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrated_and_existing_rules_preserve_formal_updated_at_semantics() {
+        let dir = std::env::temp_dir().join(format!(
+            "sayit-rule-updated-at-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let created = 1_700_000_000i64;
+        let recent_updated = 1_730_000_000i64;
+
+        // 1. 首次从 2.2.12 correction_rules 迁移：保留 updated_at，effective_ts 使用 updated_at
+        {
+            let conn = Connection::open(db_path_in(&dir)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE correction_rules (
+                   id TEXT PRIMARY KEY,
+                   pair_key TEXT NOT NULL,
+                   rule_key TEXT NOT NULL UNIQUE,
+                   before_text TEXT NOT NULL,
+                   after_text TEXT NOT NULL,
+                   app_name TEXT NOT NULL DEFAULT '',
+                   scope TEXT NOT NULL DEFAULT 'app',
+                   origin TEXT NOT NULL DEFAULT 'manual',
+                   status TEXT NOT NULL DEFAULT 'active',
+                   evidence_count INTEGER NOT NULL DEFAULT 1,
+                   confirmed_count INTEGER NOT NULL DEFAULT 1,
+                   negative_count INTEGER NOT NULL DEFAULT 0,
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL,
+                   last_used_at INTEGER
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO correction_rules
+                 (id, pair_key, rule_key, before_text, after_text, app_name, scope, origin, status,
+                  evidence_count, confirmed_count, negative_count, created_at, updated_at, last_used_at)
+                 VALUES ('legacy-edited-rule', 'pk1', 'rk1', '旧称', '新称', 'WeChat', 'app', 'manual', 'active',
+                         2, 2, 0, ?1, ?2, NULL)",
+                params![created, recent_updated],
+            )
+            .unwrap();
+        }
+        let first = load_from(&dir);
+        assert_eq!(first.learned.len(), 1);
+        assert_eq!(first.learned[0].created_at, created);
+        assert_eq!(first.learned[0].updated_at, Some(recent_updated));
+        assert_eq!(first.learned[0].last_used_at, None);
+        assert_eq!(first.learned[0].effective_ts(), recent_updated);
+        wal_checkpoint_truncate(&dir);
+
+        // 2. 模拟已迁移过的旧版 nsh_learned_rules（payload_json 中无 updated_at 字段）：
+        // 重载时应兼容并从旧表 correction_rules 补齐 updated_at。
+        {
+            let conn = Connection::open(db_path_in(&dir)).unwrap();
+            let raw: String = conn
+                .query_row("SELECT payload_json FROM nsh_learned_rules LIMIT 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let mut obj: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&raw).unwrap();
+            obj.remove("updated_at");
+            let stripped = serde_json::to_string(&obj).unwrap();
+            conn.execute(
+                "UPDATE nsh_learned_rules SET payload_json = ?1",
+                params![stripped],
+            )
+            .unwrap();
+        }
+        release_cached_connection();
+        let reloaded = load_from(&dir);
+        assert_eq!(reloaded.learned.len(), 1);
+        assert_eq!(reloaded.learned[0].updated_at, Some(recent_updated));
+        assert_eq!(reloaded.learned[0].effective_ts(), recent_updated);
+
+        wal_checkpoint_truncate(&dir);
+        release_cached_connection();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

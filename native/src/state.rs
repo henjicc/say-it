@@ -2076,11 +2076,20 @@ impl Studio {
         if persist {
             let filter_bridge = s.mcp_filter_bridge.with(|b| b.clone());
             if let Some(dir) = crate::mcp::data_dir() {
-                let _ = crate::mcp::ensure_beta_root_marker(&dir);
-                let current_filter = s.prefs.with_untracked(|p| p.subtitle_filter.clone());
-                let disk_filter = filter_bridge.bootstrap(&dir, &current_filter);
-                if disk_filter != current_filter {
-                    s.prefs.update(|p| p.subtitle_filter = disk_filter);
+                if s.can_save.get_untracked() && !crate::settings::is_storage_corrupt_readonly() {
+                    let _ = crate::mcp::ensure_beta_root_marker(&dir);
+                    let current_filter = s.prefs.with_untracked(|p| p.subtitle_filter.clone());
+                    let disk_filter = filter_bridge.bootstrap(&dir, &current_filter);
+                    if disk_filter != current_filter {
+                        s.prefs.update(|p| p.subtitle_filter = disk_filter);
+                    }
+                } else if let Ok(Some((disk_filter, _))) =
+                    crate::mcp::load_subtitle_filter_file(&dir)
+                {
+                    let current_filter = s.prefs.with_untracked(|p| p.subtitle_filter.clone());
+                    if disk_filter != current_filter {
+                        s.prefs.update(|p| p.subtitle_filter = disk_filter);
+                    }
                 }
             }
             let (mcp_tx, mut mcp_rx) = tokio::sync::mpsc::unbounded_channel::<McpSyncJob>();
@@ -2133,7 +2142,11 @@ impl Studio {
             effect(move || {
                 let cfg = subtitle_filter.get();
                 let _ = s.mcp_sync_rev.get();
-                if s.resetting.get_untracked() || paused_filter.load(Ordering::Acquire) {
+                if s.resetting.get_untracked()
+                    || paused_filter.load(Ordering::Acquire)
+                    || !s.can_save.get_untracked()
+                    || crate::settings::is_storage_corrupt_readonly()
+                {
                     return;
                 }
                 if let Some(dir) = crate::mcp::data_dir()
@@ -2156,7 +2169,11 @@ impl Studio {
             effect(move || {
                 let (records, (history_enabled, save_history)) = persisted_history.get();
                 let _ = s.mcp_sync_rev.get();
-                if s.resetting.get_untracked() || paused_history.load(Ordering::Acquire) {
+                if s.resetting.get_untracked()
+                    || paused_history.load(Ordering::Acquire)
+                    || !s.can_save.get_untracked()
+                    || crate::settings::is_storage_corrupt_readonly()
+                {
                     return;
                 }
                 if let Some(dir) = crate::mcp::data_dir() {
@@ -2177,7 +2194,11 @@ impl Studio {
             effect(move || {
                 let data = persona_snap.get();
                 let _ = s.mcp_sync_rev.get();
-                if s.resetting.get_untracked() || paused_persona.load(Ordering::Acquire) {
+                if s.resetting.get_untracked()
+                    || paused_persona.load(Ordering::Acquire)
+                    || !s.can_save.get_untracked()
+                    || crate::settings::is_storage_corrupt_readonly()
+                {
                     return;
                 }
                 if let Some(dir) = crate::mcp::data_dir() {

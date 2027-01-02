@@ -734,10 +734,9 @@ fn factory_reset_marker_map() -> serde_json::Map<String, serde_json::Value> {
 fn is_storage_file_corrupt_on_disk(path: &std::path::Path) -> Result<bool, String> {
     reject_storage_symlink(path)?;
     match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|v| v.as_object().map(|_| ()))
-            .is_none()),
+        Ok(bytes) => {
+            Ok(serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&bytes).is_err())
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(format!("读取本地设置文件失败：{err}")),
     }
@@ -753,10 +752,12 @@ fn reset_storage_file_for_factory_reset(path: &std::path::Path) -> Result<(), St
         }
         Err(err) => return Err(format!("读取本地设置文件失败：{err}")),
     };
-    if let Some(mut map) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
+    if let Ok(entries) = serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&bytes)
     {
+        let mut map: serde_json::Map<String, serde_json::Value> = entries
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .collect();
         let removed_prefs = map.remove("preferences").is_some();
         let removed_pending = map.remove("formal_pending_plugin_routes_v1").is_some();
         let removed_notice = map.remove("native_upgrade_notice_pending_v1").is_some();
@@ -881,6 +882,9 @@ fn remove_storage_item_atomic(path: &std::path::Path, key: &str) -> Result<(), S
 }
 
 pub(crate) fn storage_get_item(key: &str) -> Result<Option<String>, String> {
+    if is_storage_corrupt_readonly() {
+        return Err("配置处于只读保护状态".into());
+    }
     if let Some(path) = direct_override_storage_path() {
         return read_storage_item(&path, key);
     }
@@ -947,7 +951,7 @@ fn storage_file_path() -> Option<std::path::PathBuf> {
 }
 
 /// 在读取 `Storage::get_item` 之前直接校验磁盘上的 `storage.json`，避免 `nsh-core` 在文件损坏或不可读时
-/// 静默返回空映射而被误判为首次安装并覆盖原设置文件。
+/// 静默改名为 `storage.json.corrupt` 或返回空映射而被误判为首次安装并覆盖原设置文件。
 pub(crate) fn inspect_storage_preferences(
     path: &std::path::Path,
 ) -> Result<Option<Preferences>, String> {
@@ -956,17 +960,15 @@ pub(crate) fn inspect_storage_preferences(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("无法读取本地设置文件（storage.json）：{err}")),
     };
-    let storage: serde_json::Value = serde_json::from_slice(&bytes)
+    // 与 nsh-engine `FileStorage::read` 对齐：整个 storage.json 必须是字符串键值映射，
+    // 任何非字符串值都会让 nsh-engine 判定损坏并改名，必须在此前拦截。
+    let storage: std::collections::BTreeMap<String, String> = serde_json::from_slice(&bytes)
         .map_err(|err| format!("本地设置文件（storage.json）已损坏，已暂停自动保存：{err}"))?;
-    let Some(obj) = storage.as_object() else {
-        return Err("本地设置文件（storage.json）格式异常，已暂停自动保存".into());
-    };
-    match obj.get("preferences") {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(raw)) => decode(raw)
+    match storage.get("preferences") {
+        None => Ok(None),
+        Some(raw) => decode(raw)
             .map(Some)
             .map_err(|err| format!("偏好设置解析失败，已暂停自动保存：{err}")),
-        Some(_) => Err("本地设置中的 preferences 字段格式异常，已暂停自动保存".into()),
     }
 }
 
@@ -1236,6 +1238,12 @@ mod storage_guard_tests {
         assert!(inspect_storage_preferences(&path).is_err());
 
         std::fs::write(&path, br#"{"preferences": 123}"#).unwrap();
+        assert!(inspect_storage_preferences(&path).is_err());
+
+        std::fs::write(&path, br#"{"other_key": 123}"#).unwrap();
+        assert!(inspect_storage_preferences(&path).is_err());
+
+        std::fs::write(&path, br#"{"preferences": null}"#).unwrap();
         assert!(inspect_storage_preferences(&path).is_err());
 
         std::fs::write(&path, br#"{"preferences": "{bad"}"#).unwrap();
@@ -1540,7 +1548,10 @@ mod storage_guard_tests {
             Some(FACTORY_RESET_MARKER_VALUE)
         );
 
-        // 5. 只读保护状态下，storage_set_item / storage_remove_item 必须拒绝修改磁盘。
+        // 5. 只读保护状态下，storage_get_item / storage_set_item / storage_remove_item 均必须拦截，
+        // 避免读路径触碰底层 FileStorage 触发损坏文件静默改名。
+        #[cfg(any(windows, target_os = "macos"))]
+        let _serial = crate::settings_ext::test_data_root_lock();
         struct ReadonlyGuard(bool);
         impl Drop for ReadonlyGuard {
             fn drop(&mut self) {
@@ -1549,6 +1560,7 @@ mod storage_guard_tests {
         }
         let _guard = ReadonlyGuard(is_storage_corrupt_readonly());
         set_storage_corrupt_readonly(true);
+        assert!(storage_get_item("any_key").is_err());
         assert!(storage_set_item("any_key", "val").is_err());
         assert!(storage_remove_item("any_key").is_err());
 

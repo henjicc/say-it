@@ -201,6 +201,7 @@ pub(crate) struct LearnedRule {
     pub confirmed_count: u32,
     pub negative_count: u32,
     pub created_at: i64,
+    pub updated_at: Option<i64>,
     pub last_used_at: Option<i64>,
     pub seen_apps: Vec<String>,
 }
@@ -221,6 +222,7 @@ impl Default for LearnedRule {
             confirmed_count: 1,
             negative_count: 0,
             created_at: Local::now().timestamp(),
+            updated_at: None,
             last_used_at: None,
             seen_apps: Vec::new(),
         }
@@ -229,7 +231,12 @@ impl Default for LearnedRule {
 
 impl LearnedRule {
     pub fn effective_ts(&self) -> i64 {
-        self.last_used_at.unwrap_or(self.created_at)
+        [self.last_used_at, self.updated_at]
+            .into_iter()
+            .flatten()
+            .filter(|&ts| ts > 0)
+            .max()
+            .unwrap_or(self.created_at)
     }
 
     pub fn matches_app(&self, app_name: &str) -> bool {
@@ -367,8 +374,23 @@ pub(crate) fn delete_history_wav(filename: &str) {
     }
 }
 
+/// 设置处于只读保护时，内存中的保留天数只是回退默认值而非用户真实设置；
+/// 统一在此关闭启动、24 小时定时与插入新记录路径的自动过期清理（不影响用户主动删除）。
+fn auto_prune_allowed() -> bool {
+    !crate::settings::is_storage_corrupt_readonly()
+}
+
 fn is_expired_record(record: &Record, cutoff: i64) -> bool {
-    !record.transient && record.created_at > 0 && record.created_at < cutoff
+    auto_prune_allowed() && !record.transient && record.created_at > 0 && record.created_at < cutoff
+}
+
+fn retain_unexpired_learned_rules(rules: &mut Vec<LearnedRule>, cutoff: i64) -> bool {
+    if !auto_prune_allowed() {
+        return false;
+    }
+    let before = rules.len();
+    rules.retain(|r| r.effective_ts() <= 0 || r.effective_ts() >= cutoff);
+    rules.len() != before
 }
 
 fn retain_unexpired_records(items: &mut Vec<Record>, cutoff: i64) -> (bool, Vec<String>) {
@@ -894,7 +916,11 @@ impl History {
                     dirty_totals = true;
                 }
                 // 首次从旧 NSH Storage 一次性平滑迁移至 SQLite WAL。
-                if writable && items.is_empty() && learned.is_empty() {
+                if writable
+                    && items.is_empty()
+                    && learned.is_empty()
+                    && !crate::settings::is_storage_corrupt_readonly()
+                {
                     if let Ok(Some(raw)) = crate::settings::storage_get_item(KEY)
                         && let Ok(mut old_items) = serde_json::from_str::<Vec<Record>>(&raw)
                     {
@@ -949,9 +975,7 @@ impl History {
                         dirty_records,
                     );
                     let learn_cutoff = cutoff_ts(learning_days);
-                    let before_learn = learned.len();
-                    learned.retain(|r| r.effective_ts() <= 0 || r.effective_ts() >= learn_cutoff);
-                    if learned.len() != before_learn {
+                    if retain_unexpired_learned_rules(&mut learned, learn_cutoff) {
                         dirty_rules = true;
                     }
                     // 迁移旧版多词对合并规则为独立单词对规则，确保与按词对去重与独立管理语义一致。
@@ -976,6 +1000,7 @@ impl History {
                                         confirmed_count: rule.confirmed_count,
                                         negative_count: rule.negative_count,
                                         created_at: rule.created_at,
+                                        updated_at: rule.updated_at,
                                         last_used_at: rule.last_used_at,
                                         seen_apps: rule.seen_apps.clone(),
                                     };
@@ -1321,9 +1346,9 @@ impl History {
     pub fn prune_learned(self, learning_retention_days: u32, message: Signal<String>) {
         let cutoff = cutoff_ts(learning_retention_days);
         let mut rules = self.learned.get_untracked();
-        let before = rules.len();
-        rules.retain(|r| r.effective_ts() <= 0 || r.effective_ts() >= cutoff);
-        if rules.len() != before && self.save_learned(&rules, true, message) {
+        if retain_unexpired_learned_rules(&mut rules, cutoff)
+            && self.save_learned(&rules, true, message)
+        {
             self.learned.set(rules);
         }
     }
@@ -1421,6 +1446,7 @@ impl History {
                     if rule.negative_count >= AUTO_DISABLE_NEGATIVE_THRESHOLD {
                         rule.active = false;
                     }
+                    rule.updated_at = Some(Local::now().timestamp());
                     rules_dirty = true;
                 }
             }
@@ -1717,6 +1743,7 @@ impl History {
         for rule in &mut rules {
             if used_ids.contains(&rule.id) {
                 rule.last_used_at = Some(now);
+                rule.updated_at = Some(now);
                 changed = true;
             }
         }
@@ -1973,6 +2000,7 @@ fn backfill_legacy_json_rules(items: &[Record], learned: &mut Vec<LearnedRule>) 
                     confirmed_count: u32::from(is_manual),
                     negative_count: 0,
                     created_at: item.created_at,
+                    updated_at: None,
                     last_used_at: None,
                     seen_apps: Vec::new(),
                 };
@@ -2038,6 +2066,7 @@ fn merge_learned_rules_in_mem(
             if origin == "manual" {
                 existing.confirmed_count = existing.confirmed_count.saturating_add(1);
             }
+            existing.updated_at = Some(Local::now().timestamp().max(created_at));
             existing.note_app(app_name);
         } else {
             let mut rule = LearnedRule {
@@ -2054,6 +2083,7 @@ fn merge_learned_rules_in_mem(
                 confirmed_count: if origin == "manual" { 1 } else { 0 },
                 negative_count: 0,
                 created_at,
+                updated_at: Some(created_at),
                 last_used_at: None,
                 seen_apps: Vec::new(),
             };
@@ -2827,6 +2857,7 @@ fn learning(s: Studio) -> View {
                                                 r.scope = "global".into();
                                                 r.scope_locked_app = false;
                                             }
+                                            r.updated_at = Some(Local::now().timestamp());
                                             if s.history.save_learned(&rules, true, s.message) {
                                                 s.history.learned.set(rules);
                                             }
@@ -2859,6 +2890,7 @@ fn learning(s: Studio) -> View {
                                                 r.confirmed_count =
                                                     r.confirmed_count.saturating_add(1);
                                             }
+                                            r.updated_at = Some(Local::now().timestamp());
                                             if s.history.save_learned(&rules, true, s.message) {
                                                 s.history.learned.set(rules);
                                             }
@@ -3739,6 +3771,7 @@ mod tests {
 
     #[test]
     fn expired_cleanup_preserves_records_and_wav_when_db_write_fails_and_deletes_after_success() {
+        let _serial = crate::settings_ext::test_data_root_lock();
         let dir = std::env::temp_dir().join(format!("sayit-hist-prune-{}", Uuid::new_v4()));
         let audio_dir = dir.join("history-audio");
         std::fs::create_dir_all(&audio_dir).unwrap();
@@ -3782,6 +3815,69 @@ mod tests {
         let loaded = crate::history_db::load_from(&dir);
         assert_eq!(loaded.records.len(), 1);
         assert_eq!(loaded.records[0].id, fresh.id);
+
+        crate::history_db::wal_checkpoint_truncate(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_protection_blocks_auto_prune_of_records_wav_and_rules_while_keeping_updated_at_semantics() {
+        let _serial = crate::settings_ext::test_data_root_lock();
+        struct ReadonlyRestore(bool);
+        impl Drop for ReadonlyRestore {
+            fn drop(&mut self) {
+                crate::settings::set_storage_corrupt_readonly(self.0);
+            }
+        }
+        let _restore = ReadonlyRestore(crate::settings::is_storage_corrupt_readonly());
+
+        let dir = std::env::temp_dir().join(format!("sayit-hist-ro-prune-{}", Uuid::new_v4()));
+        let audio_dir = dir.join("history-audio");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+
+        let now = Local::now().timestamp();
+        let mut old_rec = Record::new("语音输入", "已完成", "60天前重要记录".into());
+        old_rec.mark_persisted();
+        old_rec.created_at = now - 60 * 86_400;
+        old_rec.audio_file =
+            save_history_wav_in_dir(&audio_dir, old_rec.id, &[100i16; 160]).expect("old wav");
+        let old_wav = audio_dir.join(&old_rec.audio_file);
+        crate::history_db::save_all_records(&dir, &[old_rec.clone()]).unwrap();
+
+        let old_rule_edited = LearnedRule {
+            pairs: vec![("旧词".into(), "新词".into())],
+            created_at: now - 220 * 86_400,
+            updated_at: Some(now - 5 * 86_400),
+            last_used_at: None,
+            ..Default::default()
+        };
+        let old_rule_stale = LearnedRule {
+            pairs: vec![("过期词".into(), "删掉".into())],
+            created_at: now - 220 * 86_400,
+            updated_at: Some(now - 200 * 86_400),
+            last_used_at: None,
+            ..Default::default()
+        };
+
+        // 只读保护态：自动清理入口一律不删过期记录、录音与过期规则。
+        crate::settings::set_storage_corrupt_readonly(true);
+        let mut items = vec![old_rec.clone()];
+        let mut rules = vec![old_rule_edited.clone(), old_rule_stale.clone()];
+        assert!(!is_expired_record(&old_rec, cutoff_ts(30)));
+        assert_eq!(
+            persist_pruned_records_in_dir(&dir, &mut items, cutoff_ts(30), false),
+            Ok(false)
+        );
+        assert_eq!(items.len(), 1);
+        assert!(old_wav.is_file());
+        assert!(!retain_unexpired_learned_rules(&mut rules, cutoff_ts(180)));
+        assert_eq!(rules.len(), 2);
+
+        // 解除只读保护后：180天前创建但近期编辑过的规则保留，未编辑过的真正过期规则才清理。
+        crate::settings::set_storage_corrupt_readonly(false);
+        assert!(retain_unexpired_learned_rules(&mut rules, cutoff_ts(180)));
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, old_rule_edited.id);
 
         crate::history_db::wal_checkpoint_truncate(&dir);
         let _ = std::fs::remove_dir_all(&dir);

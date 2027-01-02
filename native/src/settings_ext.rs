@@ -749,8 +749,11 @@ fn probe_dir_writable(dir: &Path) -> Result<(), String> {
 }
 
 /// 按隔离模式校验数据根有效性：
-/// - 所有模式均拒绝相对路径、任何祖先或自身的符号链接/目录联接点与非目录路径；
-/// - `beta_isolated == true` 时额外禁止正式版目录名/持久化特征文件，并要求 `.sayit-nsh-beta-root.json` 归属标记。
+/// - 所有模式均拒绝相对路径与非目录路径；
+/// - `beta_isolated == true` 时额外拒绝任何祖先或自身的符号链接/目录联接点、禁止正式版目录名/特征文件，
+///   并要求 `.sayit-nsh-beta-root.json` 归属标记；
+/// - 正式版（`beta_isolated == false`）对已配置的 `data-root.json` 兼容旧版 v2.2.12，允许指向有效目录的
+///   符号链接/目录联接点并规范化为真实路径返回。
 fn verify_owned_root_for_mode(
     root: &Path,
     default_root: &Path,
@@ -760,11 +763,19 @@ fn verify_owned_root_for_mode(
     if !root.is_absolute() || (beta_isolated && path_is_production_dir(root)) {
         return Err("数据目录非法或指向正式版目录，已拒绝".into());
     }
-    verify_no_link_in_ancestors_for_mode(root, beta_isolated)?;
-    let meta =
-        std::fs::symlink_metadata(root).map_err(|_| "数据目录不存在或无法访问".to_string())?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err("数据目录是符号链接、联接点或非目录，已拒绝".into());
+    if beta_isolated {
+        verify_no_link_in_ancestors_for_mode(root, true)?;
+        let meta =
+            std::fs::symlink_metadata(root).map_err(|_| "数据目录不存在或无法访问".to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("数据目录是符号链接、联接点或非目录，已拒绝".into());
+        }
+    } else {
+        let meta =
+            std::fs::metadata(root).map_err(|_| "数据目录不存在或无法访问".to_string())?;
+        if !meta.is_dir() {
+            return Err("数据目录不是有效文件夹，已拒绝".into());
+        }
     }
     let canon = std::fs::canonicalize(root)
         .map(strip_verbatim)
@@ -989,8 +1000,11 @@ pub(crate) fn effective_data_dir() -> Option<PathBuf> {
 
 pub(crate) fn load_data_root_status(default_root: &Path, active_root: &Path) -> DataRootStatus {
     let configured = read_configured_root(default_root);
-    let is_custom = !path_eq(&configured, default_root);
-    let mismatch = !path_eq(active_root, &configured);
+    let canon_default = canonical_or_lexical(default_root);
+    let canon_active = canonical_or_lexical(active_root);
+    let canon_configured = canonical_or_lexical(&configured);
+    let is_custom = !path_eq(&canon_configured, &canon_default);
+    let mismatch = !path_eq(&canon_active, &canon_configured);
     // 若配置指向的外置目录已拔出或未通过归属/安全校验，启动已自动回退到默认目录；
     // 此时绝不能永久锁定 UI，允许用户重新选择目录或一键「恢复默认位置」清理失效指针。
     let (restart_required, fallback_notice) = if mismatch
@@ -4184,7 +4198,9 @@ pub fn watch_updates(s: Studio) {
             if s.exiting.get() {
                 break;
             }
-            if s.prefs.with_untracked(|p| p.updater.auto_check)
+            if s.can_save.get_untracked()
+                && !crate::settings::is_storage_corrupt_readonly()
+                && s.prefs.with_untracked(|p| p.updater.auto_check)
                 && !s.update_check.with_untracked(|u| {
                     u.checking || u.rollback.downloading || u.rollback.launching
                 })
@@ -8209,6 +8225,37 @@ mod tests {
             assert!(formal_status.is_custom);
             assert!(!formal_status.restart_required);
             assert!(formal_status.fallback_notice.is_none());
+
+            // 正式版 data-root.json 指向有效目录联接点/符号链接时同样沿用（对齐 v2.2.12）
+            #[cfg(windows)]
+            {
+                let formal_junc = formal_parent.join("SayItLink");
+                let ok = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        formal_junc.to_string_lossy().as_ref(),
+                        formal_data.to_string_lossy().as_ref(),
+                    ])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok {
+                    let jptr = serde_json::to_vec_pretty(&PointerFile {
+                        root: formal_junc.to_string_lossy().into_owned(),
+                    })
+                    .unwrap();
+                    std::fs::write(default_root.join(POINTER_FILE), jptr).unwrap();
+                    let resolved = resolve_initial_active_root(&default_root);
+                    assert_eq!(resolved, canonical_or_lexical(&formal_data));
+                    let jstatus = load_data_root_status(&default_root, &resolved);
+                    assert!(jstatus.is_custom);
+                    assert!(!jstatus.restart_required);
+                    assert!(jstatus.fallback_notice.is_none());
+                    let _ = std::fs::remove_dir(&formal_junc);
+                }
+            }
+
             std::fs::remove_file(default_root.join(POINTER_FILE)).unwrap();
             let _ = std::fs::remove_dir_all(&formal_parent);
         }

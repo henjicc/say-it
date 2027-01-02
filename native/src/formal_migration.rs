@@ -844,12 +844,17 @@ fn repair_v7_cloud_asr(target: &mut Value, fresh: &Value, state: &Value, has_v7_
     set_value(target, &["online_asr", "Captions"], Value::String(resolved));
 }
 
-/// 解析指定目录下的 `data-root.json` 指针；指针有效且指向非符号链接的绝对目录时返回目标路径；
-/// 若指针文件存在但指向的自定义目录当前离线/不可访问，返回明确错误以阻止永久写入 `"no-formal-state"`。
+/// 解析指定目录下的 `data-root.json` 指针，与旧版 v2.2.12 保持语义一致：
+/// - 旧版仅检查 `root.is_absolute() && root.is_dir()`（会跟随指向有效目录的符号链接/目录联接点）；
+/// - 指向有效目录的绝对路径（含符号链接/联接点）规范化为真实目录返回，保证旧版能用的新版同样能用；
+/// - 指针文件异常、相对路径、悬空链接、非目录或目标目录/盘符暂不可访问时返回明确错误，
+///   让启动进入只读保护并提示，绝不静默返回 `Ok(None)` 写入 `"no-formal-state"` 标记。
 fn resolve_data_root_pointer(base: &Path) -> Result<Option<PathBuf>, String> {
     let pointer_path = base.join("data-root.json");
     match std::fs::symlink_metadata(&pointer_path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Ok(None),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(
+            "正式版数据目录指针（data-root.json）不是有效普通文件，已暂停迁移".into(),
+        ),
         Ok(_) => {
             let bytes = std::fs::read(&pointer_path)
                 .map_err(|e| format!("读取正式版数据目录指针失败：{e}"))?;
@@ -861,32 +866,38 @@ fn resolve_data_root_pointer(base: &Path) -> Result<Option<PathBuf>, String> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return Ok(None);
+                return Err(
+                    "正式版数据目录指针（data-root.json）缺少有效的 root 路径，已暂停迁移".into(),
+                );
             };
             let candidate = PathBuf::from(root);
             if !candidate.is_absolute() {
-                return Ok(None);
+                return Err(format!(
+                    "正式版数据目录指针不是有效的绝对路径（{}），请检查 data-root.json 后重试",
+                    candidate.display()
+                ));
             }
-            if crate::settings_ext::verify_no_link_in_ancestors_for_mode(&candidate, false).is_err()
-            {
-                return Ok(None);
-            }
-            let meta = std::fs::symlink_metadata(&candidate).map_err(|e| {
+            let meta = std::fs::metadata(&candidate).map_err(|e| {
                 format!(
                     "正式版自定义数据目录当前不可访问（{}）：{e}。请确认目录存在或外置磁盘已连接后重试",
                     candidate.display()
                 )
             })?;
-            if meta.file_type().is_symlink() {
-                return Ok(None);
-            }
             if !meta.is_dir() {
                 return Err(format!(
                     "正式版自定义数据目录不是有效文件夹（{}）",
                     candidate.display()
                 ));
             }
-            Ok(Some(candidate))
+            let canon = std::fs::canonicalize(&candidate)
+                .map(crate::settings_ext::strip_verbatim)
+                .map_err(|e| {
+                    format!(
+                        "无法解析正式版自定义数据目录真实路径（{}）：{e}",
+                        candidate.display()
+                    )
+                })?;
+            Ok(Some(canon))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("读取正式版数据目录指针属性失败：{error}")),
@@ -928,10 +939,10 @@ fn read_formal_state_from_dir(root: &Path) -> Result<Option<Value>, String> {
     if !root.is_absolute() {
         return Ok(None);
     }
-    let Ok(dir_meta) = std::fs::symlink_metadata(root) else {
+    let Ok(dir_meta) = std::fs::metadata(root) else {
         return Ok(None);
     };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    if !dir_meta.is_dir() {
         return Ok(None);
     }
     let canon = std::fs::canonicalize(root)
@@ -997,13 +1008,13 @@ fn formal_data_dir_with_legacy(
         return has_regular_state_file(&isolated).then_some(isolated);
     }
     if let Some(active) = active_dir {
-        if has_regular_state_file(&active) {
-            return Some(active);
-        }
         if let Ok(Some(relocated)) = resolve_data_root_pointer(&active)
             && has_regular_state_file(&relocated)
         {
             return Some(relocated);
+        }
+        if has_regular_state_file(&active) {
+            return Some(active);
         }
     }
     for root in [default_dir, legacy_default_dir].into_iter().flatten() {
@@ -1037,12 +1048,12 @@ fn read_formal_state_with_legacy(
         return read_formal_state_from_dir(&isolated);
     }
     if let Some(active) = active_dir {
-        if let Some(state) = read_formal_state_from_dir(&active)? {
-            return Ok(Some(state));
-        }
         if let Some(relocated) = resolve_data_root_pointer(&active)?
             && let Some(state) = read_formal_state_from_dir(&relocated)?
         {
+            return Ok(Some(state));
+        }
+        if let Some(state) = read_formal_state_from_dir(&active)? {
             return Ok(Some(state));
         }
     }
@@ -9313,7 +9324,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_data_root_pointer_rejects_link_ancestors() {
+    fn resolve_data_root_pointer_matches_legacy_for_links_and_errors_on_relative_or_broken() {
         let base_tmp = std::env::temp_dir().join(format!(
             "sayit-formal-ptr-link-{}",
             uuid::Uuid::new_v4().simple()
@@ -9323,7 +9334,34 @@ mod tests {
         let ptr_host = base_tmp.join("ptr-host");
         std::fs::create_dir_all(&child_dir).unwrap();
         std::fs::create_dir_all(&ptr_host).unwrap();
+        std::fs::write(
+            child_dir.join("say-it-state.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "app_settings": { "uiPrefs": { "locale": "en" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let expected_child = crate::settings_ext::strip_verbatim(
+            std::fs::canonicalize(&child_dir).unwrap(),
+        );
 
+        // 1. 相对路径与空路径在旧版均不可用，必须返回 Err（进入只读保护，绝不写 no-formal-state）
+        std::fs::write(
+            ptr_host.join("data-root.json"),
+            br#"{"root":"relative/SayItData"}"#,
+        )
+        .unwrap();
+        assert!(resolve_data_root_pointer(&ptr_host).is_err());
+        assert!(
+            read_formal_state_with(None, Some(ptr_host.clone()), Some(ptr_host.clone())).is_err()
+        );
+
+        std::fs::write(ptr_host.join("data-root.json"), br#"{"root":"   "}"#).unwrap();
+        assert!(resolve_data_root_pointer(&ptr_host).is_err());
+
+        // 2. 有效符号链接/目录联接点（旧版 is_dir() 可正常使用）：新版必须同样解析到真实目录并可读出旧状态；
+        // 目标被移除形成悬空链接时必须返回 Err，恢复后可重新读取。
         #[cfg(windows)]
         {
             let junc_link = base_tmp.join("junc-parent");
@@ -9346,7 +9384,54 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap();
-                assert!(resolve_data_root_pointer(&ptr_host).unwrap().is_none());
+                assert_eq!(
+                    resolve_data_root_pointer(&ptr_host).unwrap().as_deref(),
+                    Some(expected_child.as_path())
+                );
+                let state = read_formal_state_with(None, None, Some(ptr_host.clone()))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    state
+                        .pointer("/app_settings/uiPrefs/locale")
+                        .and_then(Value::as_str),
+                    Some("en")
+                );
+
+                // 目标本身是联接点也同样可用；目标离线（悬空）时报错，恢复后可再次解析
+                let direct_junc = base_tmp.join("junc-direct");
+                let status2 = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        direct_junc.to_string_lossy().as_ref(),
+                        child_dir.to_string_lossy().as_ref(),
+                    ])
+                    .status();
+                if status2.is_ok_and(|s| s.success()) {
+                    std::fs::write(
+                        ptr_host.join("data-root.json"),
+                        serde_json::to_vec(&serde_json::json!({
+                            "root": direct_junc.to_string_lossy()
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        resolve_data_root_pointer(&ptr_host).unwrap().as_deref(),
+                        Some(expected_child.as_path())
+                    );
+                    let moved_away = base_tmp.join("real-offline");
+                    std::fs::rename(&real_dir, &moved_away).unwrap();
+                    assert!(resolve_data_root_pointer(&ptr_host).is_err());
+                    std::fs::rename(&moved_away, &real_dir).unwrap();
+                    assert_eq!(
+                        resolve_data_root_pointer(&ptr_host).unwrap().as_deref(),
+                        Some(expected_child.as_path())
+                    );
+                    let _ = std::fs::remove_dir(&direct_junc);
+                }
                 let _ = std::fs::remove_dir(&junc_link);
             }
         }
@@ -9363,7 +9448,18 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap();
-                assert!(resolve_data_root_pointer(&ptr_host).unwrap().is_none());
+                assert_eq!(
+                    resolve_data_root_pointer(&ptr_host).unwrap().as_deref(),
+                    Some(expected_child.as_path())
+                );
+                let moved_away = base_tmp.join("real-offline");
+                std::fs::rename(&real_dir, &moved_away).unwrap();
+                assert!(resolve_data_root_pointer(&ptr_host).is_err());
+                std::fs::rename(&moved_away, &real_dir).unwrap();
+                assert_eq!(
+                    resolve_data_root_pointer(&ptr_host).unwrap().as_deref(),
+                    Some(expected_child.as_path())
+                );
                 let _ = std::fs::remove_file(&sym_link);
             }
         }

@@ -1811,7 +1811,9 @@ impl Manager {
             let _ = crate::settings_ext::effective_data_dir();
             manager.extra_installed.set(scan_extra_installed());
             manager.extra_manifests.set(scan_extra_manifests());
-            if prefs.with_untracked(|p| p.updater.auto_check) {
+            if !crate::settings::is_storage_corrupt_readonly()
+                && prefs.with_untracked(|p| p.updater.auto_check)
+            {
                 manager.refresh_online_catalog();
             }
         }
