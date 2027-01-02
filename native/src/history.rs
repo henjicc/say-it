@@ -384,14 +384,59 @@ pub(crate) fn history_wav_path(filename: &str) -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
-pub(crate) fn delete_history_wav(filename: &str) {
+fn delete_history_wav_in_dir(dir: &std::path::Path, filename: &str) {
     let trimmed = filename.trim();
     if trimmed.is_empty() || trimmed.contains(['\\', '/', ':']) {
         return;
     }
+    let _ = std::fs::remove_file(dir.join(trimmed));
+}
+
+pub(crate) fn delete_history_wav(filename: &str) {
     if let Some(dir) = history_audio_dir() {
-        let _ = std::fs::remove_file(dir.join(trimmed));
+        delete_history_wav_in_dir(&dir, filename);
     }
+}
+
+fn is_expired_record(record: &Record, cutoff: i64) -> bool {
+    !record.transient && record.created_at > 0 && record.created_at < cutoff
+}
+
+fn retain_unexpired_records(items: &mut Vec<Record>, cutoff: i64) -> (bool, Vec<String>) {
+    let mut pruned_any = false;
+    let mut expired_audio = Vec::new();
+    items.retain(|record| {
+        let expired = is_expired_record(record, cutoff);
+        if expired {
+            pruned_any = true;
+            if !record.audio_file.is_empty() {
+                expired_audio.push(record.audio_file.clone());
+            }
+        }
+        !expired
+    });
+    (pruned_any, expired_audio)
+}
+
+/// 过期清理必须先写库成功再删录音，写库失败时保留记录与磁盘 WAV。
+fn persist_pruned_records_in_dir(
+    dir: &std::path::Path,
+    items: &mut Vec<Record>,
+    cutoff: i64,
+    force_save: bool,
+) -> Result<bool, String> {
+    let mut next = items.clone();
+    let (pruned_any, expired_audio) = retain_unexpired_records(&mut next, cutoff);
+    if !pruned_any && !force_save {
+        return Ok(false);
+    }
+    crate::history_db::save_all_records(dir, &next)?;
+    *items = next;
+    let audio_dir = dir.join("history-audio");
+    for wav in &expired_audio {
+        delete_history_wav_in_dir(&audio_dir, wav);
+    }
+    Ok(pruned_any)
 }
 
 fn cleanup_stale_wav_temps() {
@@ -637,6 +682,13 @@ impl Record {
     pub(crate) fn is_learnable_kind(&self) -> bool {
         self.kind == Page::Dictation.name() || self.kind == crate::engine::Task::Edit.usage()
     }
+    pub(crate) fn primary_text(&self) -> &str {
+        if self.text.trim().is_empty() && !self.source.trim().is_empty() {
+            &self.source
+        } else {
+            &self.text
+        }
+    }
     pub fn edit(&mut self, next: String) {
         self.edit_with_learning(next, true);
     }
@@ -663,7 +715,8 @@ impl Record {
         allow_learning: bool,
         manual_confirm: bool,
     ) {
-        if self.text == next && !self.original.is_empty() {
+        let unchanged = self.primary_text() == next;
+        if unchanged && !self.original.is_empty() {
             if manual_confirm {
                 self.final_text_source = "manual".into();
                 self.final_text_confidence = "confirmed".into();
@@ -695,11 +748,15 @@ impl Record {
             }
             return;
         }
-        if self.text == next {
+        if unchanged {
             return;
         }
         if self.original.is_empty() {
-            self.original = std::mem::take(&mut self.text);
+            self.original = if self.text.trim().is_empty() && !self.source.trim().is_empty() {
+                self.source.clone()
+            } else {
+                std::mem::take(&mut self.text)
+            };
         }
         self.text = next;
         if self.original == self.text {
@@ -916,18 +973,12 @@ impl History {
                 // 过期清理
                 if writable {
                     cleanup_stale_wav_temps();
-                    let cutoff = cutoff_ts(retention_days);
-                    let before_len = items.len();
-                    items.retain(|r| {
-                        let expired = !r.transient && r.created_at > 0 && r.created_at < cutoff;
-                        if expired {
-                            delete_history_wav(&r.audio_file);
-                        }
-                        !expired
-                    });
-                    if items.len() != before_len {
-                        dirty_records = true;
-                    }
+                    let _ = persist_pruned_records_in_dir(
+                        &dir,
+                        &mut items,
+                        cutoff_ts(retention_days),
+                        dirty_records,
+                    );
                     let learn_cutoff = cutoff_ts(learning_days);
                     let before_learn = learned.len();
                     learned.retain(|r| r.effective_ts() <= 0 || r.effective_ts() >= learn_cutoff);
@@ -974,9 +1025,6 @@ impl History {
                         }
                         learned = migrated;
                         dirty_rules = true;
-                    }
-                    if dirty_records {
-                        let _ = crate::history_db::save_all_records(&dir, &items);
                     }
                     if dirty_rules {
                         let _ = crate::history_db::save_all_rules(&dir, &learned);
@@ -1118,6 +1166,20 @@ impl History {
         }
         true
     }
+    fn commit_items_in_memory(&self, items: Vec<Record>) {
+        let days = self
+            .prefs
+            .with_untracked(|p| p.history_prefs.learning_retention_days);
+        if !self.profile.draft.with_untracked(String::is_empty)
+            && self.evidence_untracked(days)
+                != self
+                    .learned
+                    .with_untracked(|l| expression::Evidence::collect_from(&items, l, days))
+        {
+            self.clear_expression_draft();
+        }
+        self.items.set(items);
+    }
     fn commit(&self, items: Vec<Record>, write: bool, message: Signal<String>) -> bool {
         if write {
             if !self.writable {
@@ -1133,18 +1195,52 @@ impl History {
                 return false;
             }
         }
-        let days = self
-            .prefs
-            .with_untracked(|p| p.history_prefs.learning_retention_days);
-        if !self.profile.draft.with_untracked(String::is_empty)
-            && self.evidence_untracked(days)
-                != self
-                    .learned
-                    .with_untracked(|l| expression::Evidence::collect_from(&items, l, days))
-        {
-            self.clear_expression_draft();
+        self.commit_items_in_memory(items);
+        true
+    }
+    fn commit_with_expired_cleanup(
+        &self,
+        mut items: Vec<Record>,
+        retention_days: u32,
+        upsert_entry: Option<&Record>,
+        message: Signal<String>,
+    ) -> bool {
+        let cutoff = cutoff_ts(retention_days);
+        let has_expired = items.iter().any(|record| is_expired_record(record, cutoff));
+        if !has_expired {
+            let Some(entry) = upsert_entry else {
+                return false;
+            };
+            if !self.writable {
+                message.set("听写历史不可写，未修改已有记录".into());
+                return false;
+            }
+            let Some(dir) = history_dir() else {
+                message.set("找不到历史数据目录".into());
+                return false;
+            };
+            if let Err(e) = crate::history_db::upsert_record(&dir, entry) {
+                message.set(format!("历史保存失败：{e}"));
+                return false;
+            }
+            self.commit_items_in_memory(items);
+            return true;
         }
-        self.items.set(items);
+        if !self.writable {
+            message.set("听写历史不可写，未修改已有记录".into());
+            return false;
+        }
+        let Some(dir) = history_dir() else {
+            message.set("找不到历史数据目录".into());
+            return false;
+        };
+        if let Err(e) =
+            persist_pruned_records_in_dir(&dir, &mut items, cutoff, upsert_entry.is_some())
+        {
+            message.set(format!("历史保存失败：{e}"));
+            return false;
+        }
+        self.commit_items_in_memory(items);
         true
     }
     pub fn record_usage(self, text: &str, spoken_ms: u64, persist: bool) {
@@ -1209,47 +1305,24 @@ impl History {
     ) -> Uuid {
         let id = entry.id;
         entry.transient = !persist;
-        let cutoff = cutoff_ts(retention_days);
         let mut items = self.items.get_untracked();
         let entry_for_db = entry.clone();
         items.insert(0, entry);
-        let mut pruned_any = false;
-        items.retain(|record| {
-            let expired = !record.transient && record.created_at > 0 && record.created_at < cutoff;
-            if expired {
-                delete_history_wav(&record.audio_file);
-                pruned_any = true;
-            }
-            !expired
-        });
-        if persist && self.writable && !pruned_any {
-            if let Some(dir) = history_dir() {
-                if let Err(e) = crate::history_db::upsert_record(&dir, &entry_for_db) {
-                    message.set(format!("历史保存失败：{e}"));
-                    return id;
-                }
-            }
-            self.items.set(items);
+        if persist {
+            let _ = self.commit_with_expired_cleanup(
+                items,
+                retention_days,
+                Some(&entry_for_db),
+                message,
+            );
         } else {
-            let _ = self.commit(items, persist, message);
+            let _ = self.commit(items, false, message);
         }
         id
     }
     pub fn prune_expired(self, retention_days: u32, message: Signal<String>) {
-        let cutoff = cutoff_ts(retention_days);
-        let mut items = self.items.get_untracked();
-        let mut write = false;
-        items.retain(|record| {
-            let expired = !record.transient && record.created_at > 0 && record.created_at < cutoff;
-            if expired {
-                delete_history_wav(&record.audio_file);
-                write = true;
-            }
-            !expired
-        });
-        if write {
-            self.commit(items, true, message);
-        }
+        let items = self.items.get_untracked();
+        let _ = self.commit_with_expired_cleanup(items, retention_days, None, message);
     }
     pub fn prune_learned(self, learning_retention_days: u32, message: Signal<String>) {
         let cutoff = cutoff_ts(learning_retention_days);
@@ -2901,7 +2974,8 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
     let id = record.id;
     let editing = draft.id;
     let value = draft.text;
-    let current = record.text.clone();
+    let output_text = record.text.clone();
+    let primary = record.primary_text().to_owned();
     let timestamp = Local
         .timestamp_opt(record.created_at, 0)
         .single()
@@ -2974,7 +3048,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
         )
         .child(dynamic(move || {
             if editing.get() == Some(id) {
-                let old = current.clone();
+                let old = primary.clone();
                 return view()
                     .gap(px(8.))
                     .child(editor(
@@ -3010,29 +3084,29 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                             })),
                     );
             }
-            let copy = current.clone();
-            let retry_text = current.clone();
-            let edit = current.clone();
+            let copy = primary.clone();
+            let retry_text = output_text.clone();
+            let edit = primary.clone();
             let err_copy = err_text.clone();
-            let mut body = view().gap(px(6.)).child(if current.is_empty() {
+            let mut body = view().gap(px(6.)).child(if primary.is_empty() {
                 if !audio_file.is_empty() {
                     line("尚未产出文字，已保留录音（可回放或重新识别）", 13., t.subtle)
                 } else {
                     line("未获得识别文字", 13., t.fg)
                 }
             } else {
-                raw_line(current.clone(), 13., t.fg)
+                raw_line(primary.clone(), 13., t.fg)
             });
-            if !original.is_empty() && original != current {
-                body = body.child(render_diff_box(&original, &current));
+            if !original.is_empty() && original != primary {
+                body = body.child(render_diff_box(&original, &primary));
             }
             if !err_text.is_empty() {
                 body = body.child(line(err_text.clone(), 12., t.err));
             }
-            if !original.is_empty() && original != current {
+            if !original.is_empty() && original != primary {
                 body = body.child(disclosure(s, "系统输出", original.clone()));
             }
-            if !source.is_empty() && source != current && source != original {
+            if !source.is_empty() && source != primary && source != original {
                 body = body.child(disclosure(
                     s,
                     if dictation_kind { "识别原文" } else { "原始内容" },
@@ -3042,11 +3116,11 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
             if s.developer.get_untracked() && !smart_input.is_empty() {
                 body = body.child(disclosure(s, "智能处理输入", smart_input.clone()));
             }
-            if s.developer.get_untracked() && !smart_output.is_empty() && smart_output != current {
+            if s.developer.get_untracked() && !smart_output.is_empty() && smart_output != primary {
                 body = body.child(disclosure(s, "模型原始输出", smart_output.clone()));
             }
             if is_medium {
-                let confirm_text = current.clone();
+                let confirm_text = primary.clone();
                 body = body.child(
                     view()
                         .flex_row()
@@ -3134,14 +3208,18 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                         dictation_kind
                             && !audio_file.is_empty()
                             && !locked_status
-                            && (current.is_empty() || matches!(status.as_str(), "失败" | "已取消")),
+                            && (output_text.is_empty() || matches!(status.as_str(), "失败" | "已取消")),
                         |v| {
                             let wav = audio_file.clone();
                             let retranscribing = s.history.retranscribing;
                             v.child(dynamic(move || {
                                 let this_running = retranscribing.get() == Some(id);
-                                let other_busy = retranscribing.get().is_some()
-                                    || s.busy.get().is_some();
+                                let disabled = retranscribing.get().is_some()
+                                    || s.busy.get().is_some()
+                                    || s.file_busy.get().is_some()
+                                    || s.resetting.get()
+                                    || s.migrating_data_root.get()
+                                    || crate::settings_ext::is_data_root_op_active();
                                 let wav_name = wav.clone();
                                 button(
                                     if this_running { "识别中…" } else { "重新识别" },
@@ -3150,12 +3228,12 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                                         s.retranscribe_history_record(id, wav_name.clone());
                                     },
                                 )
-                                .disabled(other_busy)
+                                .disabled(disabled)
                             }))
                         },
                     )
                     .child({
-                        let no_text = current.is_empty();
+                        let no_text = primary.is_empty();
                         copy_button(move || copy.clone(), s.message).disabled(no_text)
                     })
                     .when(!err_copy.is_empty(), |v| {
@@ -3169,7 +3247,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                     })
                     .child({
                         let retry_app = app_name.clone();
-                        let no_text = current.is_empty();
+                        let no_text = output_text.is_empty();
                         button("重试注入", false, move || {
                             s.retry_history_injection(
                                 retry_text.clone(),
@@ -3179,7 +3257,7 @@ fn article(s: Studio, record: Record, draft: Draft) -> View {
                         .disabled(locked_status || no_text)
                     })
                     .child({
-                        let no_text = current.is_empty();
+                        let no_text = primary.is_empty();
                         button("修正", false, move || {
                             value.set(edit.clone());
                             editing.set(Some(id))
@@ -3650,5 +3728,76 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("开汇".into(), "开会".into())]
         );
+    }
+
+    #[test]
+    fn expired_cleanup_preserves_records_and_wav_when_db_write_fails_and_deletes_after_success() {
+        let dir = std::env::temp_dir().join(format!("sayit-hist-prune-{}", Uuid::new_v4()));
+        let audio_dir = dir.join("history-audio");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+
+        let mut expired = Record::new("语音输入", "已完成", "过期记录".into());
+        expired.mark_persisted();
+        expired.created_at = 1_700_000_000;
+        expired.audio_file =
+            save_history_wav_in_dir(&audio_dir, expired.id, &[120i16; 160]).expect("expired wav");
+
+        let mut fresh = Record::new("语音输入", "已完成", "有效记录".into());
+        fresh.mark_persisted();
+        fresh.created_at = 1_750_000_000;
+        fresh.audio_file =
+            save_history_wav_in_dir(&audio_dir, fresh.id, &[240i16; 160]).expect("fresh wav");
+
+        let expired_wav = audio_dir.join(&expired.audio_file);
+        let fresh_wav = audio_dir.join(&fresh.audio_file);
+        let cutoff = 1_740_000_000;
+        let mut items = vec![fresh.clone(), expired.clone()];
+
+        // 在数据库路径占位目录模拟写库失败：记录与磁盘 WAV 都必须完整保留。
+        let db_blocker = dir.join(crate::history_db::HISTORY_DB_FILE);
+        std::fs::create_dir(&db_blocker).unwrap();
+        assert!(persist_pruned_records_in_dir(&dir, &mut items, cutoff, false).is_err());
+        assert_eq!(items.len(), 2);
+        assert!(expired_wav.is_file());
+        assert!(fresh_wav.is_file());
+
+        // 解除写库阻塞后重试：先落库成功再删过期 WAV，未过期记录和 WAV 保留。
+        std::fs::remove_dir(&db_blocker).unwrap();
+        assert_eq!(
+            persist_pruned_records_in_dir(&dir, &mut items, cutoff, false),
+            Ok(true)
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, fresh.id);
+        assert!(!expired_wav.exists());
+        assert!(fresh_wav.is_file());
+
+        let loaded = crate::history_db::load_from(&dir);
+        assert_eq!(loaded.records.len(), 1);
+        assert_eq!(loaded.records[0].id, fresh.id);
+
+        crate::history_db::wal_checkpoint_truncate(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_only_record_falls_back_to_source_for_primary_text_and_manual_edit() {
+        let mut rec = Record::new("语音输入", "失败", String::new());
+        rec.source = "请发给侧试组".into();
+        assert_eq!(rec.primary_text(), "请发给侧试组");
+
+        // 未改动原文直接保存不应制造虚假修改或学习记录。
+        rec.edit_manual("请发给侧试组".into(), true);
+        assert!(rec.text.is_empty());
+        assert!(rec.original.is_empty());
+        assert_eq!(rec.learning, Learning::None);
+
+        // 基于回退原文手工修正后，原文本成为对比基线并正常提取学习规则。
+        rec.edit_manual("请发给测试组".into(), true);
+        assert_eq!(rec.primary_text(), "请发给测试组");
+        assert_eq!(rec.text, "请发给测试组");
+        assert_eq!(rec.original, "请发给侧试组");
+        assert_eq!(rec.learning, Learning::Active);
+        assert_eq!(rec.pairs, vec![("侧".into(), "测".into())]);
     }
 }
