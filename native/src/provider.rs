@@ -3389,7 +3389,7 @@ pub(crate) fn provider_display_name(p: &application::Preferences, pid: &str) -> 
 
 pub fn directory(s: Studio) -> View {
     view()
-        .child(group("模型来源"))
+        .child(group("模型来源").pt(px(0.)))
         .children(
             PROVIDERS
                 .into_iter()

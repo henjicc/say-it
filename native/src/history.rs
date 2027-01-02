@@ -2225,7 +2225,7 @@ fn deletion(s: Studio, id: Uuid) -> View {
         }))
 }
 
-pub const SETTINGS_DIALOG: (Page, usize) = (Page::Settings, 14);
+pub const SETTINGS_DIALOG: (Page, usize) = (Page::Settings, 15);
 
 fn danger_confirm_action(
     button_label: &'static str,
@@ -2305,7 +2305,7 @@ pub fn settings(s: Studio, pro: bool) -> View {
     cleanup(commit_excluded.clone());
 
     view()
-        .child(group("本地历史"))
+        .child(group("本地历史").when(!pro, |v| v.pt(px(0.))))
         .child(
             row(
                 "保存历史",

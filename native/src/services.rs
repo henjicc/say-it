@@ -4311,7 +4311,11 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                             .flex_wrap()
                             .items_center()
                             .gap(px(2.))
-                            .child(line("需要更多语音或翻译服务商？可前往", 12., t.subtle))
+                            .child(
+                                line("需要更多语音或翻译服务商？可前往", 12., t.subtle)
+                                    .min_w(px(0.))
+                                    .max_w(relative(1.)),
+                            )
                             .child(
                                 action("前往插件", move || {
                                     s.modal.set(None);
@@ -4320,13 +4324,18 @@ pub fn form(s: Studio, height: Signal<f32>) -> View {
                                         s.tab.set(crate::plugins::TAB);
                                     }
                                 })
+                                .flex_none()
                                 .px(px(2.))
                                 .h(px(20.))
                                 .child(
                                     line("插件", 12., t.accent).font_weight(FontWeight::MEDIUM),
                                 ),
                             )
-                            .child(line("一键安装官方扩展。", 12., t.subtle)),
+                            .child(
+                                line("一键安装官方扩展。", 12., t.subtle)
+                                    .min_w(px(0.))
+                                    .max_w(relative(1.)),
+                            ),
                     )
             } else {
                 let presets = acp_presets.get();

@@ -446,15 +446,19 @@ fn settings(s: Studio, pro: bool) -> View {
                     .items_center()
                     .flex_wrap()
                     .gap(px(6.))
-                    .child(line(
-                        if is_local_mode {
-                            "纯本地模式下无法使用云端同传"
-                        } else {
-                            "请先配置同传插件的 API Key"
-                        },
-                        12.,
-                        t.err,
-                    ))
+                    .child(
+                        line(
+                            if is_local_mode {
+                                "纯本地模式下无法使用云端同传"
+                            } else {
+                                "请先配置同传插件的 API Key"
+                            },
+                            12.,
+                            t.err,
+                        )
+                        .min_w(px(0.))
+                        .max_w(relative(1.)),
+                    )
                     .when(!is_local_mode, |v| {
                         v.child(
                             button("去填写", false, move || {

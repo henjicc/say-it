@@ -140,7 +140,10 @@ impl SimpleSettingsTab {
 pub fn tabs(page: Page) -> &'static [&'static str] {
     match page {
         Page::Dictation => &["按键听写", "智能润色", "悬浮球"],
-        Page::Captions => &["生成字幕", "实时字幕", "字幕编辑"],
+        Page::Captions => match crate::i18n::current() {
+            crate::i18n::Locale::En => &["Generate", "实时字幕", "字幕编辑"],
+            _ => &["生成字幕", "实时字幕", "字幕编辑"],
+        },
         Page::Transcript => &["上传文件", "实时录音"],
         Page::Assistant => &[
             "翻译输入",
@@ -1241,20 +1244,18 @@ fn render_usage_issue(s: Studio, issue: Option<UsageIssue>) -> AnyElement {
     };
     let t = theme();
     let color = if issue.is_err { t.err } else { t.subtle };
+    let msg = line(issue.text, 12., color);
+    let content = match issue.action {
+        Some((label, tab, custom)) => msg.child(link_button(label, move || {
+            s.active_custom_provider.set(custom.clone());
+            s.tab.set(tab);
+        })),
+        None => msg,
+    };
     view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(4.))
         .pb(px(6.))
         .role(AccessibilityRole::Summary)
-        .child(line(issue.text, 12., color))
-        .when_some(issue.action, |v, (label, tab, custom)| {
-            v.child(link_button(label, move || {
-                s.active_custom_provider.set(custom.clone());
-                s.tab.set(tab);
-            }))
-        })
+        .child(content)
         .into_element()
 }
 
